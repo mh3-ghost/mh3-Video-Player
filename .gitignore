@@ -1,0 +1,53 @@
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock
+
+# Cargo registry cache (downloaded crate sources)
+.cargo/registry/
+.cargo/git/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# FFmpeg DLLs (copied to target/release by build script)
+target/release/*.dll
+
+# Debug frame dumps
+frame_*.rgb
+frame_*.ppm
+
+# vcpkg (should be installed system-wide at C:/vcpkg)
+vcpkg/
+
+# LLVM installer
+llvm-installer.exe
+
+# Rustup toolchain (should be system-wide)
+.rustup/
+
+# AppData (Windows user data)
+AppData/
+
+# Temporary files
+unsloth-tmp/
+tmp/
+temp/
+
+# AMD cache
+AMD/
+
+# Build artifacts
+*.pdb
+*.d
+*.rlib

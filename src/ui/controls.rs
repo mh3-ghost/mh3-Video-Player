@@ -1,0 +1,294 @@
+//! Small reusable widgets: icon buttons, the seek bar and the control bar.
+
+use egui::{Align, Color32, Layout, Response, RichText, Sense, Ui, Vec2};
+
+use crate::utils::color::Color;
+use crate::utils::format::format_time;
+
+/// Glyphs used in place of an icon font (keeps the build dependency-free).
+pub mod icons {
+    pub const PLAY: &str = "▶";
+    pub const PAUSE: &str = "⏸";
+    pub const STOP: &str = "⏹";
+    pub const BACK10: &str = "⏪";
+    pub const FWD10: &str = "⏩";
+    pub const BACK5: &str = "«";
+    pub const FWD5: &str = "»";
+    pub const VOLUME: &str = "🔊";
+    pub const MUTE: &str = "🔇";
+    pub const FULLSCREEN: &str = "⛶";
+    pub const OPEN: &str = "📂";
+}
+
+/// A borderless icon button that highlights on hover.
+pub fn icon_button(ui: &mut Ui, glyph: &str, size: f32, tooltip: &str) -> Response {
+    let button_size = Vec2::splat(size * 2.0);
+    let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
+
+    if response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(6.0), Color::ELEVATED.to_egui());
+    }
+
+    let color = if response.hovered() {
+        Color::WHITE
+    } else {
+        Color::MUTED
+    };
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(size),
+        color.to_egui(),
+    );
+
+    response.on_hover_text(tooltip)
+}
+
+/// The primary play/pause button, drawn as a filled circle.
+pub fn play_button(ui: &mut Ui, playing: bool, size: f32) -> Response {
+    let button_size = Vec2::splat(size * 2.6);
+    let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
+    let center = rect.center();
+    let radius = button_size.x * 0.5;
+
+    let fill = if response.hovered() {
+        Color::ACCENT.to_egui()
+    } else {
+        Color::ACCENT_DIM.to_egui()
+    };
+    ui.painter().circle_filled(center, radius, fill);
+
+    let glyph = if playing { icons::PAUSE } else { icons::PLAY };
+    ui.painter().text(
+        center + egui::vec2(if playing { 0.0 } else { 1.5 }, 0.0),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(size),
+        Color::WHITE.to_egui(),
+    );
+
+    response.on_hover_text(if playing {
+        "Pause (Space)"
+    } else {
+        "Play (Space)"
+    })
+}
+
+/// What the control bar asks the player to do.
+pub enum ControlAction {
+    Toggle,
+    SeekRelative(f64),
+    SeekTo(std::time::Duration),
+    Stop,
+    Volume(f32),
+    ToggleMute,
+    Speed(f32),
+    Fullscreen,
+}
+
+/// Playback values the bar renders.
+pub struct ControlState<'a> {
+    pub position: std::time::Duration,
+    pub duration: std::time::Duration,
+    pub playing: bool,
+    pub volume: f32,
+    pub muted: bool,
+    pub speed: f32,
+    pub file_name: Option<&'a str>,
+    pub audio: bool,
+}
+
+/// The bottom control bar: timeline + transport buttons.
+pub struct ControlBar {
+    hover_fraction: Option<f32>,
+}
+
+impl ControlBar {
+    pub fn new() -> Self {
+        Self {
+            hover_fraction: None,
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, state: &ControlState<'_>) -> Vec<ControlAction> {
+        let mut actions = Vec::new();
+
+        let duration_s: f32 = state.duration.as_secs_f32().max(0.001);
+        let position_s = state.position.as_secs_f32().min(duration_s);
+        let current = position_s / duration_s;
+
+        // ---- timeline ----
+        let height: f32 = 6.0;
+        let width = ui.available_width();
+        let (rect, response) = ui.allocate_exact_size(
+            Vec2::new(width, height.max(16.0)),
+            Sense::click_and_drag(),
+        );
+        let bar = egui::Rect::from_center_size(rect.center(), Vec2::new(width, height));
+        let rounding = egui::Rounding::same(height * 0.5);
+
+        let painter = ui.painter();
+        painter.rect_filled(bar, rounding, Color::ELEVATED.to_egui());
+        painter.rect_filled(
+            egui::Rect::from_min_size(bar.min, Vec2::new(width * current, height)),
+            rounding,
+            Color::ACCENT.to_egui(),
+        );
+
+        self.hover_fraction = None;
+        if let Some(pointer) = response.hover_pos() {
+            let frac = ((pointer.x - bar.min.x) / width).clamp(0.0, 1.0);
+            self.hover_fraction = Some(frac);
+            painter.circle_filled(
+                egui::pos2(bar.min.x + width * frac, bar.center().y),
+                height * 0.9,
+                Color::WHITE.to_egui(),
+            );
+        }
+
+        if response.dragged() || response.clicked() {
+            if let Some(pointer) = response.interact_pointer_pos() {
+                let frac = ((pointer.x - bar.min.x) / width).clamp(0.0, 1.0);
+                let target = std::time::Duration::from_secs_f32(duration_s * frac);
+                actions.push(ControlAction::SeekTo(target));
+            }
+        }
+
+        // ---- time labels ----
+        let shown = self
+            .hover_fraction
+            .map(|f| std::time::Duration::from_secs_f32(duration_s * f))
+            .unwrap_or(state.position);
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format_time(shown))
+                    .color(Color::WHITE.to_egui())
+                    .monospace(),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format_time(state.duration))
+                        .color(Color::MUTED.to_egui())
+                        .monospace(),
+                );
+            });
+        });
+
+        // ---- transport ----
+        ui.horizontal(|ui| {
+            if icon_button(ui, icons::BACK10, 14.0, "Back 10s (←)").clicked() {
+                actions.push(ControlAction::SeekRelative(-10.0));
+            }
+            if icon_button(ui, icons::BACK5, 15.0, "Back 5s").clicked() {
+                actions.push(ControlAction::SeekRelative(-5.0));
+            }
+
+            if play_button(ui, state.playing, 13.0).clicked() {
+                actions.push(ControlAction::Toggle);
+            }
+
+            if icon_button(ui, icons::FWD5, 15.0, "Forward 5s").clicked() {
+                actions.push(ControlAction::SeekRelative(5.0));
+            }
+            if icon_button(ui, icons::FWD10, 14.0, "Forward 10s (→)").clicked() {
+                actions.push(ControlAction::SeekRelative(10.0));
+            }
+
+            ui.add_space(10.0);
+
+            let vol_glyph = if state.muted || state.volume <= 0.001 {
+                icons::MUTE
+            } else {
+                icons::VOLUME
+            };
+            if icon_button(ui, vol_glyph, 13.0, "Mute (M)").clicked() {
+                actions.push(ControlAction::ToggleMute);
+            }
+            let mut volume = state.volume;
+            let vol = ui.add(
+                egui::Slider::new(&mut volume, 0.0..=1.0)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            if vol.changed() {
+                actions.push(ControlAction::Volume(volume));
+            }
+            if !state.audio {
+                vol.on_hover_text("This file has no audio track");
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, icons::FULLSCREEN, 13.0, "Fullscreen (F11)").clicked() {
+                    actions.push(ControlAction::Fullscreen);
+                }
+
+                let mut speed = state.speed;
+                egui::ComboBox::from_id_source("speed_combo")
+                    .selected_text(format!("{speed:.2}×"))
+                    .width(72.0)
+                    .show_ui(ui, |ui| {
+                        for option in [0.25f32, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0] {
+                            if ui
+                                .selectable_label(
+                                    (speed - option).abs() < 0.001,
+                                    format!("{option:.2}×"),
+                                )
+                                .clicked()
+                            {
+                                speed = option;
+                                actions.push(ControlAction::Speed(option));
+                            }
+                        }
+                    });
+
+                if let Some(name) = state.file_name {
+                    ui.label(RichText::new(name).color(Color::MUTED.to_egui()).small());
+                }
+            });
+        });
+
+        actions
+    }
+
+    pub fn hover_fraction(&self) -> Option<f32> {
+        self.hover_fraction
+    }
+}
+
+impl Default for ControlBar {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A centered message with an optional hint line.
+pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.32);
+        ui.label(RichText::new(title).size(20.0).color(Color::WHITE.to_egui()));
+        ui.add_space(6.0);
+        ui.label(RichText::new(subtitle).color(Color::MUTED.to_egui()));
+    });
+}
+
+/// Faint rounded badge drawn on top of the video (pause / buffering).
+pub fn overlay_badge(painter: &egui::Painter, rect: egui::Rect, text: &str) {
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(15.0),
+        Color32::from_rgb(240, 242, 245),
+    );
+    let pad = Vec2::new(16.0, 9.0);
+    let size = galley.size() + pad * 2.0;
+    let center = rect.center();
+    let bg = egui::Rect::from_center_size(center, size);
+    painter.rect_filled(
+        bg,
+        egui::Rounding::same(8.0),
+        Color32::from_rgba_unmultiplied(8, 8, 10, 190),
+    );
+    painter.galley(center - galley.size() * 0.5, galley, Color32::WHITE);
+}

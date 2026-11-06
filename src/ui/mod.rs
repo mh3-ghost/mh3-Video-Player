@@ -1,0 +1,782 @@
+//! Window, event loop and the egui UI.
+
+pub mod controls;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use winit::event::{ElementState, Event, WindowEvent};
+use winit::event_loop::ControlFlow;
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Fullscreen, Window};
+
+use crate::player::player::Player;
+use crate::player::video::VideoTexture;
+use controls::{ControlAction, ControlBar, ControlState};
+use crate::utils::color::{self, Color};
+use crate::utils::format::{file_name, format_bytes, format_size, format_time};
+use crate::utils::logger;
+
+/// wgpu graphics state + egui renderer.
+struct Gfx {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    size: (u32, u32),
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+impl Gfx {
+    fn new(window: &Arc<Window>) -> anyhow::Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        let surface = instance.create_surface(window.clone())?;
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: Some(&surface),
+        }))
+        .ok_or_else(|| anyhow::anyhow!("no suitable GPU adapter"))?;
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("video-player-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+            },
+            None,
+        ))?;
+
+        let size = window.inner_size();
+        let config = surface
+            .get_default_config(&adapter, size.width.max(1), size.height.max(1))
+            .ok_or_else(|| anyhow::anyhow!("failed to get surface config"))?;
+        surface.configure(&device, &config);
+
+        let egui_renderer = egui_wgpu::Renderer::new(&device, config.format, None, 1);
+
+        Ok(Self {
+            surface,
+            device,
+            queue,
+            config,
+            size: (size.width, size.height),
+            egui_renderer,
+        })
+    }
+
+    fn resize(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.size = (width, height);
+        self.config.width = width;
+        self.config.height = height;
+        self.surface.configure(&self.device, &self.config);
+    }
+}
+
+/// Keyboard/mouse interaction state for the video surface.
+#[derive(Default)]
+struct Interaction {
+    /// Seconds of "controls visible" time left after the last mouse move.
+    controls_until: f64,
+    fullscreen: bool,
+    last_cursor: Option<egui::Pos2>,
+}
+
+/// The top-level application.
+pub struct App {
+    window: Option<Arc<Window>>,
+    gfx: Option<Gfx>,
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+    player: Player,
+    texture: VideoTexture,
+    control_bar: ControlBar,
+    status: String,
+    show_about: bool,
+    show_stats: bool,
+    show_shortcuts: bool,
+    exit_requested: bool,
+    interaction: Interaction,
+    last_repaint: std::time::Instant,
+    started: std::time::Instant,
+}
+
+impl App {
+    pub fn new(initial_path: Option<String>, window: Arc<Window>) -> anyhow::Result<Self> {
+        let gfx = Gfx::new(&window)?;
+        let egui_ctx = egui::Context::default();
+        color::apply_theme(&egui_ctx);
+
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            window.as_ref(),
+            Some(window.scale_factor() as f32),
+            None,
+        );
+
+        let mut app = Self {
+            window: Some(window),
+            gfx: Some(gfx),
+            egui_ctx,
+            egui_state: Some(egui_state),
+            player: Player::new(),
+            texture: VideoTexture::new(),
+            control_bar: ControlBar::new(),
+            status: "Open a video file, or drop one onto the window".to_string(),
+            show_about: false,
+            show_stats: false,
+            show_shortcuts: false,
+            exit_requested: false,
+            interaction: Interaction::default(),
+            last_repaint: std::time::Instant::now(),
+            started: std::time::Instant::now(),
+        };
+
+        if let Some(p) = initial_path {
+            app.open_path(PathBuf::from(p));
+        }
+        Ok(app)
+    }
+
+    // ---------------------------------------------------------------- events
+
+    pub fn handle_event(
+        &mut self,
+        elwt: &winit::event_loop::EventLoopWindowTarget<()>,
+        _control_flow: &mut ControlFlow,
+        event: Event<()>,
+    ) {
+        match event {
+            Event::WindowEvent { event, .. } => {
+                if let (Some(window), Some(state)) = (&self.window, &mut self.egui_state) {
+                    let _ = state.on_window_event(window.as_ref(), &event);
+                }
+                match event {
+                    WindowEvent::CloseRequested => {
+                        self.exit_requested = true;
+                        elwt.set_control_flow(ControlFlow::Wait);
+                    }
+                    WindowEvent::Resized(size) => {
+                        if let Some(gfx) = &mut self.gfx {
+                            gfx.resize(size.width, size.height);
+                        }
+                    }
+                    WindowEvent::RedrawRequested => self.render(),
+                    WindowEvent::DroppedFile(path) => self.open_path(path),
+                    WindowEvent::KeyboardInput { event, .. } => {
+                        if event.state == ElementState::Pressed {
+                            if let PhysicalKey::Code(code) = event.physical_key {
+                                self.on_key(code);
+                            }
+                        }
+                    }
+                    WindowEvent::MouseWheel { delta, .. } => {
+                        let dy = match delta {
+                            winit::event::MouseScrollDelta::LineDelta(_, y) => y as f64,
+                            winit::event::MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
+                        };
+                        if dy.abs() > 0.01 {
+                            if self.egui_ctx.input(|i| i.modifiers.ctrl) {
+                                let v =
+                                    (self.player.volume() + dy as f32 * 0.05).clamp(0.0, 1.0);
+                                self.player.set_volume(v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Event::AboutToWait => {
+                if self.exit_requested {
+                    // winit 0.29 exits through the event loop target.
+                    elwt.exit();
+                    return;
+                }
+                // The player drives repaints while playing; the UI also keeps a
+                // slow heartbeat so overlays fade and state stays fresh.
+                let now = std::time::Instant::now();
+                let playing = self.player.sync().is_playing();
+                let interval = if playing {
+                    Duration::from_millis(8)
+                } else {
+                    Duration::from_millis(50)
+                };
+                if now.duration_since(self.last_repaint) >= interval {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key(&mut self, code: KeyCode) {
+        let sync = self.player.sync();
+        match code {
+            KeyCode::Space => self.player.toggle_play(),
+            KeyCode::ArrowRight => self.player.seek_relative(5.0),
+            KeyCode::ArrowLeft => self.player.seek_relative(-5.0),
+            KeyCode::ArrowUp => {
+                let v = (self.player.volume() + 0.05).clamp(0.0, 1.0);
+                self.player.set_volume(v);
+            }
+            KeyCode::ArrowDown => {
+                let v = (self.player.volume() - 0.05).clamp(0.0, 1.0);
+                self.player.set_volume(v);
+            }
+            KeyCode::KeyM => self.player.toggle_mute(),
+            KeyCode::KeyF | KeyCode::F11 => self.toggle_fullscreen(),
+            KeyCode::Escape => {
+                if self.interaction.fullscreen {
+                    self.toggle_fullscreen();
+                }
+            }
+            KeyCode::Home => self.player.seek(Duration::ZERO),
+            KeyCode::End => {
+                let d = sync.duration();
+                self.player.seek(d);
+            }
+            KeyCode::KeyO if self.egui_ctx.input(|i| i.modifiers.ctrl) => self.pick_file(),
+            KeyCode::KeyS => self.show_stats = !self.show_stats,
+            KeyCode::F1 => self.show_shortcuts = !self.show_shortcuts,
+            _ => {}
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        let Some(window) = &self.window else { return };
+        if self.interaction.fullscreen {
+            window.set_fullscreen(None);
+            self.interaction.fullscreen = false;
+        } else {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+            self.interaction.fullscreen = true;
+        }
+    }
+
+    // ------------------------------------------------------------- open file
+
+    fn pick_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Video",
+                &[
+                    "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg",
+                    "mpeg", "3gp", "ogv", "mp3", "m4a", "aac", "flac", "wav", "opus",
+                ],
+            )
+            .pick_file()
+        {
+            self.open_path(path);
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        logger::info(&format!("opening {}", path.display()));
+        match self.player.open(path.clone()) {
+            Ok(()) => {
+                self.texture.clear();
+                let info = self.player.info();
+                if let Some(info) = info {
+                    self.status = format!(
+                        "{} * {} * {} * {}",
+                        format_size(info.width, info.height),
+                        format_time(info.duration),
+                        if info.video_codec.is_empty() {
+                            info.audio_codec.clone()
+                        } else {
+                            info.video_codec.clone()
+                        },
+                        format_bytes(
+                            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
+                        ),
+                    );
+                } else {
+                    self.status = format!("Opened: {}", path.display());
+                }
+                if let Some(window) = &self.window {
+                    window.set_title(&format!("{} - Video Player", file_name(&path)));
+                }
+            }
+            Err(e) => {
+                logger::error(&format!("open failed: {e}"));
+                self.status = format!("Cannot open file: {e}");
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------- UI
+
+    fn build_ui(&mut self, ctx: &egui::Context) {
+        let sync = self.player.sync();
+        let snapshot = sync.snapshot();
+        let info = self.player.info();
+        let has_file = info.is_some();
+        let playing = snapshot.playing;
+
+        // ---- menu bar ----
+        egui::TopBottomPanel::top("menu_bar")
+            .frame(egui::Frame::none().fill(Color::PANEL.to_egui()).inner_margin(6.0))
+            .show(ctx, |ui| {
+                egui::menu::bar(ui, |ui| {
+                    ui.menu_button("File", |ui| {
+                        if ui.button("Open...   Ctrl+O").clicked() {
+                            ui.close_menu();
+                            self.pick_file();
+                        }
+                        ui.separator();
+                        let recent: Vec<PathBuf> = self.player.playlist().to_vec();
+                        if recent.is_empty() {
+                            ui.add_enabled(false, egui::Button::new("No recent files"));
+                        } else {
+                            ui.menu_button("Recent", |ui| {
+                                for path in recent.iter().rev().take(10) {
+                                    if ui.button(file_name(path)).clicked() {
+                                        ui.close_menu();
+                                        self.open_path(path.clone());
+                                    }
+                                }
+                            });
+                        }
+                        ui.separator();
+                        if ui.button("Exit").clicked() {
+                            self.exit_requested = true;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.menu_button("Playback", |ui| {
+                        let label = if playing { "Pause   Space" } else { "Play   Space" };
+                        if ui.button(label).clicked() {
+                            self.player.toggle_play();
+                            ui.close_menu();
+                        }
+                        if ui.button("Stop").clicked() {
+                            self.player.stop();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        for (label, delta) in [
+                            ("Back 10s   ?", -10.0),
+                            ("Forward 10s   ?", 10.0),
+                        ] {
+                            if ui.button(label).clicked() {
+                                self.player.seek_relative(delta);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        ui.menu_button("Speed", |ui| {
+                            for s in [0.25f32, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
+                                if ui
+                                    .selectable_label(
+                                        (self.player.sync().speed() - s).abs() < 0.001,
+                                        format!("{s:.2}x"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.player.set_speed(s);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        if ui.button("Mute   M").clicked() {
+                            self.player.toggle_mute();
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.menu_button("View", |ui| {
+                        if ui.button("Fullscreen   F11").clicked() {
+                            self.toggle_fullscreen();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut self.show_stats, "Playback statistics   S");
+                    });
+
+                    ui.menu_button("Help", |ui| {
+                        ui.checkbox(&mut self.show_shortcuts, "Keyboard shortcuts   F1");
+                        if ui.button("About").clicked() {
+                            self.show_about = true;
+                            ui.close_menu();
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("Video Player")
+                                .color(Color::MUTED.to_egui())
+                                .small(),
+                        );
+                    });
+                });
+            });
+
+        // ---- video area ----
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(Color::BLACK.to_egui()))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                if let Some(tex) = self.texture.id() {
+                    let (vw, vh) = self.texture.size();
+                    if vw > 0 && vh > 0 {
+                        let avail = rect.size();
+                        let scale = (avail.x / vw as f32)
+                            .min(avail.y / vh as f32)
+                            .max(0.0001);
+                        let size = egui::vec2(vw as f32 * scale, vh as f32 * scale);
+                        let image_rect = egui::Rect::from_center_size(rect.center(), size);
+                        ui.painter().image(
+                            tex,
+                            image_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                    }
+                } else if has_file {
+                    controls::empty_state(ui, "Loading...", "Decoding the first frame");
+                } else {
+                    controls::empty_state(
+                        ui,
+                        "Drop a video here",
+                        "or press Ctrl+O to open a file",
+                    );
+                }
+
+                // Overlays
+                let painter = ui.painter();
+                if has_file && !playing && !snapshot.ended {
+                    controls::overlay_badge(painter, rect, "Paused");
+                }
+                if snapshot.ended {
+                    controls::overlay_badge(painter, rect, "End of file");
+                }
+                if snapshot.buffering {
+                    controls::overlay_badge(painter, rect, "Buffering...");
+                }
+
+                // Click on the picture toggles play/pause (single click).
+                let response = ui.interact(
+                    rect,
+                    ui.id().with("video_surface"),
+                    egui::Sense::click(),
+                );
+                if response.clicked() && has_file {
+                    self.player.toggle_play();
+                }
+                if response.double_clicked() {
+                    self.toggle_fullscreen();
+                }
+                if response.hovered() {
+                    let cursor = response.hover_pos();
+                    if self.interaction.last_cursor != cursor {
+                        self.interaction.last_cursor = cursor;
+                        self.interaction.controls_until =
+                            self.started.elapsed().as_secs_f64() + 2.5;
+                    }
+                }
+            });
+
+        // ---- control bar ----
+        let controls_visible = !playing
+            || self.started.elapsed().as_secs_f64() < self.interaction.controls_until
+            || ctx.input(|i| i.pointer.has_pointer());
+
+        if controls_visible {
+            egui::TopBottomPanel::bottom("controls")
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color::PANEL.to_egui())
+                        .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
+                )
+                .show(ctx, |ui| {
+                    let name = info
+                        .as_ref()
+                        .map(|i| file_name(std::path::Path::new(&i.path)))
+                        .unwrap_or_default();
+                    let state = ControlState {
+                        position: snapshot.position,
+                        duration: snapshot.duration,
+                        playing,
+                        volume: self.player.volume(),
+                        muted: self.player.muted(),
+                        speed: sync.speed(),
+                        file_name: if has_file { Some(&name) } else { None },
+                        audio: info.as_ref().map(|i| i.has_audio).unwrap_or(false),
+                    };
+                    let actions = self.control_bar.show(ui, &state);
+                    for action in actions {
+                        match action {
+                            ControlAction::Toggle => self.player.toggle_play(),
+                            ControlAction::SeekRelative(d) => self.player.seek_relative(d),
+                            ControlAction::SeekTo(t) => self.player.seek(t),
+                            ControlAction::Stop => self.player.stop(),
+                            ControlAction::Volume(v) => self.player.set_volume(v),
+                            ControlAction::ToggleMute => self.player.toggle_mute(),
+                            ControlAction::Speed(s) => self.player.set_speed(s),
+                            ControlAction::Fullscreen => self.toggle_fullscreen(),
+                        }
+                    }
+                });
+        }
+
+        // ---- status bar ----
+        egui::TopBottomPanel::bottom("status")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color::ROOT.to_egui())
+                    .inner_margin(egui::Margin::symmetric(14.0, 4.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(&self.status)
+                            .color(Color::MUTED.to_egui())
+                            .small(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(info) = info.as_ref() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}  *  {} fps  *  {}",
+                                    format_size(info.width, info.height),
+                                    info.frame_rate.round() as u32,
+                                    info.audio_codec
+                                ))
+                                .color(Color::MUTED.to_egui())
+                                .small(),
+                            );
+                        }
+                    });
+                });
+            });
+
+        // ---- stats window ----
+        if self.show_stats {
+            egui::Window::new("Playback statistics")
+                .open(&mut self.show_stats)
+                .default_width(300.0)
+                .show(ctx, |ui| {
+                    egui::Grid::new("stats_grid")
+                        .num_columns(2)
+                        .spacing([16.0, 6.0])
+                        .show(ui, |ui| {
+                            let rows: Vec<(String, String)> = if let Some(info) = info.as_ref() {
+                                let audio = self.player.has_audio_device();
+                                vec![
+                                    ("File".into(), file_name(std::path::Path::new(&info.path))),
+                                    ("Resolution".into(), format_size(info.width, info.height)),
+                                    ("Duration".into(), format_time(info.duration)),
+                                    ("Frame rate".into(), format!("{:.2}", info.frame_rate)),
+                                    ("Video codec".into(), info.video_codec.clone()),
+                                    (
+                                        "Audio codec".into(),
+                                        if info.audio_codec.is_empty() {
+                                            "none".into()
+                                        } else {
+                                            info.audio_codec.clone()
+                                        },
+                                    ),
+                                    (
+                                        "Audio device".into(),
+                                        if audio { "active".into() } else { "unavailable".into() },
+                                    ),
+                                    ("Position".into(), format_time(snapshot.position)),
+                                    ("Speed".into(), format!("{:.2}x", sync.speed())),
+                                ]
+                            } else {
+                                vec![("File".into(), "-".into())]
+                            };
+                            for (k, v) in rows {
+                                ui.label(egui::RichText::new(k).color(Color::MUTED.to_egui()));
+                                ui.label(v);
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+
+        if self.show_shortcuts {
+            egui::Window::new("Keyboard shortcuts")
+                .open(&mut self.show_shortcuts)
+                .default_width(340.0)
+                .show(ctx, |ui| {
+                    let rows = [
+                        ("Space", "Play / pause"),
+                        ("? / ?", "Seek 5 s"),
+                        ("? / ?", "Volume"),
+                        ("M", "Mute"),
+                        ("F11 / F", "Fullscreen"),
+                        ("Home / End", "Start / end"),
+                        ("Ctrl+O", "Open file"),
+                        ("S", "Statistics"),
+                        ("Double click", "Fullscreen"),
+                    ];
+                    egui::Grid::new("shortcut_grid")
+                        .num_columns(2)
+                        .spacing([18.0, 4.0])
+                        .show(ui, |ui| {
+                            for (k, v) in rows {
+                                ui.label(
+                                    egui::RichText::new(k)
+                                        .monospace()
+                                        .color(Color::ACCENT.to_egui()),
+                                );
+                                ui.label(v);
+                                ui.end_row();
+                            }
+                        });
+                });
+        }
+
+        if self.show_about {
+            egui::Window::new("About")
+                .open(&mut self.show_about)
+                .show(ctx, |ui| {
+                    ui.heading("Video Player");
+                    ui.label("A Rust video player: winit + wgpu + egui + ffmpeg-next + cpal");
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Hardware-accelerated UI, FFmpeg decoding, \
+                             audio clock driven A/V sync.",
+                        )
+                        .color(Color::MUTED.to_egui()),
+                    );
+                });
+        }
+    }
+
+    // --------------------------------------------------------------- render
+
+    fn render(&mut self) {
+        self.last_repaint = std::time::Instant::now();
+        let Some(window) = self.window.clone() else { return };
+        let Some(mut egui_state) = self.egui_state.take() else { return };
+        let egui_ctx = self.egui_ctx.clone();
+
+        // Collect the newest decoded frame and push it to the texture.
+        self.player.poll();
+        if let Some(frame) = self.player.take_frame_owned() {
+            {
+                // DEBUG: dump the first decoded frame as RGB for verification.
+                let mut rgb = Vec::with_capacity((frame.width * frame.height * 3) as usize);
+                let mut i = 0usize;
+                while i + 4 <= frame.data.len() {
+                    rgb.extend_from_slice(&frame.data[i..i + 3]);
+                    i += 4;
+                }
+                let _ = std::fs::write(
+                    format!("frame_{}x{}.rgb", frame.width, frame.height),
+                    &rgb,
+                );
+                logger::info(&format!(
+                    "DEBUG dumped {}x{} framebuffer {} bytes",
+                    frame.width, frame.height, rgb.len()
+                ));
+            }
+            self.texture
+                .upload(&egui_ctx, frame.width, frame.height, &frame.data);
+        }
+
+        let raw_input = egui_state.take_egui_input(&window);
+        let full_output = egui_ctx.run(raw_input, |ctx| {
+            self.build_ui(ctx);
+        });
+        egui_state.handle_platform_output(&window, full_output.platform_output);
+
+        let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+        let (surface_w, surface_h) = self
+            .gfx
+            .as_ref()
+            .map(|g| g.size)
+            .unwrap_or((1, 1));
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [surface_w.max(1), surface_h.max(1)],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+
+        // Upload any texture the UI requested (fonts, video, images).
+        if let Some(gfx) = self.gfx.as_mut() {
+            for (id, delta) in &full_output.textures_delta.set {
+                gfx.egui_renderer
+                    .update_texture(&gfx.device, &gfx.queue, *id, delta);
+            }
+        }
+
+        let Some(gfx) = self.gfx.as_mut() else { return };
+
+        let frame = match gfx.surface.get_current_texture() {
+            Ok(f) => f,
+            Err(_) => {
+                gfx.resize(gfx.size.0, gfx.size.1);
+                self.egui_state = Some(egui_state);
+                return;
+            }
+        };
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = gfx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("encoder"),
+            });
+
+        let cmd_buffers = gfx.egui_renderer.update_buffers(
+            &gfx.device,
+            &gfx.queue,
+            &mut encoder,
+            &paint_jobs,
+            &screen_descriptor,
+        );
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            gfx.egui_renderer
+                .render(&mut rpass, &paint_jobs, &screen_descriptor);
+        }
+
+        gfx.queue
+            .submit(cmd_buffers.into_iter().chain(std::iter::once(encoder.finish())));
+        frame.present();
+
+        self.egui_state = Some(egui_state);
+
+        if self.player.sync().is_playing() {
+            window.request_redraw();
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.player.shutdown();
+    }
+}
+
+
+
+

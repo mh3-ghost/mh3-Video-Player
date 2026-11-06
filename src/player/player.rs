@@ -1,0 +1,507 @@
+//! The player: a decode thread that owns the media, plus the shared state the
+//! UI reads.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use crate::player::audio::{AudioBuffer, AudioOutput};
+use crate::player::decoder::{Media, MediaInfo, AUDIO_CHANNELS};
+use crate::player::sync::{SharedSync, Sync};
+
+/// A decoded picture handed from the decode thread to the renderer.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+    pub pts: Duration,
+}
+
+/// What the UI asks the player to do.
+#[derive(Debug, Clone)]
+pub enum Command {
+    Play,
+    Pause,
+    Toggle,
+    Stop,
+    Seek(Duration),
+    SeekRelative(f64),
+    SetSpeed(f32),
+    Next,
+    Previous,
+    Shutdown,
+}
+
+/// Loaded media metadata for the UI.
+pub type SharedInfo = Arc<Mutex<Option<MediaInfo>>>;
+
+pub struct Player {
+    sync: SharedSync,
+    info: SharedInfo,
+    frames: Option<Receiver<Frame>>,
+    commands: Sender<Command>,
+    thread: Option<JoinHandle<()>>,
+    audio: Option<AudioOutput>,
+    /// Set when the current file is exhausted.
+    ended: Arc<AtomicBool>,
+    /// Latest decoded frame kept for repaint (so the picture survives a pause).
+    last_frame: Option<Frame>,
+    volume: f32,
+    muted: bool,
+    playlist: Vec<PathBuf>,
+    playlist_index: usize,
+    /// Wall-clock anchor used when the file has no audio track.
+    last_tick: Instant,
+}
+
+impl Player {
+    pub fn new() -> Self {
+        let (tx, _rx) = mpsc::channel();
+        let audio = AudioOutput::start(AudioBuffer::new()).ok();
+        let sample_rate = audio.as_ref().map(|a| a.sample_rate).unwrap_or(48_000);
+        let sync = Arc::new(Sync::new(sample_rate));
+        Self {
+            sync,
+            info: Arc::new(Mutex::new(None)),
+            frames: None,
+            commands: tx,
+            thread: None,
+            audio,
+            ended: Arc::new(AtomicBool::new(false)),
+            last_frame: None,
+            volume: 0.8,
+            muted: false,
+            playlist: Vec::new(),
+            playlist_index: 0,
+            last_tick: Instant::now(),
+        }
+    }
+
+    pub fn sync(&self) -> SharedSync {
+        self.sync.clone()
+    }
+
+    pub fn info(&self) -> Option<MediaInfo> {
+        self.info.lock().unwrap().clone()
+    }
+
+    pub fn info_handle(&self) -> SharedInfo {
+        self.info.clone()
+    }
+
+    pub fn has_audio_device(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        self.volume = v.clamp(0.0, 1.0);
+        if let Some(a) = self.audio.as_ref() {
+            a.buffer.set_volume(self.volume);
+        }
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_muted(&mut self, m: bool) {
+        self.muted = m;
+        if let Some(a) = self.audio.as_ref() {
+            a.buffer.set_muted(m);
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.set_muted(!self.muted);
+    }
+
+    pub fn playlist(&self) -> &[PathBuf] {
+        &self.playlist
+    }
+
+    pub fn playlist_index(&self) -> usize {
+        self.playlist_index
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.info.lock().unwrap().is_some()
+    }
+
+    /// Open a file and start playing it.
+    pub fn open(&mut self, path: PathBuf) -> Result<()> {
+        self.stop_thread();
+        self.last_frame = None;
+        self.ended.store(false, Ordering::Relaxed);
+        self.sync.set_ended(false);
+        self.sync.reset_clock(Duration::ZERO);
+
+        let (media, media_info) = Media::open(path.to_string_lossy().as_ref())?;
+        self.sync.set_duration(media_info.duration);
+        let info_copy = MediaInfo {
+            path: media_info.path.clone(),
+            width: media_info.width,
+            height: media_info.height,
+            duration: media_info.duration,
+            frame_rate: media_info.frame_rate,
+            video_codec: media_info.video_codec.clone(),
+            audio_codec: media_info.audio_codec.clone(),
+            has_audio: media_info.has_audio,
+        };
+        *self.info.lock().unwrap() = Some(info_copy);
+
+        // (Re)build the audio buffer for this file.
+        if let Some(a) = self.audio.as_ref() {
+            a.buffer.clear();
+            a.buffer.set_volume(self.volume);
+            a.buffer.set_muted(self.muted);
+            self.sync.set_sample_rate(a.sample_rate);
+        }
+
+        if !self.playlist.iter().any(|p| p == &path) {
+            self.playlist.push(path.clone());
+        }
+        if let Some(i) = self.playlist.iter().position(|p| p == &path) {
+            self.playlist_index = i;
+        }
+
+        let (tx, rx) = mpsc::channel::<Frame>();
+        self.frames = Some(rx);
+
+        let sync = self.sync.clone();
+        let info = self.info.clone();
+        let commands_rx = self.spawn_commands();
+        let audio_buffer = self.audio.as_ref().map(|a| a.buffer.clone());
+        let ended = self.ended.clone();
+        let has_audio = media_info.has_audio;
+
+        self.thread = Some(std::thread::spawn(move || {
+            decode_loop(media, sync, info, commands_rx, tx, audio_buffer, ended, has_audio);
+        }));
+
+        self.sync.set_playing(true);
+        self.last_tick = Instant::now();
+        Ok(())
+    }
+
+    fn spawn_commands(&mut self) -> Receiver<Command> {
+        let (tx, rx) = mpsc::channel();
+        self.commands = tx;
+        rx
+    }
+
+    pub fn send(&self, cmd: Command) {
+        let _ = self.commands.send(cmd);
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.sync.is_playing() {
+            self.send(Command::Pause);
+        } else {
+            if self.sync.ended() || self.ended.load(Ordering::Relaxed) {
+                self.send(Command::Seek(Duration::ZERO));
+                self.sync.set_ended(false);
+            }
+            self.send(Command::Play);
+        }
+    }
+
+    pub fn play(&self) {
+        self.send(Command::Play);
+    }
+
+    pub fn pause(&self) {
+        self.send(Command::Pause);
+    }
+
+    pub fn stop(&mut self) {
+        self.send(Command::Stop);
+    }
+
+    pub fn seek(&self, target: Duration) {
+        self.send(Command::Seek(target));
+    }
+
+    pub fn seek_relative(&self, seconds: f64) {
+        self.send(Command::SeekRelative(seconds));
+    }
+
+    pub fn set_speed(&self, speed: f32) {
+        self.send(Command::SetSpeed(speed));
+    }
+
+    /// Called by the UI once per frame: collects the newest decoded picture and
+    /// advances the clock when there is no audio track.
+    pub fn poll(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick);
+        self.last_tick = now;
+
+        // Keep only the freshest frame: dropping stale ones keeps A/V in sync.
+        if let Some(rx) = self.frames.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(frame) => self.last_frame = Some(frame),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+
+        let has_audio = self
+            .audio
+            .as_ref()
+            .map(|a| a.buffer.buffered() > 0)
+            .unwrap_or(false);
+
+        if self.sync.is_playing() && !self.sync.is_buffering() && !has_audio {
+            // No audio to drive the clock (silent file or missing device):
+            // advance by wall time, scaled by the playback speed.
+            let scaled = Duration::from_secs_f64(dt.as_secs_f64() * self.sync.speed() as f64);
+            self.sync.advance(scaled);
+        }
+
+        let duration = self.sync.duration();
+        if duration > Duration::ZERO && self.sync.position() >= duration {
+            if !self.sync.ended() {
+                self.sync.set_ended(true);
+            }
+        }
+    }
+
+    pub fn take_frame(&mut self) -> Option<&Frame> {
+        self.last_frame.as_ref()
+    }
+
+    pub fn take_frame_owned(&mut self) -> Option<Frame> {
+        self.last_frame.take()
+    }
+
+    fn stop_thread(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        self.frames = None;
+    }
+
+    pub fn shutdown(&mut self) {
+        self.stop_thread();
+        *self.info.lock().unwrap() = None;
+    }
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop_thread();
+    }
+}
+
+/// How far ahead of the audio clock we let the decoder run.
+const VIDEO_AHEAD: Duration = Duration::from_millis(120);
+
+#[allow(clippy::too_many_arguments)]
+fn decode_loop(
+    mut media: Media,
+    sync: SharedSync,
+    info: SharedInfo,
+    commands: Receiver<Command>,
+    out: Sender<Frame>,
+    audio: Option<Arc<AudioBuffer>>,
+    ended: Arc<AtomicBool>,
+    has_audio: bool,
+) {
+    let mut pending_video: Option<crate::player::decoder::DecodedVideo> = None;
+    let mut audio_eof = !has_audio;
+    let mut video_eof = false;
+    let mut playing = true;
+    let mut wall_anchor = Instant::now();
+    let mut last_emitted_pts = Duration::ZERO;
+    let _ = info;
+
+    loop {
+        // ---- commands ----
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Shutdown) => return,
+                Ok(Command::Play) => {
+                    playing = true;
+                    sync.set_playing(true);
+                    wall_anchor = Instant::now();
+                }
+                Ok(Command::Pause) => {
+                    playing = false;
+                    sync.set_playing(false);
+                }
+                Ok(Command::Toggle) => {
+                    playing = !playing;
+                    sync.set_playing(playing);
+                }
+                Ok(Command::Stop) => {
+                    playing = false;
+                    sync.set_playing(false);
+                    sync.reset_clock(Duration::ZERO);
+                    if let Some(a) = audio.as_ref() {
+                        a.clear();
+                    }
+                    let _ = media.seek(Duration::ZERO);
+                    pending_video = None;
+                    last_emitted_pts = Duration::ZERO;
+                    ended.store(false, Ordering::Relaxed);
+                    sync.set_ended(false);
+                    audio_eof = !has_audio;
+                    video_eof = false;
+                }
+                Ok(Command::Seek(target)) => {
+                    let target = clamp(target, sync.duration());
+                    let _ = media.seek(target);
+                    pending_video = None;
+                    last_emitted_pts = target;
+                    if let Some(a) = audio.as_ref() {
+                        a.clear();
+                        a.set_eof(false);
+                    }
+                    sync.reset_clock(target);
+                    sync.set_ended(false);
+                    ended.store(false, Ordering::Relaxed);
+                    audio_eof = !has_audio;
+                    video_eof = false;
+                    wall_anchor = Instant::now();
+                }
+                Ok(Command::SeekRelative(delta)) => {
+                    let pos = sync.position();
+                    let target = if delta >= 0.0 {
+                        pos + Duration::from_secs_f64(delta)
+                    } else {
+                        pos.saturating_sub(Duration::from_secs_f64(-delta))
+                    };
+                    let target = clamp(target, sync.duration());
+                    let _ = media.seek(target);
+                    pending_video = None;
+                    last_emitted_pts = target;
+                    if let Some(a) = audio.as_ref() {
+                        a.clear();
+                        a.set_eof(false);
+                    }
+                    sync.reset_clock(target);
+                    sync.set_ended(false);
+                    ended.store(false, Ordering::Relaxed);
+                    audio_eof = !has_audio;
+                    video_eof = false;
+                    wall_anchor = Instant::now();
+                }
+                Ok(Command::SetSpeed(speed)) => {
+                    sync.set_speed(speed);
+                    wall_anchor = Instant::now();
+                }
+                Ok(Command::Next) | Ok(Command::Previous) => {}
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+
+        if !playing {
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+
+        // ---- position clock ----
+        let pos = sync.position();
+        let duration = sync.duration();
+        if duration > Duration::ZERO && pos >= duration && video_eof && audio_eof {
+            sync.set_ended(true);
+            ended.store(true, Ordering::Relaxed);
+            sync.set_playing(false);
+            playing = false;
+            if let Some(a) = audio.as_ref() {
+                a.set_eof(true);
+            }
+            continue;
+        }
+
+        // ---- audio: keep ~300ms queued ----
+        if let Some(buf) = audio.as_ref() {
+            let target = (AUDIO_CHANNELS as usize) * 48_000 / 1000 * 300;
+            let mut guard = 0;
+            while !audio_eof && buf.buffered() < target && guard < 64 {
+                guard += 1;
+                match media.next_audio_block() {
+                    Some(block) => buf.push(&block.samples),
+                    None => {
+                        audio_eof = true;
+                        buf.set_eof(true);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // ---- video: decode until we are `VIDEO_AHEAD` past the clock ----
+        if pending_video.is_none() && !video_eof {
+            pending_video = media.next_video_frame();
+            if pending_video.is_none() {
+                video_eof = true;
+            }
+        }
+
+        if let Some(frame) = pending_video.as_ref() {
+            // Drop frames that are already late instead of showing them all.
+            let pts = frame.pts.max(last_emitted_pts);
+            let due = pts <= pos + Duration::from_millis(8);
+            if due {
+                let frame = pending_video.take().unwrap();
+                last_emitted_pts = frame.pts.max(last_emitted_pts);
+                let out_frame = Frame {
+                    width: frame.width,
+                    height: frame.height,
+                    data: frame.data,
+                    pts: frame.pts,
+                };
+                if out.send(out_frame).is_err() {
+                    return;
+                }
+            } else if pts > pos + VIDEO_AHEAD {
+                // We are ahead of the clock: wait a little.
+                std::thread::sleep(Duration::from_millis(2));
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Nothing left to decode and everything played out.
+        if video_eof && audio_eof && duration > Duration::ZERO && pos >= duration {
+            sync.set_ended(true);
+            ended.store(true, Ordering::Relaxed);
+            sync.set_playing(false);
+            playing = false;
+            if let Some(a) = audio.as_ref() {
+                a.set_eof(true);
+            }
+        }
+        let _ = wall_anchor;
+    }
+}
+
+fn clamp(d: Duration, max: Duration) -> Duration {
+    if max > Duration::ZERO && d > max {
+        max
+    } else {
+        d
+    }
+}
