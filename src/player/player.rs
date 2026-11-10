@@ -505,11 +505,18 @@ fn decode_loop(
                 if out.send(out_frame).is_err() {
                     return;
                 }
+                logger::info(&format!("video sent: pts={:?} pos={:?}", frame.pts, pos));
             } else if pts > pos + VIDEO_AHEAD {
                 // We are ahead of the clock: wait a little.
                 std::thread::sleep(Duration::from_millis(2));
             } else {
                 std::thread::sleep(Duration::from_millis(1));
+            }
+            if pts > pos + Duration::from_millis(8) {
+                logger::debug(&format!(
+                    "video not due: pts={:?} pos={:?} pos+8ms={:?}",
+                    pts, pos, pos + Duration::from_millis(8)
+                ));
             }
         } else {
             std::thread::sleep(Duration::from_millis(2));
