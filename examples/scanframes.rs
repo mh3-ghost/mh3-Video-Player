@@ -63,7 +63,6 @@ fn dump(raw: &RawVideoFrame, n: usize) {
         return;
     }
     let ybuf = unsafe { std::slice::from_raw_parts(yp, yls * h) };
-    let total = (w * h) as u64;
     let (mut sum, mut nz, mut max) = (0u64, 0u64, 0u8);
     for yy in (0..h).step_by(4) {
         for x in (0..w).step_by(4) {

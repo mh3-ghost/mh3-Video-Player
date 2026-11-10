@@ -5,6 +5,7 @@
 //! can decide *when* to show them instead of showing them as fast as the CPU
 //! can decode.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
@@ -36,7 +37,6 @@ pub struct DecodedVideo {
 
 /// Decoded interleaved `f32` samples for both channels.
 pub struct DecodedAudio {
-    pub pts: Duration,
     pub samples: Vec<f32>,
 }
 
@@ -56,10 +56,24 @@ pub struct Media {
     input: Input,
     video: Option<VideoStream>,
     audio: Option<AudioStream>,
-    duration: Duration,
     /// Demuxer position of the last packet we read, used for EOF detection.
     eof: bool,
+    /// Frames pulled out of a decoder to make room in its full input queue.
+    /// They are handed out by `next_video_frame` before anything newer, so
+    /// making room never costs a frame.
+    ready_video: VecDeque<DecodedVideo>,
+    /// Same for audio blocks.
+    ready_audio: VecDeque<Vec<f32>>,
 }
+
+/// How many decoded frames we may take out of a decoder in one go while trying
+/// to make room for a packet it just refused.
+const MAX_MAKE_ROOM: usize = 8;
+
+/// Hard caps on the `ready_*` queues, so a stalled consumer can never turn
+/// "make room instead of dropping" into unbounded memory growth.
+const MAX_READY_VIDEO: usize = 4;
+const MAX_READY_AUDIO: usize = 8;
 
 // `Media` is created on the UI thread and then moved into the decode thread,
 // where it lives for the rest of its life — it is never shared. ffmpeg's
@@ -78,15 +92,12 @@ struct VideoStream {
     scaler_w: u32,
     scaler_h: u32,
     time_base: Rational,
-    width: u32,
-    height: u32,
 }
 
 struct AudioStream {
     index: usize,
     decoder: AudioDecoder,
     resampler: ResampleContext,
-    time_base: Rational,
     /// Source format/rate/layout, kept so the resampler can be rebuilt when the
     /// playback speed changes (it retimes by resampling to a different rate).
     src_format: Sample,
@@ -94,8 +105,6 @@ struct AudioStream {
     src_rate: u32,
     /// Rate the resampler currently outputs at.
     out_rate: u32,
-    /// A decoded-and-resampled audio frame we are handing out sample by sample.
-    pending: Option<(Duration, Vec<f32>)>,
 }
 
 /// `ffmpeg-next` does not mark its scaling context `Send`, but `sws_*` is safe
@@ -119,10 +128,6 @@ impl std::ops::DerefMut for Scaler {
 }
 
 impl Media {
-    pub fn open(path: &str) -> Result<(Self, MediaInfo)> {
-        Self::open_with_audio(path, AUDIO_RATE)
-    }
-
     /// Open `path`, resampling audio to `audio_rate` instead of the default
     /// `AUDIO_RATE`. The output device dictates this: feeding 48 kHz samples
     /// into a 44.1 kHz stream plays them too slowly and the picture drifts
@@ -186,8 +191,6 @@ impl Media {
                         scaler_w: width,
                         scaler_h: height,
                         time_base,
-                        width,
-                        height,
                     }),
                     (width, height, codec, fps),
                 )
@@ -199,7 +202,6 @@ impl Media {
         let (audio, audio_codec) = match input.streams().best(Type::Audio) {
             Some(stream) => {
                 let index = stream.index();
-                let time_base = stream.time_base();
                 let params = stream.parameters();
                 let ctx = ffmpeg_next::codec::context::Context::from_parameters(params)
                     .map_err(|e| anyhow!("audio codec context: {e}"))?;
@@ -227,12 +229,10 @@ impl Media {
                         index,
                         decoder,
                         resampler,
-                        time_base,
                         src_format,
                         src_layout,
                         src_rate,
                         out_rate: audio_rate,
-                        pending: None,
                     }),
                     codec,
                 )
@@ -260,26 +260,12 @@ impl Media {
                 input,
                 video,
                 audio,
-                duration,
                 eof: false,
+                ready_video: VecDeque::new(),
+                ready_audio: VecDeque::new(),
             },
             info,
         ))
-    }
-
-    pub fn duration(&self) -> Duration {
-        self.duration
-    }
-
-    pub fn dimensions(&self) -> (u32, u32) {
-        self.video
-            .as_ref()
-            .map(|v| (v.width, v.height))
-            .unwrap_or((0, 0))
-    }
-
-    pub fn has_audio(&self) -> bool {
-        self.audio.is_some()
     }
 
     /// Change the playback rate. Video is retimed by the clock (frames are
@@ -305,7 +291,6 @@ impl Media {
         )
         .map_err(|e| anyhow!("resampler (speed {speed}): {e}"))?;
         a.out_rate = target;
-        a.pending = None;
         // Anything already queued was resampled at the old rate.
         Ok(())
     }
@@ -348,12 +333,20 @@ impl Media {
         }
         if let Some(a) = self.audio.as_mut() {
             a.decoder.flush();
-            a.pending = None;
         }
+        // Whatever we had already pulled out belongs to the old position.
+        self.ready_video.clear();
+        self.ready_audio.clear();
     }
 
     /// Read the next packet and push it into the matching decoder.
     /// Returns `false` when the container is exhausted.
+    ///
+    /// A decoder whose input queue is full answers `EAGAIN`, which is not an
+    /// error: the packet is still good and must be retried, otherwise the
+    /// decoder loses reference frames and the picture turns into macroblocks.
+    /// To make room we take an already decoded frame out of the decoder and
+    /// keep it in `ready_video` / `ready_audio` for the next call.
     fn pump(&mut self) -> bool {
         loop {
             let mut packet = Packet::empty();
@@ -378,92 +371,88 @@ impl Media {
                 }
             }
             let idx = packet.stream();
-            if let Some(v) = self.video.as_mut() {
-                if idx == v.index {
-                    if v.decoder.send_packet(&packet).is_ok() {
+
+            if self.video.as_ref().map(|v| v.index) == Some(idx) {
+                let mut attempts = 0;
+                loop {
+                    let sent = self
+                        .video
+                        .as_mut()
+                        .map(|v| v.decoder.send_packet(&packet).is_ok())
+                        .unwrap_or(false);
+                    if sent {
                         return true;
                     }
-                    continue;
+                    if self.ready_video.len() >= MAX_READY_VIDEO {
+                        break;
+                    }
+                    let frame = match self.video.as_mut() {
+                        Some(v) => decode_video_frame(v),
+                        None => None,
+                    };
+                    match frame {
+                        Some(frame) => self.ready_video.push_back(frame),
+                        // The decoder has nothing to give: the packet itself is
+                        // unusable, so dropping it is the only option left.
+                        None => break,
+                    }
+                    attempts += 1;
+                    if attempts >= MAX_MAKE_ROOM {
+                        break;
+                    }
                 }
+                continue;
             }
-            if let Some(a) = self.audio.as_mut() {
-                if idx == a.index {
-                    if a.decoder.send_packet(&packet).is_ok() {
+
+            if self.audio.as_ref().map(|a| a.index) == Some(idx) {
+                let mut attempts = 0;
+                loop {
+                    let sent = self
+                        .audio
+                        .as_mut()
+                        .map(|a| a.decoder.send_packet(&packet).is_ok())
+                        .unwrap_or(false);
+                    if sent {
                         return true;
                     }
-                    continue;
+                    if self.ready_audio.len() >= MAX_READY_AUDIO {
+                        break;
+                    }
+                    let block = match self.audio.as_mut() {
+                        Some(a) => decode_audio_block(a),
+                        None => None,
+                    };
+                    match block {
+                        Some(samples) => self.ready_audio.push_back(samples),
+                        None => break,
+                    }
+                    attempts += 1;
+                    if attempts >= MAX_MAKE_ROOM {
+                        break;
+                    }
                 }
+                continue;
             }
         }
     }
 
     /// Next decoded video frame, if the decoder has one ready.
     pub fn next_video_frame(&mut self) -> Option<DecodedVideo> {
+        if self.video.is_none() {
+            return None;
+        }
         loop {
-            let Some(v) = self.video.as_mut() else {
-                return None;
+            // Frames we took out of the decoder to make room come first, so
+            // their order is preserved.
+            if let Some(frame) = self.ready_video.pop_front() {
+                return Some(frame);
+            }
+            let frame = match self.video.as_mut() {
+                Some(v) => decode_video_frame(v),
+                None => return None,
             };
-
-            let mut raw = RawVideoFrame::empty();
-            let got = v.decoder.receive_frame(&mut raw).is_ok();
-            if got {
-                let pts = frame_pts(raw.timestamp(), v.time_base);
-                let format = v.scaler_format;
-                let (out_w, out_h) = (v.scaler_w, v.scaler_h);
-                let mut rgba = RawVideoFrame::empty();
-                rgba.set_format(format);
-                rgba.set_width(out_w);
-                rgba.set_height(out_h);
-                unsafe {
-                    // Allocate with swscale's own output geometry: by default it
-                    // aligns rows, so `av_frame_get_buffer` with only the view
-                    // size can hand back a layout `sws_scale` refuses
-                    // (`Error::InputChanged` / `OutputChanged`).
-                    let frame = rgba.as_mut_ptr();
-                    if av_frame_get_buffer(frame, 32) < 0 {
-                        continue;
-                    }
-                }
-                let run_res = v.scaler.run(&raw, &mut rgba);
-                if run_res.is_ok() {
-                    let w = rgba.width();
-                    let h = rgba.height();
-                    let stride = rgba.stride(0);
-                    let row_bytes = (w as usize) * 4;
-                    // `Frame::data(0)` returns a slice sized by the frame buffer
-                    // pool, which can be wildly larger than the image (or zero
-                    // for freshly allocated frames). Rebuild it from the raw
-                    // pointers so the slice covers exactly what swscale wrote.
-                    let src = unsafe {
-                        let linesize = rgba.stride(0);
-                        let ptr = (*rgba.as_ptr()).data[0];
-                        if ptr.is_null() || linesize <= 0 {
-                            std::slice::from_raw_parts(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0)
-                        } else {
-                            std::slice::from_raw_parts(ptr, linesize * h as usize)
-                        }
-                    };
-                    // The scaler pads each row to `linesize`; copy row by row
-                    // into a tightly packed buffer so egui/wgpu get a valid
-                    // image with no uninitialised padding.
-                    let mut data = vec![0u8; row_bytes * h as usize];
-                    for y in 0..h as usize {
-                        let src_start = y * stride;
-                        let dst_start = y * row_bytes;
-                        if src_start + row_bytes > src.len() {
-                            break;
-                        }
-                        data[dst_start..dst_start + row_bytes]
-                            .copy_from_slice(&src[src_start..src_start + row_bytes]);
-                    }
-                    return Some(DecodedVideo {
-                        pts,
-                        width: w,
-                        height: h,
-                        data,
-                    });
-                }
-                continue;
+            if let Some(frame) = frame {
+                return Some(frame);
             }
 
             if self.eof {
@@ -481,34 +470,19 @@ impl Media {
 
     /// Next block of decoded, resampled stereo `f32` samples.
     pub fn next_audio_block(&mut self) -> Option<DecodedAudio> {
+        if self.audio.is_none() {
+            return None;
+        }
         loop {
-            {
-                let Some(a) = self.audio.as_mut() else {
-                    return None;
-                };
-                if let Some((pts, samples)) = a.pending.take() {
-                    return Some(DecodedAudio { pts, samples });
-                }
+            if let Some(samples) = self.ready_audio.pop_front() {
+                return Some(DecodedAudio { samples });
             }
-
-            let mut raw = AudioFrame::empty();
-            let got = self
-                .audio
-                .as_mut()
-                .map(|a| a.decoder.receive_frame(&mut raw).is_ok())
-                .unwrap_or(false);
-            if got {
-                let a = self.audio.as_mut().unwrap();
-                let pts = frame_pts(raw.timestamp(), a.time_base);
-                let mut out = AudioFrame::empty();
-                if a.resampler.run(&raw, &mut out).is_ok() {
-                    let samples = audio_frame_to_f32(&out);
-                    if samples.is_empty() {
-                        continue;
-                    }
-                    return Some(DecodedAudio { pts, samples });
-                }
-                continue;
+            let block = match self.audio.as_mut() {
+                Some(a) => decode_audio_block(a),
+                None => return None,
+            };
+            if let Some(samples) = block {
+                return Some(DecodedAudio { samples });
             }
 
             if self.eof {
@@ -522,10 +496,89 @@ impl Media {
             }
         }
     }
+}
 
-    pub fn is_eof(&self) -> bool {
-        self.eof
+/// Pull one frame out of `v`'s decoder and convert it to tightly packed RGBA.
+/// `None` means the decoder has no frame ready (or the conversion failed).
+fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
+    let mut raw = RawVideoFrame::empty();
+    if v.decoder.receive_frame(&mut raw).is_err() {
+        return None;
     }
+
+    let pts = frame_pts(raw.timestamp(), v.time_base);
+    let format = v.scaler_format;
+    let (out_w, out_h) = (v.scaler_w, v.scaler_h);
+    let mut rgba = RawVideoFrame::empty();
+    rgba.set_format(format);
+    rgba.set_width(out_w);
+    rgba.set_height(out_h);
+    unsafe {
+        // Allocate with swscale's own output geometry: by default it aligns
+        // rows, so `av_frame_get_buffer` with only the view size can hand back a
+        // layout `sws_scale` refuses (`Error::InputChanged` / `OutputChanged`).
+        let frame = rgba.as_mut_ptr();
+        if av_frame_get_buffer(frame, 32) < 0 {
+            return None;
+        }
+    }
+    if v.scaler.run(&raw, &mut rgba).is_err() {
+        return None;
+    }
+
+    let w = rgba.width();
+    let h = rgba.height();
+    let stride = rgba.stride(0);
+    let row_bytes = (w as usize) * 4;
+    // `Frame::data(0)` returns a slice sized by the frame buffer pool, which can
+    // be wildly larger than the image (or zero for freshly allocated frames).
+    // Rebuild it from the raw pointers so the slice covers exactly what swscale
+    // wrote.
+    let src = unsafe {
+        let linesize = rgba.stride(0);
+        let ptr = (*rgba.as_ptr()).data[0];
+        if ptr.is_null() || linesize <= 0 {
+            std::slice::from_raw_parts(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0)
+        } else {
+            std::slice::from_raw_parts(ptr, linesize * h as usize)
+        }
+    };
+    // The scaler pads each row to `linesize`; copy row by row into a tightly
+    // packed buffer so egui/wgpu get a valid image with no uninitialised
+    // padding.
+    let mut data = vec![0u8; row_bytes * h as usize];
+    for y in 0..h as usize {
+        let src_start = y * stride;
+        let dst_start = y * row_bytes;
+        if src_start + row_bytes > src.len() {
+            break;
+        }
+        data[dst_start..dst_start + row_bytes].copy_from_slice(&src[src_start..src_start + row_bytes]);
+    }
+    Some(DecodedVideo {
+        pts,
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+/// Pull one decoded block out of `a`'s decoder and resample it to packed
+/// stereo `f32`. `None` means nothing is ready right now.
+fn decode_audio_block(a: &mut AudioStream) -> Option<Vec<f32>> {
+    let mut raw = AudioFrame::empty();
+    if a.decoder.receive_frame(&mut raw).is_err() {
+        return None;
+    }
+    let mut out = AudioFrame::empty();
+    if a.resampler.run(&raw, &mut out).is_err() {
+        return None;
+    }
+    let samples = audio_frame_to_f32(&out);
+    if samples.is_empty() {
+        return None;
+    }
+    Some(samples)
 }
 
 fn frame_pts(ts: Option<i64>, time_base: Rational) -> Duration {

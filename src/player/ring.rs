@@ -51,10 +51,6 @@ impl Ring {
         head.saturating_sub(tail) as usize
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// Producer side: append `samples`, dropping the oldest data when the
     /// buffer is full so a fast decoder cannot make playback drift backwards.
     pub fn push(&self, samples: &[f32]) {

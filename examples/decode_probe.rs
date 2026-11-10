@@ -41,7 +41,6 @@ fn main() -> anyhow::Result<()> {
     println!("scaler: in_w={} in_h={} out_w={} out_h={}", scaler.input().width, scaler.input().height, scaler.output().width, scaler.output().height);
 
     let mut decoded_frames = 0usize;
-    let mut scaled = 0usize;
     let mut errors = Vec::new();
 
     while let Some((stream, packet)) = next_video_packet(&mut input, index) {
@@ -105,7 +104,6 @@ fn main() -> anyhow::Result<()> {
 
             match scaler.run(&raw, &mut rgba) {
                 Ok(()) => {
-                    scaled += 1;
                     println!("  scaler.run OK");
                     // Debug: check output frame after scaler
                     println!("  out after: format={:?} {}x{} data0_null={} linesize0={}",
@@ -122,7 +120,6 @@ fn main() -> anyhow::Result<()> {
                     let data = unsafe { std::slice::from_raw_parts(ptr, len) };
                     let mut nz = 0usize;
                     let mut sum = 0u64;
-                    let row_bytes = (w as usize) * 4;
                     for y in 0..h as usize {
                         for x in 0..w as usize {
                             let i = y * stride + x * 4;
@@ -159,7 +156,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
-    println!("decoded={decoded_frames} scaled={scaled} errors={:?}", errors);
+    println!("decoded={decoded_frames} errors={:?}", errors);
     Ok(())
 }
 

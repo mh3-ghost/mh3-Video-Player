@@ -19,7 +19,6 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
-    pub pts: Duration,
 }
 
 /// What the UI asks the player to do.
@@ -27,13 +26,10 @@ pub struct Frame {
 pub enum Command {
     Play,
     Pause,
-    Toggle,
     Stop,
     Seek(Duration),
     SeekRelative(f64),
     SetSpeed(f32),
-    Next,
-    Previous,
     Shutdown,
 }
 
@@ -54,7 +50,6 @@ pub struct Player {
     volume: f32,
     muted: bool,
     playlist: Vec<PathBuf>,
-    playlist_index: usize,
     /// Wall-clock anchor used when the file has no audio track.
     last_tick: Instant,
     /// True when the current file has an audio track *and* a working device.
@@ -85,7 +80,6 @@ impl Player {
             volume: 0.8,
             muted: false,
             playlist: Vec::new(),
-            playlist_index: 0,
             last_tick: Instant::now(),
             audio_clock_driven: false,
         }
@@ -97,10 +91,6 @@ impl Player {
 
     pub fn info(&self) -> Option<MediaInfo> {
         self.info.lock().unwrap().clone()
-    }
-
-    pub fn info_handle(&self) -> SharedInfo {
-        self.info.clone()
     }
 
     pub fn has_audio_device(&self) -> bool {
@@ -135,14 +125,6 @@ impl Player {
 
     pub fn playlist(&self) -> &[PathBuf] {
         &self.playlist
-    }
-
-    pub fn playlist_index(&self) -> usize {
-        self.playlist_index
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.info.lock().unwrap().is_some()
     }
 
     /// Open a file and start playing it.
@@ -192,9 +174,6 @@ impl Player {
         if !self.playlist.iter().any(|p| p == &path) {
             self.playlist.push(path.clone());
         }
-        if let Some(i) = self.playlist.iter().position(|p| p == &path) {
-            self.playlist_index = i;
-        }
 
         let (tx, rx) = mpsc::channel::<Frame>();
         self.frames = Some(rx);
@@ -237,14 +216,6 @@ impl Player {
         }
     }
 
-    pub fn play(&self) {
-        self.send(Command::Play);
-    }
-
-    pub fn pause(&self) {
-        self.send(Command::Pause);
-    }
-
     pub fn stop(&mut self) {
         self.send(Command::Stop);
     }
@@ -284,7 +255,7 @@ impl Player {
         // the wall clock is only a fallback for silent files (or no device).
         // Using buffered-queue emptiness here would double-advance the clock on
         // every underrun.
-        if self.sync.is_playing() && !self.sync.is_buffering() && !self.audio_clock_driven {
+        if self.sync.is_playing() && !self.audio_clock_driven {
             // No audio to drive the clock (silent file or missing device):
             // advance by wall time, scaled by the playback speed.
             let scaled = Duration::from_secs_f64(dt.as_secs_f64() * self.sync.speed() as f64);
@@ -299,10 +270,6 @@ impl Player {
         }
     }
 
-    pub fn take_frame(&mut self) -> Option<&Frame> {
-        self.last_frame.as_ref()
-    }
-
     pub fn take_frame_owned(&mut self) -> Option<Frame> {
         self.last_frame.take()
     }
@@ -315,10 +282,6 @@ impl Player {
         self.frames = None;
     }
 
-    pub fn shutdown(&mut self) {
-        self.stop_thread();
-        *self.info.lock().unwrap() = None;
-    }
 }
 
 impl Default for Player {
@@ -368,10 +331,6 @@ fn decode_loop(
                 Ok(Command::Pause) => {
                     playing = false;
                     sync.set_playing(false);
-                }
-                Ok(Command::Toggle) => {
-                    playing = !playing;
-                    sync.set_playing(playing);
                 }
                 Ok(Command::Stop) => {
                     playing = false;
@@ -436,7 +395,6 @@ fn decode_loop(
                     sync.set_speed(speed);
                     wall_anchor = Instant::now();
                 }
-                Ok(Command::Next) | Ok(Command::Previous) => {}
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -500,23 +458,15 @@ fn decode_loop(
                     width: frame.width,
                     height: frame.height,
                     data: frame.data,
-                    pts: frame.pts,
                 };
                 if out.send(out_frame).is_err() {
                     return;
                 }
-                logger::info(&format!("video sent: pts={:?} pos={:?}", frame.pts, pos));
             } else if pts > pos + VIDEO_AHEAD {
                 // We are ahead of the clock: wait a little.
                 std::thread::sleep(Duration::from_millis(2));
             } else {
                 std::thread::sleep(Duration::from_millis(1));
-            }
-            if pts > pos + Duration::from_millis(8) {
-                logger::debug(&format!(
-                    "video not due: pts={:?} pos={:?} pos+8ms={:?}",
-                    pts, pos, pos + Duration::from_millis(8)
-                ));
             }
         } else {
             std::thread::sleep(Duration::from_millis(2));

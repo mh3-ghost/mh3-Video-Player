@@ -4,7 +4,7 @@
 //! which is the only clock a video player should trust: video frames are then
 //! scheduled against it, so picture and sound cannot drift apart.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use std::time::Duration;
 
@@ -18,7 +18,6 @@ pub struct SyncState {
     pub position: Duration,
     pub duration: Duration,
     pub playing: bool,
-    pub buffering: bool,
     pub ended: bool,
 }
 
@@ -34,9 +33,6 @@ pub struct Sync {
     /// Playback rate in thousandths (1000 = normal speed).
     speed: AtomicU64,
     ended: AtomicBool,
-    /// Set while the UI asked to seek; the player thread applies it.
-    seek_us: AtomicI64,
-    buffering: AtomicBool,
 }
 
 impl Sync {
@@ -49,8 +45,6 @@ impl Sync {
             duration_us: AtomicU64::new(0),
             speed: AtomicU64::new(1000),
             ended: AtomicBool::new(false),
-            seek_us: AtomicI64::new(-1),
-            buffering: AtomicBool::new(false),
         }
     }
 
@@ -141,14 +135,6 @@ impl Sync {
         self.ended.load(Ordering::Relaxed)
     }
 
-    pub fn set_buffering(&self, buffering: bool) {
-        self.buffering.store(buffering, Ordering::Relaxed);
-    }
-
-    pub fn is_buffering(&self) -> bool {
-        self.buffering.load(Ordering::Relaxed)
-    }
-
     pub fn set_speed(&self, speed: f32) {
         self.speed
             .store((speed.clamp(0.1, 4.0) * 1000.0) as u64, Ordering::Relaxed);
@@ -158,27 +144,11 @@ impl Sync {
         self.speed.load(Ordering::Relaxed) as f32 / 1000.0
     }
 
-    /// Ask the player thread to jump to `target`.
-    pub fn request_seek(&self, target: Duration) {
-        self.seek_us
-            .store(target.as_micros() as i64, Ordering::Relaxed);
-    }
-
-    pub fn take_seek(&self) -> Option<Duration> {
-        let v = self.seek_us.swap(-1, Ordering::Relaxed);
-        if v < 0 {
-            None
-        } else {
-            Some(Duration::from_micros(v as u64))
-        }
-    }
-
     pub fn snapshot(&self) -> SyncState {
         SyncState {
             position: self.position(),
             duration: self.duration(),
             playing: self.is_playing(),
-            buffering: self.is_buffering(),
             ended: self.ended(),
         }
     }

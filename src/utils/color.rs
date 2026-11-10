@@ -19,33 +19,8 @@ impl Color {
     pub const ACCENT: Self = Color { r: 88, g: 152, b: 255, a: 255 };
     pub const ACCENT_DIM: Self = Color { r: 48, g: 88, b: 158, a: 255 };
 
-    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
-        Color { r, g, b, a: 255 }
-    }
-
-    /// Scale the color by `alpha` (0..=1) — note it scales the *channels*, so
-    /// this returns a darkened color, which is what the old code intended.
-    pub fn shade(self, factor: f32) -> Self {
-        let f = factor.clamp(0.0, 1.0);
-        Color {
-            r: (self.r as f32 * f) as u8,
-            g: (self.g as f32 * f) as u8,
-            b: (self.b as f32 * f) as u8,
-            a: self.a,
-        }
-    }
-
-    /// Same color with a different alpha channel.
-    pub const fn with_alpha(self, a: u8) -> Self {
-        Color { a, ..self }
-    }
-
     pub fn to_egui(self) -> egui::Color32 {
         egui::Color32::from_rgba_unmultiplied(self.r, self.g, self.b, self.a)
-    }
-
-    pub fn to_array(self) -> [u8; 4] {
-        [self.r, self.g, self.b, self.a]
     }
 }
 

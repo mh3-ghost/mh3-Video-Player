@@ -9,7 +9,6 @@ use crate::utils::format::format_time;
 pub mod icons {
     pub const PLAY: &str = "▶";
     pub const PAUSE: &str = "⏸";
-    pub const STOP: &str = "⏹";
     pub const BACK10: &str = "⏪";
     pub const FWD10: &str = "⏩";
     pub const BACK5: &str = "«";
@@ -17,7 +16,6 @@ pub mod icons {
     pub const VOLUME: &str = "🔊";
     pub const MUTE: &str = "🔇";
     pub const FULLSCREEN: &str = "⛶";
-    pub const OPEN: &str = "📂";
 }
 
 /// A borderless icon button that highlights on hover.
@@ -81,7 +79,6 @@ pub enum ControlAction {
     Toggle,
     SeekRelative(f64),
     SeekTo(std::time::Duration),
-    Stop,
     Volume(f32),
     ToggleMute,
     Speed(f32),
@@ -277,10 +274,6 @@ impl ControlBar {
         });
 
         actions
-    }
-
-    pub fn hover_fraction(&self) -> Option<f32> {
-        self.hover_fraction
     }
 }
 

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-use crate::player::decoder::{AUDIO_CHANNELS, AUDIO_RATE};
+use crate::player::decoder::AUDIO_RATE;
 use crate::player::ring::Ring;
 use crate::player::sync::Sync;
 
@@ -32,10 +32,6 @@ pub struct AudioBuffer {
 }
 
 impl AudioBuffer {
-    pub fn new() -> Arc<Self> {
-        Self::with_rate(AUDIO_RATE, AUDIO_CHANNELS)
-    }
-
     /// Build a buffer sized for the device's rate/channels. Two seconds of
     /// headroom keeps a short decode stall from turning into a dropout.
     pub fn with_rate(rate: u32, channels: u16) -> Arc<Self> {
@@ -66,10 +62,6 @@ impl AudioBuffer {
 
     pub fn set_eof(&self, value: bool) {
         self.eof.store(value, Ordering::Relaxed);
-    }
-
-    pub fn is_eof(&self) -> bool {
-        self.eof.load(Ordering::Relaxed)
     }
 
     /// Samples waiting in the ring (interleaved, so divide by channels for
@@ -217,11 +209,4 @@ impl AudioOutput {
         })
     }
 
-    pub fn play(&self) -> Result<()> {
-        Ok(self._stream.play()?)
-    }
-
-    pub fn pause(&self) -> Result<()> {
-        Ok(self._stream.pause()?)
-    }
 }

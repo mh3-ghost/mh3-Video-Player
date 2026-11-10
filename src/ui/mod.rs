@@ -459,9 +459,6 @@ impl App {
                 if snapshot.ended {
                     controls::overlay_badge(painter, rect, "End of file");
                 }
-                if snapshot.buffering {
-                    controls::overlay_badge(painter, rect, "Buffering...");
-                }
 
                 // Click on the picture toggles play/pause (single click).
                 let response = ui.interact(
@@ -518,7 +515,6 @@ impl App {
                             ControlAction::Toggle => self.player.toggle_play(),
                             ControlAction::SeekRelative(d) => self.player.seek_relative(d),
                             ControlAction::SeekTo(t) => self.player.seek(t),
-                            ControlAction::Stop => self.player.stop(),
                             ControlAction::Volume(v) => self.player.set_volume(v),
                             ControlAction::ToggleMute => self.player.toggle_mute(),
                             ControlAction::Speed(s) => self.player.set_speed(s),
