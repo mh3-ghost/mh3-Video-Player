@@ -103,12 +103,15 @@ pub struct ControlState<'a> {
 /// The bottom control bar: timeline + transport buttons.
 pub struct ControlBar {
     hover_fraction: Option<f32>,
+    /// Pointer position while scrubbing; the seek itself is issued on release.
+    scrub_fraction: Option<f32>,
 }
 
 impl ControlBar {
     pub fn new() -> Self {
         Self {
             hover_fraction: None,
+            scrub_fraction: None,
         }
     }
 
@@ -117,7 +120,6 @@ impl ControlBar {
 
         let duration_s: f32 = state.duration.as_secs_f32().max(0.001);
         let position_s = state.position.as_secs_f32().min(duration_s);
-        let current = position_s / duration_s;
 
         // ---- timeline ----
         let height: f32 = 6.0;
@@ -128,6 +130,21 @@ impl ControlBar {
         );
         let bar = egui::Rect::from_center_size(rect.center(), Vec2::new(width, height));
         let rounding = egui::Rounding::same(height * 0.5);
+
+        // While the pointer is held down the bar follows the pointer: the
+        // decoder is not touched until the drag is released.
+        let dragging = response.dragged();
+        let pointer_frac = response
+            .interact_pointer_pos()
+            .map(|p| ((p.x - bar.min.x) / width).clamp(0.0, 1.0));
+        if dragging {
+            self.scrub_fraction = pointer_frac;
+        }
+        let current = if dragging {
+            self.scrub_fraction.unwrap_or(position_s / duration_s)
+        } else {
+            position_s / duration_s
+        };
 
         let painter = ui.painter();
         painter.rect_filled(bar, rounding, Color::ELEVATED.to_egui());
@@ -148,19 +165,28 @@ impl ControlBar {
             );
         }
 
-        if response.dragged() || response.clicked() {
-            if let Some(pointer) = response.interact_pointer_pos() {
-                let frac = ((pointer.x - bar.min.x) / width).clamp(0.0, 1.0);
+        // Seek on click, and on the frame the drag ends. Seeking every frame
+        // while the pointer moves would issue dozens of demuxer seeks per
+        // second (each one flushes both decoders), which stalls the decode
+        // thread and makes playback race ahead once the drag stops.
+        if response.drag_stopped() || response.clicked() {
+            if let Some(frac) = pointer_frac {
+                self.scrub_fraction = None;
                 let target = std::time::Duration::from_secs_f32(duration_s * frac);
                 actions.push(ControlAction::SeekTo(target));
             }
         }
 
         // ---- time labels ----
-        let shown = self
-            .hover_fraction
-            .map(|f| std::time::Duration::from_secs_f32(duration_s * f))
-            .unwrap_or(state.position);
+        let shown = if dragging {
+            self.scrub_fraction
+                .map(|f| std::time::Duration::from_secs_f32(duration_s * f))
+                .unwrap_or(state.position)
+        } else {
+            self.hover_fraction
+                .map(|f| std::time::Duration::from_secs_f32(duration_s * f))
+                .unwrap_or(state.position)
+        };
 
         ui.horizontal(|ui| {
             ui.label(

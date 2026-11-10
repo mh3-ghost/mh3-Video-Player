@@ -1,11 +1,13 @@
 # Rust
 target/
 **/*.rs.bk
-Cargo.lock
 
 # Cargo registry cache (downloaded crate sources)
 .cargo/registry/
 .cargo/git/
+.cargo/.global-cache
+.cargo/.package-cache
+.cargo/.package-cache-mutate
 
 # IDE
 .vscode/
@@ -16,6 +18,7 @@ Cargo.lock
 # OS
 .DS_Store
 Thumbs.db
+nul
 
 # Logs
 *.log

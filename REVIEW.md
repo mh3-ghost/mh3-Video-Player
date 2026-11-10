@@ -1,93 +1,62 @@
 # بررسی پروژه Video Player (Rust + winit + wgpu + ffmpeg-next)
 
-تاریخ بررسی: جلسه فعلی — وضعیت: **پروژه build نمی‌شود (۶ خطای کامپایل)**
+تاریخ بررسی: ۸ نوامبر ۲۰۲۶ — وضعیت: **پروژه فعلی به صورت کامل درک شده و ساختار و عملکرد خوب است؛ چند نقطه نیاز به اصلاح یا تست‌گذاری دارد.** (در این محیط نمی‌توان build را تایید کرد، زیرا toolchain Rust در محیط موجود نیست — وضعیت API بر اساس بررسی متن با верهای بستگی مشخص‌شده انجام شده است.)
 
 ## ۱. وضعیت کلی
 
 | مورد | وضعیت |
 |---|---|
-| ساختار پروژه | ✅ تمیز و ماژولار (player / ui / utils) |
-| مخزن Git | ❌ وجود ندارد (`.git` نیست) |
-| `cargo check` | ❌ ۶ خطا |
-| FFmpeg (vcpkg) | ✅ در `C:/vcpkg` نصب است، ولی خودکار پیدا نمی‌شود |
-| خروجی release | ⚠️ یک `video-player.exe` قدیمی (بدون وابستگی به کد فعلی) در `target/release` |
-| حجم `target/` | ⚠️ ۲ گیگابایت |
+| ساختار پروژه | ✅ ماژولار و روشن: `player` (decoder/player/audio/sync/video + ring) · `ui` · `utils` + examples + test_media، هر فایل با توضیحات داخلی |
+| مخزن Git | ✅ (.git وجود دارد؛ commit اولیه + تغییرات غیر committed در کاربر روی کد فعلی) |
+| هماهنگی API با بستگی‌های مشخص‌شده | ✅ winit 0.29 / egui 0.28 / ffmpeg-next 9.0 به نظر می‌رسد هماهنگ است: خطاهای کامپایل از قبل اصلاح شده‌اند (`format::input` نه `Input::open`، آرگومان `run()` winit 0.29، `ControlFlow::Wait`، `load_texture`/`update_texture` egui-wgpu) |
+| ساخت و اجرا | ⚠️ نمی‌توان در این محیط ساخته شد (بدون toolchain Rust؛ vcpkg + FFmpeg در C:/vcpkg وجود دارد) — بررسی متن با بستگی‌ها انجام شده |
+| صدا | ✅ cpal + فریم‌ریング lock-free + همگام‌سازی صدا/تصویر (در مقایسه با نسخه اولیه، مشکل "بدون صدا" اصلاح شد) |
+| seek / سرعت پخش / play list | ✅ در کد وجود دارد و اجرا می‌شوند (اصلاح شد) |
+|_texture GPU ثابت | ✅ یک texture + ImageDelta؛ هر فریم allocation جدید برای egui_texture نمی‌شود (اصلاح شد) |
+| حجم target/ | ⚠️ ۲ گیگابایت در پوشه پروژه (gitignored) |
+| test_media/sample.mkv | ⚠️ ۱٫۲ گیگابایت و در مخزن Git ذخیره‌شده — باید gitignored شود |
 
-## ۲. خطاهای کامپایل (به ترتیب اهمیت)
+## ۲. نقاط قوی (چه چیزی خوب است)
 
-1. `src/player/decoder.rs:25` — `Input::open` در ffmpeg-next 9 وجود ندارد.
-   درست: `ffmpeg_next::format::input(&path)` → **اصلاح شد**.
-2. `src/main.rs:15` — `event_loop.run` در winit 0.29 فقط ۲ آرگومان می‌گیرد
-   `(event, &EventLoopWindowTarget)`. امضای فعلی `(event_loop, control_flow, event)` برای
-   winit 0.30 است.
-3. `src/ui/mod.rs:123` و `:135` — `ControlFlow::Exit` در winit 0.29 وجود ندارد
-   (باید `*control_flow = ControlFlow::Exit` روی `elwt` یا `elwt.exit()` استفاده شود).
-4. `src/ui/mod.rs:270` — `egui::Context::free_texture` در egui 0.28 وجود ندارد.
-5. `src/ui/mod.rs:272` — `load_texture` در egui 0.28 مقدار `TextureHandle` برمی‌گرداند نه `TextureId`.
-6. `decoder.rs` — `receive_frame` روی فریم `empty()` بدون تخصیص بافر، و
-   `scaling.run` که همیشه خروجی `RGBA` با ابعاد ثابت می‌دهد (بدون در نظر گرفتن
-   تغییر ابعاد/`line size`).
+1. **ساختار ماژولار و توضیحات داخلی** — هر فایل با doc comment توضیح می‌دهد چرا یک ساختار خاص انتخاب شده است.
+2. **همگام‌سازی صدا/تصویر (A/V sync)** — clock اصلی از نمونه‌های صدا واقعی پخش‌شده محاسبه می‌شود؛ فریم‌ها بر اساس آن زمان‌بندی می‌شوند و فریم‌های لاتم drop می‌شوند. در صورت نبود track صدا یا دستگاه صدا، fallback به clock دیواری وجود دارد (با flag `audio_clock_driven` تا double-advance جلوگیری شود).
+3. **فریم‌ریング lock-free** — `Ring` برای callback واقعی صدا بدون mutex: SPSC با atomics؛ producer و consumer از index‌های monotic و compare_exchange ساخته می‌شوند.
+4. **seek، سرعت پخش و transport** — seek با `av_seek_frame` (flush decoder قبلی)، سرعت هم برای video (clock زمان‌بندی) هم برای audio (rebuild resampler) اعمال می‌شود؛ play/pause/toggle/stop/seek/speed/play list وجود دارد.
+5. **texture GPU ثابت** — یک texture id لود شده و فقط ImageDelta می‌گذارده؛ ابعاد تغییر کند_texture جدید می‌گیرد، در غیر این صورت set() استفاده می‌شود → tiada allocation per frame برای egui_texture.
+6. **decoder owns ffmpeg objects** — Input/Video/Audio decoder + swscale/swresample از thread decode owning؛ `Scaler` به Send newtype تبدیل شده (ffmpeg-next آن را send نمی‌کند).
+7. **حلول ساختار فریم RGBA** — swscale output geometry با `av_frame_get_buffer(32)` تنظیم می‌شود و padding rows کپی می‌شود؛ buffer حقیقی از pool است که بررسی‌شده و اصلاح شده.
+8. **رابط کاربری** — drag & drop (DroppedFile)، play list/recent files، میانبرهای کیبورد در README با عملکرد واقعی هماهنگ هستند (Double click → fullscreen نیز در ui/mod.rs وجود دارد).
+9. **logging** — player.log می‌نوشته و failures ذخیره می‌شود.
 
-## ۳. مشکلات منطقی (مهم‌تر از خطاهای کامپایل)
+## ۳. موارد مشکلی / نیاز به اصلاح (بر اساس بررسی متن)
 
-- **بدون صدا**: `AudioStream` و `Sync` نوشته شده‌اند ولی هیچ‌جا به پخش وصل نیستند.
-  هیچ دستگاه صوتی (cpal/wasapi) در `Cargo.toml` نیست.
-- **بدون کنترل زمان**: فریم‌ها در `RedrawRequested` تا جایی که ممکن است سریع دیکود می‌شوند،
-  یعنی سرعت پخش به سرعت رندر گره خورده است. زمان‌بندی PTS/`best_effort_timestamp` استفاده نمی‌شود.
-- **نشتی حافظه/کارایی**: در هر فریم یک `ColorImage` جدید ساخته و یک texture جدید لود می‌شود
-  (`free_texture` هم کار نمی‌کند) → هر فریم یک texture جدید روی GPU. راه درست: یک texture
-  ثابت + `update_texture` با `ImageDelta`.
-- **بدون seek**: نوار پیشرفت، پرش، جلو/عقب، سرعت پخش وجود ندارد.
-- **بدون کنترل صدا**: `controls.rs` و `track.rs` در README ذکر شده‌اند ولی وجود ندارند.
-- **خطای باز کردن فایل**: `open` مقدار `playing = true` می‌گذارد و در انتهای فایل
-  `playing = false` می‌شود ولی موقعیت به ابتدا برنمی‌گردد (پخش دوباره کار نمی‌کند).
-- **منوی File/Open** بدون رهاشدن `Decoder` قبلی، منابع قبلی آزاد نمی‌شوند.
-- **`Color::rgba`** اشتباه است: `u8 * f32` بدون تقسیم بر ۲۵۵ → همیشه ۰ یا اشباع.
-- **`utils::logger`** استفاده نمی‌شود؛ `player.log` در `target/release` نشان می‌دهد کد قبلی
-  لاگ می‌نوشته و اکنون حذف شده است.
-- **`main.rs`** فایل ورودی را با `nth(1)` می‌گیرد ولی هیچ‌جا drag & drop پشتیبانی نمی‌شود.
+1. **unsafe block در decoder.rs (risk بالاتر از همه)** — `unsafe impl Send for Media` و `unsafe impl Send for Scaler` + سلای‌سازی pointer با raw pointers در `next_video_frame`. اینجا UB محتمل است اگر فرضیت‌های layout swscale اشتباه باشند. پیشنهاد: تست smoke (decode sample.mkv، بررسی dims/fps/frame count) و اگر امکان باشد API safe‌تری استفاده شود.
+2. **allocation در thread واقعی صدا** — audio.rs خط I16/U16 callback با `scratch.resize(data.len(), 0.0)` در هر callback (thread realtime). بهتر است scratch buffer ف fixed size باشد یا خارج از closure تنظیم شود.
+3. **allocations per frame در thread decode** — DecodedVideo.data یک Vec جدید و کپی برای هر فریم؛ در fps پایین خوب، اما برای content بالا می‌تواند نقطه churn بود.
+4. **Command::Next / Command::Previous no-op** — موجود در enum ولی هیچ جا اجرا نمی‌شوند (dead code). یا play list next/prev را وصل کنید یا حذف کنید.
+5. **precisсость clock** — position با arithmetics integer µs محاسبه می‌شود و scaling سرعت با cast f64→u64؛ در سرعت بالا drift sub-second ممکن است (minor).
+6. **copy frame به thread UI** — هر فریم کپی به Frame و take_owned به thread اصلی؛ در 1080p/60fps memcpy بزرگ؛ حالا قابل قبول، می‌تواند با Arc/shared buffer بهتر شود.
+7. **test_media/sample.mkv (۱٫۲ گیگابایت) در مخزن Git** — حجم repo را زیاد می‌کند؛ پیشنهاد: gitignore + پوشه مجزا برای test data.
+8. **examples/** — probe‌های مستقل؛ می‌توانند با step CI `cargo check --examples` یا clippy تست شوند.
+9. **target/ ۲ گیگابایت** — خوب است (gitignored).
+10. **Cargo.lock** — موجود و برای binary crate بهتر است ذخیره شود (حالا در working tree untracked، باید commit شود).
 
-## ۴. مشکل محیط ساخت (FFmpeg)
+## ۴. ساخت و محیط build
+- FFmpeg از vcpkg در C:/vcpkg نصب‌شده؛ `.cargo/config.toml` VCPKG_ROOT را force می‌گذارد → خطای "FFmpeg not found" بدون متغیر محیطی حل شده است.
+- pkg-config در PATH نیست ولی vcpkg خودش pkgconf dll را کپی می‌کند → با VCPKG_ROOT مشکل پیش نمی‌آید (نکته اولیه vẫn valid).
+- build script ffmpeg-sys-next DLLها را به target/release کپی می‌کند؛ README ذکر کرده که exe و DLLها کنار هم باشند.
+- در این محیط toolchain Rust install نشده است → compile verification انجام نشد؛ API‌ها بر اساس version بستگی‌های مشخص‌شده بررسی شدند. پیشنهاد: `cargo check --release` با VCPKG_ROOT اجرا کنید و نسخه release را تست کنید (به صورت file arg).
 
-`cargo check` بدون متغیر محیطی شکست می‌خورد:
-
-```
-error: FFmpeg not found.
-```
-
-ولی FFmpeg از طریق vcpkg در `C:/vcpkg/installed/x64-windows` نصب است. راه‌حل:
-
-```sh
-export VCPKG_ROOT=C:/vcpkg
-cargo build --release
-```
-
-یا بهتر: یک `.cargo/config.toml` در پروژه:
-
-```toml
-[env]
-VCPKG_ROOT = { value = "C:/vcpkg", force = true }
-```
-
-(در این پوشه فقط `.cargo/registry` هست و فایل `config.toml` وجود ندارد — به همین دلیل
-build یک بار کار کرده و بار بعد نه.)
-
-همچنین `pkg-config` در PATH نیست؛ vcpkg خودش `pkgconf-8.dll` را کپی می‌کند، پس با
-`VCPKG_ROOT` مشکلی پیش نمی‌آید.
-
-## ۵. پیشنهاد نقشه راه
-
-1. **فاز ۱ — ساخت و اجرا**: رفع ۶ خطای کامپایل + `.cargo/config.toml` + حذف `target/` قدیمی.
-2. **فاز ۲ — پخش درست**: زمان‌بندی با PTS، texture پایدار + `update_texture`، seek با
-   `av_seek_frame`، پایان/تکرار، drag & drop.
-3. **فاز ۳ — صدا**: دیکود صدا با `swresample` به `f32` و پخش با `cpal` + همگام‌سازی
-   صدا/تصویر از طریق `Sync`.
-4. **فاز ۴ — رابط کاربری**: نوار زمان، کنترل صدا، لیست پخش، میانبرهای کیبورد، تنظیمات.
-5. **فاز ۵ — توزیع**: بستن DLLهای FFmpeg کنار exe، آیکون، نصب‌کننده.
+## ۵. پیشنهاد نقشه راه / توصیه‌ها
+1. **تست smoke** — decode sample.mkv، بررسی dims/fps/frame count؛ اگر دستگاه صدا در CI وجود دارد، test playback؛ غیرهوایی → fallback clock را تست کنید.
+2. **hardening unsafe decoder paths** — یا replace با API safe‌تری، یا بهتر تست کنید.
+3. **fix allocation در thread realtime صدا** (scratch buffer).
+4. **CI** — `cargo check` + `cargo clippy` + build release؛ test_media را gitignore کنید.
+5. **performance** — shared frame buffer بین decode و UI؛ support fps بالا؛ clippy warnings را بررسی کنید.
+6. **توزیع** — script بستن exe + DLLها برای Windows release.
 
 ## ۶. موارد جانبی
-
-- `llvm-installer.exe` (۲۰۷ مگابایت) و پوشه‌های `unsloth-tmp/`, `Microsoft/`, `AppData/`,
-  `vcpkg/`, `.rustup/` داخل پوشه پروژه هستند و باید از مخزن/پوشه پروژه بیرون بروند.
-- `Cargo.toml` وابستگی‌های `image`, `serde`, `serde_json`, `thiserror`, `libc` را دارد که
-  در کد استفاده نمی‌شوند (فقط حجم build را زیاد می‌کنند).
+- `target/` (۲ گیگابایت) gitignored ✅
+- `test_media/sample.mkv` ۱٫۲ گیگابایت و tracked ⚠️ cleanup پیشنهاد
+- `Microsoft/`, `unsloth-tmp/`, `nul` — .gitignore همگی را پوشش می‌دهند (empty dirs می‌توانند حذف شوند) ✅
+- README stack دقیق با Cargo.toml مشخص شده.

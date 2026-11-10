@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use std::time::Duration;
 
-use crate::player::decoder::AUDIO_CHANNELS;
+/// Output channels the audio clock counts in. Kept in sync with the device by
+/// `set_channels`; every other place that converts samples to frames uses this.
+pub static CLOCK_CHANNELS: AtomicU64 = AtomicU64::new(2);
 
 /// Snapshot of the player state, cheap to copy into the UI each frame.
 #[derive(Debug, Clone, Copy, Default)]
@@ -56,6 +58,17 @@ impl Sync {
         self.sample_rate.store(rate as u64, Ordering::Relaxed);
     }
 
+    /// Channel count of the output stream. `position()` divides the played
+    /// sample count by this to get whole frames; assuming stereo on a mono or
+    /// 5.1 device made the clock run at the wrong rate.
+    pub fn set_channels(&self, channels: u16) {
+        CLOCK_CHANNELS.store(channels.max(1) as u64, Ordering::Relaxed);
+    }
+
+    pub fn channels(&self) -> u64 {
+        CLOCK_CHANNELS.load(Ordering::Relaxed).max(1)
+    }
+
     pub fn set_duration(&self, d: Duration) {
         self.duration_us
             .store(d.as_micros() as u64, Ordering::Relaxed);
@@ -81,8 +94,19 @@ impl Sync {
         let anchor = self.anchor_us.load(Ordering::Relaxed);
         let samples = self.played_samples.load(Ordering::Relaxed);
         let rate = self.sample_rate.load(Ordering::Relaxed).max(1);
-        let frames = samples / AUDIO_CHANNELS as u64;
+        let channels = self.channels();
+        let frames = samples / channels;
         let elapsed_us = frames.saturating_mul(1_000_000) / rate;
+        // The device consumes one second of samples per wall-clock second, but
+        // at 2x that second of audio covers two seconds of media. Audio is
+        // retimed by resampling (see `Media::set_speed`), so the media clock
+        // must be scaled here as well.
+        let speed = self.speed();
+        let elapsed_us = if (speed - 1.0).abs() > f32::EPSILON {
+            (elapsed_us as f64 * speed as f64) as u64
+        } else {
+            elapsed_us
+        };
         let pos = anchor.saturating_add(elapsed_us);
         let duration = self.duration_us.load(Ordering::Relaxed);
         if duration > 0 && pos > duration {

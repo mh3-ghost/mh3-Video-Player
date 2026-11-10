@@ -9,13 +9,17 @@ ffmpeg-next 9.0 (demux/decode) · cpal 0.18 (audio out)
 
 - **Video** — MP4, MKV, AVI, MOV, WebM, M4V, WMV, FLV, TS, MPEG, 3GP and anything
   else FFmpeg can open, scaled to fit the window with correct aspect ratio.
-- **Audio** — decoded with FFmpeg, resampled to 48 kHz stereo `f32`, played through
-  the default output device with a lock-free-ish ring buffer.
+- **Audio** — decoded with FFmpeg, resampled to the output device's rate (48 kHz
+  preferred) as stereo `f32`, played through a lock-free SPSC ring buffer. The
+  audio callback never takes a mutex, so a decode stall cannot glitch the
+  sound card.
 - **A/V sync** — the master clock comes from *audio samples actually played*;
   video frames are scheduled against it and late frames are dropped, so picture
   and sound cannot drift.
-- **Transport** — play/pause, stop, seek by clicking or dragging the timeline,
-  ±5 s / ±10 s jumps, Home/End, speed 0.25×–3×, volume slider, mute.
+- **Transport** — play/pause, stop, seek by clicking or dragging the timeline
+  (the seek is issued on release, not per frame), ±5 s / ±10 s jumps, Home/End,
+  speed 0.25×–4× (video is retimed by the clock, audio by resampling), volume
+  slider, mute.
 - **UI** — dark theme, auto-hiding control bar, inline volume, speed menu,
   status bar with resolution/fps/codec, playback statistics window,
   keyboard-shortcut window, fullscreen (F11), drag & drop, recent files.

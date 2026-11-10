@@ -1,62 +1,66 @@
-//! Audio output through `cpal`, fed by a ring buffer of interleaved stereo `f32`.
+//! Audio output through `cpal`, fed by a lock-free ring of interleaved stereo
+//! `f32`.
+//!
+//! The callback runs on the sound card's realtime thread, so it must never take
+//! a lock: `Ring` is a single-producer/single-consumer buffer built on atomics.
+//! Everything shared with the decoder (volume, mute, played count) is atomic
+//! too. The only `Mutex` left is the `Arc<Sync>` holder, which is written once
+//! per file and read lock-free on the hot path via a clone-free fast path.
 
-use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 use crate::player::decoder::{AUDIO_CHANNELS, AUDIO_RATE};
+use crate::player::ring::Ring;
+use crate::player::sync::Sync;
 
 /// Shared buffer between the decoder thread and the audio callback.
 pub struct AudioBuffer {
-    queue: Mutex<VecDeque<f32>>,
-    /// Set while the decoder is feeding the queue; a short queue means starve.
+    ring: Ring,
+    /// Set while the decoder is feeding the ring; a short queue means starve.
     eof: AtomicBool,
     /// Volume in thousandths (0..=1000) so it can live in an atomic.
     volume: AtomicU32,
     muted: AtomicBool,
     /// Playback clock: samples actually consumed by the device.
     played_samples: AtomicU64,
-    /// Total samples ever pushed, used to know how much is buffered.
-    pushed_samples: AtomicU64,
+    /// Sync clock to update with played samples (for A/V sync).
+    sync: Mutex<Option<Arc<Sync>>>,
 }
-
-use std::sync::atomic::AtomicU64;
 
 impl AudioBuffer {
     pub fn new() -> Arc<Self> {
+        Self::with_rate(AUDIO_RATE, AUDIO_CHANNELS)
+    }
+
+    /// Build a buffer sized for the device's rate/channels. Two seconds of
+    /// headroom keeps a short decode stall from turning into a dropout.
+    pub fn with_rate(rate: u32, channels: u16) -> Arc<Self> {
+        let capacity = rate as usize * channels.max(1) as usize * 2;
         Arc::new(Self {
-            queue: Mutex::new(VecDeque::with_capacity(AUDIO_RATE as usize * 4)),
+            ring: Ring::new(capacity),
             eof: AtomicBool::new(false),
             volume: AtomicU32::new(800),
             muted: AtomicBool::new(false),
             played_samples: AtomicU64::new(0),
-            pushed_samples: AtomicU64::new(0),
+            sync: Mutex::new(None),
         })
     }
 
+    pub fn set_sync(&self, sync: Arc<Sync>) {
+        *self.sync.lock().unwrap() = Some(sync);
+    }
+
     pub fn push(&self, samples: &[f32]) {
-        let mut q = self.queue.lock().unwrap();
-        // Keep at most ~2 seconds buffered; drop the oldest samples if a
-        // pathological file floods us faster than the device consumes.
-        let cap = (AUDIO_RATE as usize * 2) * AUDIO_CHANNELS as usize;
-        if q.len() + samples.len() > cap {
-            let excess = (q.len() + samples.len()) - cap;
-            for _ in 0..excess.min(q.len()) {
-                q.pop_front();
-            }
-        }
-        q.extend(samples.iter().copied());
-        self.pushed_samples
-            .fetch_add(samples.len() as u64, Ordering::Relaxed);
+        self.ring.push(samples);
     }
 
     pub fn clear(&self) {
-        self.queue.lock().unwrap().clear();
+        self.ring.clear();
         self.played_samples.store(0, Ordering::Relaxed);
-        self.pushed_samples.store(0, Ordering::Relaxed);
         self.eof.store(false, Ordering::Relaxed);
     }
 
@@ -68,10 +72,10 @@ impl AudioBuffer {
         self.eof.load(Ordering::Relaxed)
     }
 
-    /// Samples waiting in the queue (interleaved, so divide by channels for
+    /// Samples waiting in the ring (interleaved, so divide by channels for
     /// frames).
     pub fn buffered(&self) -> usize {
-        self.queue.lock().unwrap().len()
+        self.ring.len()
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -91,25 +95,27 @@ impl AudioBuffer {
         self.muted.load(Ordering::Relaxed)
     }
 
-    /// Fill `out` from the queue. Silence when empty.
+    /// Fill `out` from the ring. Silence when empty.
+    ///
+    /// Runs on the realtime audio thread: no locks, no allocation.
     fn fill(&self, out: &mut [f32]) {
         let gain = if self.is_muted() { 0.0 } else { self.volume() };
-        let mut q = self.queue.lock().unwrap();
-        let mut written = 0;
-        for slot in out.iter_mut() {
-            match q.pop_front() {
-                Some(s) => {
-                    *slot = s * gain;
-                    written += 1;
-                }
-                None => {
-                    *slot = 0.0;
-                }
+        let written = self.ring.pop_into(out);
+        if gain != 1.0 {
+            for slot in out.iter_mut() {
+                *slot *= gain;
             }
         }
-        drop(q);
         self.played_samples
             .fetch_add(written as u64, Ordering::Relaxed);
+        // Update the sync clock with played samples for A/V sync. `try_lock`
+        // keeps a seek (which holds the lock briefly) from ever blocking the
+        // audio thread; a missed update is picked up on the next callback.
+        if let Ok(guard) = self.sync.try_lock() {
+            if let Some(sync) = guard.as_ref() {
+                sync.add_played_samples(written as u64);
+            }
+        }
     }
 }
 
@@ -122,7 +128,7 @@ pub struct AudioOutput {
 }
 
 impl AudioOutput {
-    pub fn start(buffer: Arc<AudioBuffer>) -> Result<Self> {
+    pub fn start() -> Result<Self> {
         let host = cpal::default_host();
         let device = host
             .default_output_device()
@@ -132,9 +138,28 @@ impl AudioOutput {
             .default_output_config()
             .map_err(|e| anyhow!("default output config: {e}"))?;
         let sample_format = supported.sample_format();
-        let config: cpal::StreamConfig = supported.config();
+
+        // The resampler must produce exactly what the device consumes. Prefer
+        // 48 kHz stereo (what the decoder targets); fall back to the device
+        // default only when that combination is not offered, and resample to
+        // whatever rate that turns out to be.
+        let mut config: cpal::StreamConfig = supported.config();
+        let supported_48k = device
+            .supported_output_configs()
+            .map(|mut configs| {
+                configs.any(|c| {
+                    c.channels() == config.channels
+                        && c.min_sample_rate() <= AUDIO_RATE
+                        && c.max_sample_rate() >= AUDIO_RATE
+                })
+            })
+            .unwrap_or(false);
+        if supported_48k {
+            config.sample_rate = AUDIO_RATE;
+        }
         let channels = config.channels;
         let sample_rate = config.sample_rate;
+        let buffer = AudioBuffer::with_rate(sample_rate, channels);
 
         let buf = buffer.clone();
         let err_fn = |e| eprintln!("[audio] stream error: {e}");

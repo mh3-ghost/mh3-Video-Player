@@ -663,32 +663,15 @@ impl App {
         let Some(mut egui_state) = self.egui_state.take() else { return };
         let egui_ctx = self.egui_ctx.clone();
 
-        // Collect the newest decoded frame and push it to the texture.
-        self.player.poll();
-        if let Some(frame) = self.player.take_frame_owned() {
-            {
-                // DEBUG: dump the first decoded frame as RGB for verification.
-                let mut rgb = Vec::with_capacity((frame.width * frame.height * 3) as usize);
-                let mut i = 0usize;
-                while i + 4 <= frame.data.len() {
-                    rgb.extend_from_slice(&frame.data[i..i + 3]);
-                    i += 4;
-                }
-                let _ = std::fs::write(
-                    format!("frame_{}x{}.rgb", frame.width, frame.height),
-                    &rgb,
-                );
-                logger::info(&format!(
-                    "DEBUG dumped {}x{} framebuffer {} bytes",
-                    frame.width, frame.height, rgb.len()
-                ));
-            }
-            self.texture
-                .upload(&egui_ctx, frame.width, frame.height, &frame.data);
-        }
-
         let raw_input = egui_state.take_egui_input(&window);
         let full_output = egui_ctx.run(raw_input, |ctx| {
+            // Collect the newest decoded frame and push it to the texture
+            // *during* the egui frame so egui tracks it in textures_delta.
+            self.player.poll();
+            if let Some(frame) = self.player.take_frame_owned() {
+                self.texture
+                    .upload(ctx, frame.width, frame.height, &frame.data);
+            }
             self.build_ui(ctx);
         });
         egui_state.handle_platform_output(&window, full_output.platform_output);
@@ -712,7 +695,12 @@ impl App {
             }
         }
 
-        let Some(gfx) = self.gfx.as_mut() else { return };
+        // `egui_state` was taken above; every early return must put it back or the
+        // next `render()` bails out at `take()` and the window freezes forever.
+        let Some(gfx) = self.gfx.as_mut() else {
+            self.egui_state = Some(egui_state);
+            return;
+        };
 
         let frame = match gfx.surface.get_current_texture() {
             Ok(f) => f,
@@ -770,13 +758,3 @@ impl App {
         }
     }
 }
-
-impl Drop for App {
-    fn drop(&mut self) {
-        self.player.shutdown();
-    }
-}
-
-
-
-

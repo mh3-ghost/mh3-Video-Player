@@ -57,14 +57,22 @@ pub struct Player {
     playlist_index: usize,
     /// Wall-clock anchor used when the file has no audio track.
     last_tick: Instant,
+    /// True when the current file has an audio track *and* a working device.
+    /// The wall-clock fallback must never run alongside the audio clock or the
+    /// position advances twice (queue drains -> `advance()` + `add_played_samples()`).
+    audio_clock_driven: bool,
 }
 
 impl Player {
     pub fn new() -> Self {
         let (tx, _rx) = mpsc::channel();
-        let audio = AudioOutput::start(AudioBuffer::new()).ok();
+        let audio = AudioOutput::start().ok();
         let sample_rate = audio.as_ref().map(|a| a.sample_rate).unwrap_or(48_000);
         let sync = Arc::new(Sync::new(sample_rate));
+        if let Some(a) = audio.as_ref() {
+            sync.set_channels(a.channels);
+            a.buffer.set_sync(sync.clone());
+        }
         Self {
             sync,
             info: Arc::new(Mutex::new(None)),
@@ -79,6 +87,7 @@ impl Player {
             playlist: Vec::new(),
             playlist_index: 0,
             last_tick: Instant::now(),
+            audio_clock_driven: false,
         }
     }
 
@@ -144,7 +153,16 @@ impl Player {
         self.sync.set_ended(false);
         self.sync.reset_clock(Duration::ZERO);
 
-        let (media, media_info) = Media::open(path.to_string_lossy().as_ref())?;
+        // Resample to whatever the output device actually runs at.
+        let target_rate = self
+            .audio
+            .as_ref()
+            .map(|a| a.sample_rate)
+            .unwrap_or(crate::player::decoder::AUDIO_RATE);
+        let (media, media_info) = Media::open_with_audio(
+            path.to_string_lossy().as_ref(),
+            target_rate,
+        )?;
         self.sync.set_duration(media_info.duration);
         let info_copy = MediaInfo {
             path: media_info.path.clone(),
@@ -164,7 +182,12 @@ impl Player {
             a.buffer.set_volume(self.volume);
             a.buffer.set_muted(self.muted);
             self.sync.set_sample_rate(a.sample_rate);
+            self.sync.set_channels(a.channels);
+            a.buffer.set_sync(self.sync.clone());
         }
+        // Only the audio device may drive the clock, and only when this file
+        // actually has a track to play. Otherwise the wall clock does it.
+        self.audio_clock_driven = media_info.has_audio && self.audio.is_some();
 
         if !self.playlist.iter().any(|p| p == &path) {
             self.playlist.push(path.clone());
@@ -256,13 +279,12 @@ impl Player {
             }
         }
 
-        let has_audio = self
-            .audio
-            .as_ref()
-            .map(|a| a.buffer.buffered() > 0)
-            .unwrap_or(false);
-
-        if self.sync.is_playing() && !self.sync.is_buffering() && !has_audio {
+        // Exactly one clock drives the position. When the file has a real audio
+        // track the device callback advances it through `add_played_samples`;
+        // the wall clock is only a fallback for silent files (or no device).
+        // Using buffered-queue emptiness here would double-advance the clock on
+        // every underrun.
+        if self.sync.is_playing() && !self.sync.is_buffering() && !self.audio_clock_driven {
             // No audio to drive the clock (silent file or missing device):
             // advance by wall time, scaled by the playback speed.
             let scaled = Duration::from_secs_f64(dt.as_secs_f64() * self.sync.speed() as f64);
@@ -405,6 +427,12 @@ fn decode_loop(
                     wall_anchor = Instant::now();
                 }
                 Ok(Command::SetSpeed(speed)) => {
+                    // Rebuild the resampler so the audio itself is retimed, not
+                    // just the clock; otherwise a 2x setting would show "2x"
+                    // while the sound played at 1x.
+                    if let Err(e) = media.set_speed(speed) {
+                        crate::utils::logger::warn(&format!("set_speed: {e}"));
+                    }
                     sync.set_speed(speed);
                     wall_anchor = Instant::now();
                 }
@@ -459,11 +487,14 @@ fn decode_loop(
         }
 
         if let Some(frame) = pending_video.as_ref() {
-            // Drop frames that are already late instead of showing them all.
-            let pts = frame.pts.max(last_emitted_pts);
+            // Schedule against the frame's *own* timestamp. Clamping it up to
+            // `last_emitted_pts` (which a seek sets to the target) would mark
+            // every pre-roll keyframe as "due" and dump a burst of frames.
+            let pts = frame.pts;
             let due = pts <= pos + Duration::from_millis(8);
             if due {
                 let frame = pending_video.take().unwrap();
+                // Only used to keep the emitted sequence monotonic for display.
                 last_emitted_pts = frame.pts.max(last_emitted_pts);
                 let out_frame = Frame {
                     width: frame.width,
@@ -505,3 +536,4 @@ fn clamp(d: Duration, max: Duration) -> Duration {
         d
     }
 }
+

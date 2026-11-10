@@ -61,6 +61,13 @@ pub struct Media {
     eof: bool,
 }
 
+// `Media` is created on the UI thread and then moved into the decode thread,
+// where it lives for the rest of its life — it is never shared. ffmpeg's
+// context types (`Input`, `ResampleContext`, `ChannelLayout`) are not `Send`
+// in the bindings only because they contain raw pointers; single-threaded
+// ownership is exactly the guarantee the C library needs.
+unsafe impl Send for Media {}
+
 struct VideoStream {
     index: usize,
     decoder: VideoDecoder,
@@ -80,6 +87,13 @@ struct AudioStream {
     decoder: AudioDecoder,
     resampler: ResampleContext,
     time_base: Rational,
+    /// Source format/rate/layout, kept so the resampler can be rebuilt when the
+    /// playback speed changes (it retimes by resampling to a different rate).
+    src_format: Sample,
+    src_layout: ChannelLayout,
+    src_rate: u32,
+    /// Rate the resampler currently outputs at.
+    out_rate: u32,
     /// A decoded-and-resampled audio frame we are handing out sample by sample.
     pending: Option<(Duration, Vec<f32>)>,
 }
@@ -106,6 +120,14 @@ impl std::ops::DerefMut for Scaler {
 
 impl Media {
     pub fn open(path: &str) -> Result<(Self, MediaInfo)> {
+        Self::open_with_audio(path, AUDIO_RATE)
+    }
+
+    /// Open `path`, resampling audio to `audio_rate` instead of the default
+    /// `AUDIO_RATE`. The output device dictates this: feeding 48 kHz samples
+    /// into a 44.1 kHz stream plays them too slowly and the picture drifts
+    /// with the clock.
+    pub fn open_with_audio(path: &str, audio_rate: u32) -> Result<(Self, MediaInfo)> {
         ffmpeg_next::init().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
 
         let input = ffmpeg_next::format::input(&Path::new(path))
@@ -185,13 +207,16 @@ impl Media {
                     .decoder()
                     .audio()
                     .map_err(|e| anyhow!("no audio decoder: {e}"))?;
+                let src_format = decoder.format();
+                let src_layout = decoder.channel_layout();
+                let src_rate = decoder.rate();
                 let resampler = ResampleContext::get(
-                    decoder.format(),
-                    decoder.channel_layout(),
-                    decoder.rate(),
+                    src_format,
+                    src_layout,
+                    src_rate,
                     Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
                     ChannelLayout::STEREO,
-                    AUDIO_RATE,
+                    audio_rate,
                 )
                 .map_err(|e| anyhow!("resampler: {e}"))?;
                 let codec = ffmpeg_next::codec::decoder::find(decoder.id())
@@ -203,6 +228,10 @@ impl Media {
                         decoder,
                         resampler,
                         time_base,
+                        src_format,
+                        src_layout,
+                        src_rate,
+                        out_rate: audio_rate,
                         pending: None,
                     }),
                     codec,
@@ -251,6 +280,34 @@ impl Media {
 
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    /// Change the playback rate. Video is retimed by the clock (frames are
+    /// scheduled against `Sync`); audio is retimed here by resampling to
+    /// `out_rate / speed`, which changes both pitch and duration exactly the
+    /// way a tape-speed change does.
+    pub fn set_speed(&mut self, speed: f32) -> Result<()> {
+        let speed = speed.clamp(0.1, 4.0);
+        let Some(a) = self.audio.as_mut() else {
+            return Ok(());
+        };
+        let target = ((a.out_rate as f64 / speed as f64).round() as u32).clamp(1000, 192_000);
+        if target == a.out_rate {
+            return Ok(());
+        }
+        a.resampler = ResampleContext::get(
+            a.src_format,
+            a.src_layout,
+            a.src_rate,
+            Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
+            ChannelLayout::STEREO,
+            target,
+        )
+        .map_err(|e| anyhow!("resampler (speed {speed}): {e}"))?;
+        a.out_rate = target;
+        a.pending = None;
+        // Anything already queued was resampled at the old rate.
+        Ok(())
     }
 
     /// Seek to `target`. Returns the position actually reached (keyframe based
@@ -302,9 +359,22 @@ impl Media {
             let mut packet = Packet::empty();
             match packet.read(&mut self.input) {
                 Ok(()) => {}
-                Err(_) => {
+                Err(ffmpeg_next::Error::Eof) => {
                     self.eof = true;
                     return false;
+                }
+                Err(ffmpeg_next::Error::Exit) => {
+                    // The demuxer latched a fatal error (e.g. a failed seek on a
+                    // non-seekable source). Treat it as end-of-stream instead of
+                    // spinning on a dead input.
+                    self.eof = true;
+                    return false;
+                }
+                Err(_) => {
+                    // A transient read error is not end-of-file; skipping the
+                    // packet keeps playback alive where marking EOF would end
+                    // the file early.
+                    continue;
                 }
             }
             let idx = packet.stream();
