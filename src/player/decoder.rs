@@ -735,6 +735,66 @@ fn build_subtitle_stream(input: &Input, ordinal: usize) -> Result<Option<SubStre
     }))
 }
 
+/// Cues of one subtitle stream between two positions, read from a demuxer of
+/// its own so the playback demuxer is left where it is. Used to fill in the
+/// lines that were already passed when a track is switched on mid-film.
+pub fn read_subtitle_window(
+    path: &str,
+    ordinal: usize,
+    from: Duration,
+    to: Duration,
+) -> Result<Vec<SubtitleEvent>> {
+    let mut input = ffmpeg_next::format::input(Path::new(path))
+        .map_err(|e| anyhow!("failed to open {path} for subtitles: {e}"))?;
+    let mut streams = input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Subtitle);
+    let Some(stream) = streams.nth(ordinal) else {
+        return Ok(Vec::new());
+    };
+    let index = stream.index();
+    let time_base = stream.time_base();
+    let codec = subtitle_codec_name(stream.parameters());
+    let Some(kind) = sub_kind(&codec) else {
+        return Ok(Vec::new());
+    };
+    let sub = SubStream {
+        index,
+        time_base,
+        kind,
+    };
+    // Timestamps for stream -1 are in AV_TIME_BASE units (microseconds).
+    let ts = (from.as_secs_f64() * 1_000_000.0).round() as i64;
+    let min = ts.saturating_sub(5_000_000);
+    if input.seek(ts, min..ts).is_err() {
+        let _ = input.seek(ts, ts.saturating_sub(1)..i64::MAX);
+    }
+    let mut cues = Vec::new();
+    let mut packet = Packet::empty();
+    while packet.read(&mut input).is_ok() {
+        if packet.stream() != sub.index {
+            continue;
+        }
+        // Past the end of the window there is nothing left to collect; this
+        // also stops the read early when the film has no more cues.
+        let pts = ts_to_duration(packet.pts().unwrap_or(0), sub.time_base);
+        if pts > to {
+            break;
+        }
+        if let Some(event) = subtitle_event(&packet, &sub) {
+            if visible_in(event.start, event.end, from, to) {
+                cues.push(event);
+            }
+        }
+    }
+    Ok(cues)
+}
+
+/// A cue is worth keeping when it is still on screen somewhere in `from..to`.
+fn visible_in(start: Duration, end: Duration, from: Duration, to: Duration) -> bool {
+    end >= from && start <= to
+}
+
 /// Turn one subtitle packet into a cue, when it carries text we can draw.
 fn subtitle_event(packet: &Packet, sub: &SubStream) -> Option<SubtitleEvent> {
     let start = packet
@@ -918,6 +978,14 @@ mod tests {
             subtitle_text(payload, SubKind::Ass).as_deref(),
             Some("Hello, world\nsecond")
         );
+    }
+
+    #[test]
+    fn only_cues_that_touch_the_window_are_kept() {
+        let s = Duration::from_secs;
+        assert!(visible_in(s(5), s(8), s(6), s(9)));
+        assert!(!visible_in(s(1), s(4), s(6), s(9)));
+        assert!(!visible_in(s(20), s(23), s(6), s(9)));
     }
 
     #[test]

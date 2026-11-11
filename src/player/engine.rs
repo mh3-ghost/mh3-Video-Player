@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::player::audio::{AudioBuffer, AudioOutput};
-use crate::player::decoder::{Media, MediaInfo, SubtitleEvent, AUDIO_CHANNELS};
+use crate::player::decoder::{
+    read_subtitle_window, Media, MediaInfo, SubtitleEvent, AUDIO_CHANNELS,
+};
 use crate::player::sync::{SharedSync, Sync};
 
 /// A decoded picture handed from the decode thread to the renderer.
@@ -561,6 +563,35 @@ fn decode_loop(
                 Ok(Command::SetSubtitleTrack(ordinal)) => {
                     if let Err(e) = media.set_subtitle_track(ordinal) {
                         crate::utils::logger::warn(&format!("subtitle track: {e}"));
+                    }
+                    // The demuxer only carries what is still ahead, so the lines
+                    // around the playhead are read from a second demuxer on its
+                    // own thread; playback keeps running meanwhile.
+                    if let Some(ordinal) = ordinal {
+                        let path = info
+                            .lock()
+                            .ok()
+                            .and_then(|guard| guard.as_ref().map(|entry| entry.path.clone()));
+                        if let Some(path) = path {
+                            let pos = sync.position();
+                            let from = pos.saturating_sub(Duration::from_secs(20));
+                            let to = pos + Duration::from_secs(10);
+                            let tx = subs.clone();
+                            std::thread::spawn(move || {
+                                match read_subtitle_window(&path, ordinal, from, to) {
+                                    Ok(cues) => {
+                                        for cue in cues {
+                                            if tx.send(cue).is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => crate::utils::logger::warn(&format!(
+                                        "subtitle backfill: {e}"
+                                    )),
+                                }
+                            });
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
