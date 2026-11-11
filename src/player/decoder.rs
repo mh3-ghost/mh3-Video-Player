@@ -28,15 +28,21 @@ pub const AUDIO_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
 
 /// One decoded picture, RGBA8, tightly packed (`width * height * 4` bytes).
+/// `pts` is `None` when the container gives the frame no timestamp at all,
+/// which is different from a frame that really sits at zero.
 pub struct DecodedVideo {
-    pub pts: Duration,
+    pub pts: Option<Duration>,
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
 }
 
-/// Decoded interleaved `f32` samples for both channels.
+/// Decoded interleaved `f32` samples for both channels. `pts` is the
+/// presentation time of the block's first sample, when the container provides
+/// one; a seek leaves blocks before the target in front of us and the player
+/// drops them by timestamp.
 pub struct DecodedAudio {
+    pub pts: Option<Duration>,
     pub samples: Vec<f32>,
 }
 
@@ -63,7 +69,7 @@ pub struct Media {
     /// making room never costs a frame.
     ready_video: VecDeque<DecodedVideo>,
     /// Same for audio blocks.
-    ready_audio: VecDeque<Vec<f32>>,
+    ready_audio: VecDeque<DecodedAudio>,
 }
 
 /// How many decoded frames we may take out of a decoder in one go while trying
@@ -97,6 +103,7 @@ struct VideoStream {
 struct AudioStream {
     index: usize,
     decoder: AudioDecoder,
+    time_base: Rational,
     resampler: ResampleContext,
     /// Source format/rate/layout, kept so the resampler can be rebuilt when the
     /// playback speed changes (it retimes by resampling to a different rate).
@@ -202,6 +209,7 @@ impl Media {
         let (audio, audio_codec) = match input.streams().best(Type::Audio) {
             Some(stream) => {
                 let index = stream.index();
+                let time_base = stream.time_base();
                 let params = stream.parameters();
                 let ctx = ffmpeg_next::codec::context::Context::from_parameters(params)
                     .map_err(|e| anyhow!("audio codec context: {e}"))?;
@@ -228,6 +236,7 @@ impl Media {
                     Some(AudioStream {
                         index,
                         decoder,
+                        time_base,
                         resampler,
                         src_format,
                         src_layout,
@@ -295,32 +304,23 @@ impl Media {
         Ok(())
     }
 
-    /// Seek to `target`. Returns the position actually reached (keyframe based
-    /// for video, exact for audio-only files).
+    /// Seek to `target`. The demuxer lands on the keyframe at or before it, so
+    /// the first frames handed out may still belong to the moments before
+    /// `target`; the caller drops those by timestamp.
     pub fn seek(&mut self, target: Duration) -> Duration {
-        let Some(video) = self.video.as_ref() else {
-            return self.seek_raw(target);
-        };
-        // Seek in the video stream's own time base.
-        let tb = video.time_base;
-        let ts = (target.as_secs_f64() / tb.denominator() as f64 * tb.numerator() as f64) as i64;
-        let ts = ts.max(0);
-        if self
-            .input
-            .seek(ts, ts.saturating_sub(1)..i64::MAX)
-            .is_err()
-        {
-            // Some containers only accept a plain timestamp.
-            let _ = self.input.seek(ts, ..);
+        // `Input::seek` calls `avformat_seek_file` with stream index -1, whose
+        // timestamps are in AV_TIME_BASE units (microseconds). Passing the
+        // stream's own time base here makes every seek land at the start of the
+        // file, which then races forward to the requested position.
+        let ts = (target.as_secs_f64() * 1_000_000.0).round() as i64;
+        // The result is bounded to *at or before* the target: with an open upper
+        // bound ffmpeg happily lands on the next keyframe, which overshoots the
+        // requested position by a whole GOP.
+        let min = ts.saturating_sub(5_000_000);
+        if self.input.seek(ts, min..ts).is_err() {
+            // Some containers reject a closed range; fall back to a plain seek.
+            let _ = self.input.seek(ts, ts.saturating_sub(1)..i64::MAX);
         }
-        self.flush();
-        self.eof = false;
-        target
-    }
-
-    fn seek_raw(&mut self, target: Duration) -> Duration {
-        let ts = (target.as_secs_f64() * 1_000_000.0) as i64;
-        let _ = self.input.seek(ts, ts.saturating_sub(1)..i64::MAX);
         self.flush();
         self.eof = false;
         target
@@ -423,7 +423,7 @@ impl Media {
                         None => None,
                     };
                     match block {
-                        Some(samples) => self.ready_audio.push_back(samples),
+                        Some(block) => self.ready_audio.push_back(block),
                         None => break,
                     }
                     attempts += 1;
@@ -474,15 +474,15 @@ impl Media {
             return None;
         }
         loop {
-            if let Some(samples) = self.ready_audio.pop_front() {
-                return Some(DecodedAudio { samples });
+            if let Some(block) = self.ready_audio.pop_front() {
+                return Some(block);
             }
             let block = match self.audio.as_mut() {
                 Some(a) => decode_audio_block(a),
                 None => return None,
             };
-            if let Some(samples) = block {
-                return Some(DecodedAudio { samples });
+            if let Some(block) = block {
+                return Some(block);
             }
 
             if self.eof {
@@ -506,7 +506,7 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
         return None;
     }
 
-    let pts = frame_pts(raw.timestamp(), v.time_base);
+    let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), v.time_base));
     let format = v.scaler_format;
     let (out_w, out_h) = (v.scaler_w, v.scaler_h);
     let mut rgba = RawVideoFrame::empty();
@@ -565,11 +565,15 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
 
 /// Pull one decoded block out of `a`'s decoder and resample it to packed
 /// stereo `f32`. `None` means nothing is ready right now.
-fn decode_audio_block(a: &mut AudioStream) -> Option<Vec<f32>> {
+fn decode_audio_block(a: &mut AudioStream) -> Option<DecodedAudio> {
     let mut raw = AudioFrame::empty();
     if a.decoder.receive_frame(&mut raw).is_err() {
         return None;
     }
+    // Taken before resampling: the timestamp belongs to the source frame.
+    let pts = raw
+        .timestamp()
+        .map(|ts| frame_pts(Some(ts), a.time_base));
     let mut out = AudioFrame::empty();
     if a.resampler.run(&raw, &mut out).is_err() {
         return None;
@@ -578,7 +582,7 @@ fn decode_audio_block(a: &mut AudioStream) -> Option<Vec<f32>> {
     if samples.is_empty() {
         return None;
     }
-    Some(samples)
+    Some(DecodedAudio { pts, samples })
 }
 
 fn frame_pts(ts: Option<i64>, time_base: Rational) -> Duration {

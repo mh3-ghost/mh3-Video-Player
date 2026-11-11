@@ -311,11 +311,14 @@ fn decode_loop(
     has_audio: bool,
 ) {
     let mut pending_video: Option<crate::player::decoder::DecodedVideo> = None;
+    // After a seek, frames/samples older than this are decoded and thrown
+    // away. A keyframe seek lands *before* the target, so without this the
+    // picture would race forward through the pre-roll GOP until it catches up.
+    let mut hide_before: Option<Duration> = None;
     let mut audio_eof = !has_audio;
     let mut video_eof = false;
     let mut playing = true;
     let mut wall_anchor = Instant::now();
-    let mut last_emitted_pts = Duration::ZERO;
     let _ = info;
 
     loop {
@@ -341,7 +344,7 @@ fn decode_loop(
                     }
                     let _ = media.seek(Duration::ZERO);
                     pending_video = None;
-                    last_emitted_pts = Duration::ZERO;
+                    hide_before = None;
                     ended.store(false, Ordering::Relaxed);
                     sync.set_ended(false);
                     audio_eof = !has_audio;
@@ -351,7 +354,7 @@ fn decode_loop(
                     let target = clamp(target, sync.duration());
                     let _ = media.seek(target);
                     pending_video = None;
-                    last_emitted_pts = target;
+                    hide_before = Some(target);
                     if let Some(a) = audio.as_ref() {
                         a.clear();
                         a.set_eof(false);
@@ -373,7 +376,7 @@ fn decode_loop(
                     let target = clamp(target, sync.duration());
                     let _ = media.seek(target);
                     pending_video = None;
-                    last_emitted_pts = target;
+                    hide_before = Some(target);
                     if let Some(a) = audio.as_ref() {
                         a.clear();
                         a.set_eof(false);
@@ -426,7 +429,16 @@ fn decode_loop(
             while !audio_eof && buf.buffered() < target && guard < 64 {
                 guard += 1;
                 match media.next_audio_block() {
-                    Some(block) => buf.push(&block.samples),
+                    Some(block) => {
+                        // Same pre-roll problem as video: samples that start
+                        // before the seek target must not reach the device.
+                        if let (Some(hide), Some(pts)) = (hide_before, block.pts) {
+                            if pts < hide {
+                                continue;
+                            }
+                        }
+                        buf.push(&block.samples)
+                    }
                     None => {
                         audio_eof = true;
                         buf.set_eof(true);
@@ -445,15 +457,22 @@ fn decode_loop(
         }
 
         if let Some(frame) = pending_video.as_ref() {
-            // Schedule against the frame's *own* timestamp. Clamping it up to
-            // `last_emitted_pts` (which a seek sets to the target) would mark
-            // every pre-roll keyframe as "due" and dump a burst of frames.
-            let pts = frame.pts;
+            // Frames are scheduled against their *own* timestamp. A container
+            // that gives a frame none at all (rare) leaves it due right away,
+            // which is the only sensible fallback.
+            let pts = frame.pts.unwrap_or(pos);
+            // Throw away the pre-roll between the seek's keyframe and the
+            // target, so playback resumes exactly where the seek asked for.
+            if let Some(hide) = hide_before {
+                if pts < hide {
+                    pending_video = None;
+                    continue;
+                }
+                hide_before = None;
+            }
             let due = pts <= pos + Duration::from_millis(8);
             if due {
                 let frame = pending_video.take().unwrap();
-                // Only used to keep the emitted sequence monotonic for display.
-                last_emitted_pts = frame.pts.max(last_emitted_pts);
                 let out_frame = Frame {
                     width: frame.width,
                     height: frame.height,
