@@ -58,7 +58,7 @@ fn dump(raw: &RawVideoFrame, n: usize) {
     let w = raw.width() as usize;
     let yp = unsafe { (*raw.as_ptr()).data[0] };
     let yls = raw.stride(0);
-    if yp.is_null() || yls <= 0 {
+    if yp.is_null() || yls == 0 {
         println!("frame {}: NULL y plane", n);
         return;
     }

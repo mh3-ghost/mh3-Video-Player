@@ -11,7 +11,7 @@ use winit::event_loop::ControlFlow;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window};
 
-use crate::player::player::Player;
+use crate::player::engine::Player;
 use crate::player::video::VideoTexture;
 use controls::{ControlAction, ControlBar, ControlState};
 use crate::utils::color::{self, Color};
@@ -181,12 +181,9 @@ impl App {
                             winit::event::MouseScrollDelta::LineDelta(_, y) => y as f64,
                             winit::event::MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
                         };
-                        if dy.abs() > 0.01 {
-                            if self.egui_ctx.input(|i| i.modifiers.ctrl) {
-                                let v =
-                                    (self.player.volume() + dy as f32 * 0.05).clamp(0.0, 1.0);
-                                self.player.set_volume(v);
-                            }
+                        if dy.abs() > 0.01 && self.egui_ctx.input(|i| i.modifiers.ctrl) {
+                            let v = (self.player.volume() + dy as f32 * 0.05).clamp(0.0, 1.0);
+                            self.player.set_volume(v);
                         }
                     }
                     _ => {}

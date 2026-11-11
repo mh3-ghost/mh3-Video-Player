@@ -160,8 +160,8 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn next_video_packet<'a>(
-    input: &'a mut ffmpeg_next::format::context::Input,
+fn next_video_packet(
+    input: &mut ffmpeg_next::format::context::Input,
     index: usize,
 ) -> Option<(usize, Packet)> {
     loop {

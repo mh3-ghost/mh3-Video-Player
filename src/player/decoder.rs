@@ -438,19 +438,14 @@ impl Media {
 
     /// Next decoded video frame, if the decoder has one ready.
     pub fn next_video_frame(&mut self) -> Option<DecodedVideo> {
-        if self.video.is_none() {
-            return None;
-        }
         loop {
             // Frames we took out of the decoder to make room come first, so
             // their order is preserved.
             if let Some(frame) = self.ready_video.pop_front() {
                 return Some(frame);
             }
-            let frame = match self.video.as_mut() {
-                Some(v) => decode_video_frame(v),
-                None => return None,
-            };
+            // Without a video stream there is nothing this can ever return.
+            let frame = decode_video_frame(self.video.as_mut()?);
             if let Some(frame) = frame {
                 return Some(frame);
             }
@@ -470,17 +465,12 @@ impl Media {
 
     /// Next block of decoded, resampled stereo `f32` samples.
     pub fn next_audio_block(&mut self) -> Option<DecodedAudio> {
-        if self.audio.is_none() {
-            return None;
-        }
         loop {
             if let Some(block) = self.ready_audio.pop_front() {
                 return Some(block);
             }
-            let block = match self.audio.as_mut() {
-                Some(a) => decode_audio_block(a),
-                None => return None,
-            };
+            // Without an audio stream there is nothing this can ever return.
+            let block = decode_audio_block(self.audio.as_mut()?);
             if let Some(block) = block {
                 return Some(block);
             }
@@ -537,7 +527,7 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     let src = unsafe {
         let linesize = rgba.stride(0);
         let ptr = (*rgba.as_ptr()).data[0];
-        if ptr.is_null() || linesize <= 0 {
+        if ptr.is_null() || linesize == 0 {
             std::slice::from_raw_parts(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0)
         } else {
             std::slice::from_raw_parts(ptr, linesize * h as usize)

@@ -263,10 +263,8 @@ impl Player {
         }
 
         let duration = self.sync.duration();
-        if duration > Duration::ZERO && self.sync.position() >= duration {
-            if !self.sync.ended() {
-                self.sync.set_ended(true);
-            }
+        if duration > Duration::ZERO && self.sync.position() >= duration && !self.sync.ended() {
+            self.sync.set_ended(true);
         }
     }
 

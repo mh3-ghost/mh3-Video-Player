@@ -158,7 +158,7 @@ impl AudioOutput {
 
         let stream = match sample_format {
             cpal::SampleFormat::F32 => device.build_output_stream(
-                config.clone(),
+                config,
                 move |data: &mut [f32], _| buf.fill(data),
                 err_fn,
                 None,
@@ -167,7 +167,7 @@ impl AudioOutput {
                 let buf = buffer.clone();
                 let mut scratch: Vec<f32> = Vec::new();
                 device.build_output_stream(
-                    config.clone(),
+                    config,
                     move |data: &mut [i16], _| {
                         scratch.resize(data.len(), 0.0);
                         buf.fill(&mut scratch);
@@ -183,7 +183,7 @@ impl AudioOutput {
                 let buf = buffer.clone();
                 let mut scratch: Vec<f32> = Vec::new();
                 device.build_output_stream(
-                    config.clone(),
+                    config,
                     move |data: &mut [u16], _| {
                         scratch.resize(data.len(), 0.0);
                         buf.fill(&mut scratch);
