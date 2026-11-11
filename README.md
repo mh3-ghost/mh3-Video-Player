@@ -132,6 +132,11 @@ src/
   shown in the UI go through the same shaping with a left-to-right base
   (`for_ui`), so a Persian file name reads correctly without flipping the rest
   of the path.
+- Text subtitle tracks stored inside the file (`srt`, `ass`, `ssa`, `webvtt` in
+  MKV) are read straight from the demuxer and listed in the Subtitles menu under
+  *Internal tracks*; the first supported track is picked when the file has no
+  matching `.srt` next to it. Bitmap tracks (PGS, DVD) are listed as unsupported,
+  since drawing them would need image decoding.
 - `player.log` records the frame number and pts (`frame 123 pts 5.125s`) at every
   seek, frame step, stop, loop and end of file, and for every saved frame. The
   frame number is derived from the picture's own pts, so it stays correct after a

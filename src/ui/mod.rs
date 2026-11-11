@@ -109,6 +109,8 @@ pub struct App {
     queue_index: usize,
     /// The file we already auto-advanced away from, so it happens once.
     advanced_from: Option<String>,
+    /// Ordinal of the internal subtitle track being read, if any.
+    sub_source: Option<usize>,
     texture: VideoTexture,
     control_bar: ControlBar,
     status: String,
@@ -157,6 +159,7 @@ impl App {
             queue: Vec::new(),
             queue_index: 0,
             advanced_from: None,
+            sub_source: None,
             texture: VideoTexture::new(),
             control_bar: ControlBar::new(),
             status: "Open a video file, or drop one onto the window".to_string(),
@@ -532,11 +535,12 @@ impl App {
                 self.texture.clear();
                 if let Some(info) = self.player.info() {
                     logger::info(&format!(
-                        "{}: {}x{}, {} audio track(s), {:.2} fps",
+                        "{}: {}x{}, {} audio track(s), {} subtitle track(s), {:.2} fps",
                         file_name(&path),
                         info.width,
                         info.height,
                         info.audio_tracks.len(),
+                        info.subtitle_tracks.len(),
                         info.frame_rate
                     ));
                 }
@@ -562,7 +566,23 @@ impl App {
                 self.settings.push_recent(&path);
                 self.settings.save();
                 self.advanced_from = None;
+                self.sub_source = None;
+                self.subtitles = Subtitles::empty();
                 self.load_sibling_subtitles(&path);
+                // Without an external file, read the file's own text subtitles.
+                if self.subtitles.is_empty() {
+                    let track = self.player.info().and_then(|info| {
+                        info.subtitle_tracks
+                            .iter()
+                            .find(|track| track.supported)
+                            .cloned()
+                    });
+                    if let Some(track) = track {
+                        self.player.set_subtitle_track(Some(track.ordinal));
+                        self.sub_source = Some(track.ordinal);
+                        self.status = format!("Subtitles: track {}", track.ordinal + 1);
+                    }
+                }
             }
             Err(e) => {
                 logger::error(&format!("open failed: {e}"));
@@ -574,6 +594,10 @@ impl App {
     // ------------------------------------------------------------------- UI
 
     fn build_ui(&mut self, ctx: &egui::Context) {
+        // Cues decoded since the last frame join whichever track is on.
+        for event in self.player.drain_subtitles() {
+            self.subtitles.push_cue(event.start, event.end, event.text);
+        }
         let sync = self.player.sync();
         let snapshot = sync.snapshot();
         let info = self.player.info();
@@ -749,11 +773,46 @@ impl App {
                             self.subtitles.enabled = enabled;
                         }
                         ui.separator();
-                        let label = match self.subtitles.path.as_ref() {
-                            Some(path) => {
+                        if let Some(info) = info.as_ref() {
+                            if !info.subtitle_tracks.is_empty() {
+                                ui.menu_button("Internal tracks", |ui| {
+                                    for track in &info.subtitle_tracks {
+                                        let mut name = subtitle_track_label(track);
+                                        if !track.supported {
+                                            name.push_str("  (bitmap, unsupported)");
+                                        }
+                                        let active = self.sub_source == Some(track.ordinal);
+                                        if ui.selectable_label(active, name).clicked() {
+                                            self.subtitles = Subtitles::empty();
+                                            self.player.set_subtitle_track(Some(track.ordinal));
+                                            self.sub_source = Some(track.ordinal);
+                                            self.status =
+                                                format!("Subtitles: track {}", track.ordinal + 1);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if ui
+                                        .selectable_label(self.sub_source.is_none(), "Off")
+                                        .clicked()
+                                    {
+                                        self.subtitles = Subtitles::empty();
+                                        self.player.set_subtitle_track(None);
+                                        self.sub_source = None;
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        }
+                        let label = match (self.subtitles.path.as_ref(), self.sub_source) {
+                            (Some(path), _) => {
                                 format!("{} ({} lines)", file_name(path), self.subtitles.len())
                             }
-                            None => "no subtitle file".to_string(),
+                            (None, Some(ordinal)) => format!(
+                                "internal track {} ({} cues)",
+                                ordinal + 1,
+                                self.subtitles.len()
+                            ),
+                            (None, None) => "no subtitles".to_string(),
                         };
                         ui.label(
                             egui::RichText::new(crate::utils::text::for_ui(&label))
@@ -1273,6 +1332,22 @@ const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg", "mpeg", "3gp", "ogv",
     "mp3", "m4a", "aac", "flac", "wav", "opus",
 ];
+
+/// "2. eng - Commentary  subrip" — one row of the subtitle-track menu.
+fn subtitle_track_label(track: &crate::player::decoder::SubtitleTrack) -> String {
+    let mut label = format!("{}. ", track.ordinal + 1);
+    if !track.language.is_empty() {
+        label.push_str(&track.language);
+        label.push(' ');
+    }
+    if !track.title.is_empty() {
+        label.push_str("- ");
+        label.push_str(&track.title);
+        label.push(' ');
+    }
+    label.push_str(&track.codec);
+    label
+}
 
 /// "2. eng Commentary  aac" — one row of the audio-track menu.
 fn track_label(track: &crate::player::decoder::AudioTrack) -> String {

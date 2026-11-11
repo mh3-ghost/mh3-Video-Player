@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 
 use crate::player::audio::{AudioBuffer, AudioOutput};
-use crate::player::decoder::{Media, MediaInfo, AUDIO_CHANNELS};
+use crate::player::decoder::{Media, MediaInfo, SubtitleEvent, AUDIO_CHANNELS};
 use crate::player::sync::{SharedSync, Sync};
 
 /// A decoded picture handed from the decode thread to the renderer.
@@ -34,6 +34,8 @@ pub enum Command {
     Step(i32),
     /// Open the audio stream at this position among the file's audio streams.
     SetAudioTrack(usize),
+    /// Read cues from this subtitle stream, `None` to stop.
+    SetSubtitleTrack(Option<usize>),
     Shutdown,
 }
 
@@ -44,6 +46,9 @@ pub struct Player {
     sync: SharedSync,
     info: SharedInfo,
     frames: Option<Receiver<Frame>>,
+    subs: Option<Receiver<SubtitleEvent>>,
+    /// Cues collected from the decode thread, taken by the UI each frame.
+    pending_subs: Vec<SubtitleEvent>,
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
     audio: Option<AudioOutput>,
@@ -78,6 +83,8 @@ impl Player {
             sync,
             info: Arc::new(Mutex::new(None)),
             frames: None,
+            subs: None,
+            pending_subs: Vec::new(),
             commands: tx,
             thread: None,
             audio,
@@ -176,6 +183,9 @@ impl Player {
 
         let (tx, rx) = mpsc::channel::<Frame>();
         self.frames = Some(rx);
+        let (sub_tx, sub_rx) = mpsc::channel::<SubtitleEvent>();
+        self.subs = Some(sub_rx);
+        self.pending_subs.clear();
 
         let sync = self.sync.clone();
         let info = self.info.clone();
@@ -191,6 +201,7 @@ impl Player {
                 info,
                 commands_rx,
                 tx,
+                sub_tx,
                 audio_buffer,
                 ended,
                 has_audio,
@@ -264,6 +275,11 @@ impl Player {
         self.send(Command::SetAudioTrack(ordinal));
     }
 
+    /// Read cues from a subtitle stream of the file, `None` to stop reading.
+    pub fn set_subtitle_track(&self, ordinal: Option<usize>) {
+        self.send(Command::SetSubtitleTrack(ordinal));
+    }
+
     /// Called by the UI once per frame: collects the newest decoded picture and
     /// advances the clock when there is no audio track.
     pub fn poll(&mut self) {
@@ -302,6 +318,16 @@ impl Player {
 
     pub fn take_frame_owned(&mut self) -> Option<Frame> {
         self.last_frame.take()
+    }
+
+    /// Cues decoded since the last call.
+    pub fn drain_subtitles(&mut self) -> Vec<SubtitleEvent> {
+        if let Some(rx) = self.subs.as_ref() {
+            while let Ok(event) = rx.try_recv() {
+                self.pending_subs.push(event);
+            }
+        }
+        std::mem::take(&mut self.pending_subs)
     }
 
     fn stop_thread(&mut self) {
@@ -363,6 +389,7 @@ fn decode_loop(
     info: SharedInfo,
     commands: Receiver<Command>,
     out: Sender<Frame>,
+    subs: Sender<SubtitleEvent>,
     audio: Option<Arc<AudioBuffer>>,
     ended: Arc<AtomicBool>,
     has_audio: bool,
@@ -531,8 +558,21 @@ fn decode_loop(
                         }
                     }
                 }
+                Ok(Command::SetSubtitleTrack(ordinal)) => {
+                    if let Err(e) = media.set_subtitle_track(ordinal) {
+                        crate::utils::logger::warn(&format!("subtitle track: {e}"));
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
+            }
+        }
+
+        // Subtitle packets become cues as they arrive; the UI keeps them and
+        // only needs them just before they are shown.
+        while let Some(event) = media.next_subtitle_event() {
+            if subs.send(event).is_err() {
+                return;
             }
         }
 

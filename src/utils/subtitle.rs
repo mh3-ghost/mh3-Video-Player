@@ -69,6 +69,17 @@ impl Subtitles {
         self.cues.is_empty()
     }
 
+    /// Add a cue decoded from an internal subtitle stream. Events arrive in
+    /// playback order, but a seek can splice an older cue in, so the list is
+    /// kept sorted by start time.
+    pub fn push_cue(&mut self, start: Duration, end: Duration, text: String) {
+        if end <= start || text.is_empty() {
+            return;
+        }
+        let at = self.cues.partition_point(|cue| cue.start <= start);
+        self.cues.insert(at, Cue { start, end, text });
+    }
+
     pub fn len(&self) -> usize {
         self.cues.len()
     }
@@ -124,7 +135,7 @@ fn parse(text: &str) -> Vec<Cue> {
         };
 
         let body: Vec<&str> = lines.collect();
-        let text = clean(&body.join("\n"));
+        let text = clean_markup(&body.join("\n"));
         if text.is_empty() || end <= start {
             continue;
         }
@@ -157,7 +168,7 @@ fn parse_time(text: &str) -> Option<Duration> {
 }
 
 /// Drop markup (`<i>`, `{\an8}`, …) so the raw text can be drawn as-is.
-fn clean(text: &str) -> String {
+pub(crate) fn clean_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut in_tag = false;
     for ch in text.chars() {

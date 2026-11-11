@@ -55,6 +55,25 @@ pub struct AudioTrack {
     pub codec: String,
 }
 
+/// One subtitle stream of the file.
+#[derive(Clone, Debug)]
+pub struct SubtitleTrack {
+    pub ordinal: usize,
+    pub language: String,
+    pub title: String,
+    pub codec: String,
+    /// Text packets we can turn into cues ourselves; bitmap subtitles cannot.
+    pub supported: bool,
+}
+
+/// One subtitle line, in media time.
+#[derive(Clone, Debug)]
+pub struct SubtitleEvent {
+    pub start: Duration,
+    pub end: Duration,
+    pub text: String,
+}
+
 #[derive(Clone)]
 pub struct MediaInfo {
     pub path: String,
@@ -69,6 +88,8 @@ pub struct MediaInfo {
     pub audio_tracks: Vec<AudioTrack>,
     /// Ordinal of the audio stream that is open.
     pub audio_track: usize,
+    /// Every subtitle stream, in container order.
+    pub subtitle_tracks: Vec<SubtitleTrack>,
 }
 
 pub struct Media {
@@ -87,6 +108,10 @@ pub struct Media {
     /// instead of being dropped, which would break the reference chain and
     /// leave the picture corrupt until the next keyframe.
     pending: Option<Packet>,
+    /// The subtitle stream currently being read, if any.
+    subtitle: Option<SubStream>,
+    /// Cues pulled from that stream, waiting for the UI.
+    sub_events: VecDeque<SubtitleEvent>,
     /// Rate the output device runs at; audio is resampled to this.
     audio_rate: u32,
     /// Playback rate, kept so a track switch rebuilds the resampler correctly.
@@ -239,6 +264,9 @@ impl Media {
             .map(|stream| stream.codec.clone())
             .unwrap_or_default();
 
+        // ---- subtitles ----
+        let subtitle_tracks = subtitle_track_list(&input);
+
         if video.is_none() && audio.is_none() {
             return Err(anyhow!("no decodable stream in {path}"));
         }
@@ -254,6 +282,7 @@ impl Media {
             has_audio: audio.is_some(),
             audio_tracks,
             audio_track,
+            subtitle_tracks,
         };
 
         Ok((
@@ -265,6 +294,8 @@ impl Media {
                 ready_video: VecDeque::new(),
                 ready_audio: VecDeque::new(),
                 pending: None,
+                subtitle: None,
+                sub_events: VecDeque::new(),
                 audio_rate,
                 speed: 1.0,
             },
@@ -315,6 +346,22 @@ impl Media {
     /// True when an audio stream is open.
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    /// Read cues from the subtitle stream at `ordinal`, or stop with `None`.
+    /// Bitmap subtitle streams are not supported and simply select nothing.
+    pub fn set_subtitle_track(&mut self, ordinal: Option<usize>) -> Result<()> {
+        self.subtitle = match ordinal {
+            Some(ordinal) => build_subtitle_stream(&self.input, ordinal)?,
+            None => None,
+        };
+        self.sub_events.clear();
+        Ok(())
+    }
+
+    /// Next cue extracted from the selected subtitle stream.
+    pub fn next_subtitle_event(&mut self) -> Option<SubtitleEvent> {
+        self.sub_events.pop_front()
     }
 
     /// Seek to `target`. The demuxer lands on the keyframe at or before it, so
@@ -384,6 +431,17 @@ impl Media {
                 }
             };
             let idx = packet.stream();
+
+            if self.subtitle.as_ref().map(|sub| sub.index) == Some(idx) {
+                let event = self
+                    .subtitle
+                    .as_ref()
+                    .and_then(|sub| subtitle_event(&packet, sub));
+                if let Some(event) = event {
+                    self.sub_events.push_back(event);
+                }
+                continue;
+            }
 
             if self.video.as_ref().map(|v| v.index) == Some(idx) {
                 if self.push_video_packet(&packet) {
@@ -604,6 +662,123 @@ fn build_audio_stream(
     }))
 }
 
+/// Subtitle streams in container order, with the metadata the UI shows.
+fn subtitle_track_list(input: &Input) -> Vec<SubtitleTrack> {
+    input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Subtitle)
+        .enumerate()
+        .map(|(ordinal, stream)| {
+            let metadata = stream.metadata();
+            let language = metadata.get("language").unwrap_or_default().to_string();
+            let title = metadata.get("title").unwrap_or_default().to_string();
+            let codec = subtitle_codec_name(stream.parameters());
+            SubtitleTrack {
+                supported: sub_kind(&codec).is_some(),
+                ordinal,
+                language,
+                title,
+                codec,
+            }
+        })
+        .collect()
+}
+
+fn subtitle_codec_name(parameters: ffmpeg_next::codec::Parameters) -> String {
+    ffmpeg_next::codec::context::Context::from_parameters(parameters)
+        .ok()
+        .and_then(|ctx| ctx.decoder().subtitle().ok())
+        .and_then(|decoder| ffmpeg_next::codec::decoder::find(decoder.id()))
+        .map(|codec| codec.name().to_string())
+        .unwrap_or_else(|| "subtitle".to_string())
+}
+
+/// Which subtitle payload shapes we know how to read.
+#[derive(Clone, Copy)]
+enum SubKind {
+    /// Timed text: SubRip and WebVTT payloads are the text itself.
+    Plain,
+    /// ASS/SSA: comma-separated fields, the text is last.
+    Ass,
+}
+
+fn sub_kind(codec: &str) -> Option<SubKind> {
+    match codec {
+        "subrip" | "srt" | "webvtt" | "text" => Some(SubKind::Plain),
+        "ass" | "ssa" => Some(SubKind::Ass),
+        // Bitmap subtitles (PGS, DVD) would need image decoding and drawing.
+        _ => None,
+    }
+}
+
+struct SubStream {
+    index: usize,
+    time_base: Rational,
+    kind: SubKind,
+}
+
+fn build_subtitle_stream(input: &Input, ordinal: usize) -> Result<Option<SubStream>> {
+    let mut streams = input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Subtitle);
+    let Some(stream) = streams.nth(ordinal) else {
+        return Ok(None);
+    };
+    let codec = subtitle_codec_name(stream.parameters());
+    let Some(kind) = sub_kind(&codec) else {
+        return Ok(None);
+    };
+    Ok(Some(SubStream {
+        index: stream.index(),
+        time_base: stream.time_base(),
+        kind,
+    }))
+}
+
+/// Turn one subtitle packet into a cue, when it carries text we can draw.
+fn subtitle_event(packet: &Packet, sub: &SubStream) -> Option<SubtitleEvent> {
+    let start = packet
+        .pts()
+        .map(|pts| ts_to_duration(pts, sub.time_base))
+        .unwrap_or(Duration::ZERO);
+    let shown = packet.duration().max(0);
+    let span = if shown > 0 {
+        ts_to_duration(shown, sub.time_base)
+    } else {
+        Duration::from_secs(2)
+    };
+    let text = subtitle_text(packet.data()?, sub.kind)?;
+    Some(SubtitleEvent {
+        start,
+        end: start + span.max(Duration::from_millis(200)),
+        text,
+    })
+}
+
+fn subtitle_text(payload: &[u8], kind: SubKind) -> Option<String> {
+    let raw = std::str::from_utf8(payload)
+        .ok()?
+        .trim_end_matches('\0')
+        .trim();
+    let body = match kind {
+        SubKind::Plain => raw,
+        // Nine comma-separated fields, then the text, which may contain commas.
+        SubKind::Ass => raw.splitn(9, ',').nth(8).unwrap_or(""),
+    };
+    let text = crate::utils::subtitle::clean_markup(&body.replace("\\N", "\n"));
+    (!text.is_empty()).then_some(text)
+}
+
+fn ts_to_duration(ts: i64, time_base: Rational) -> Duration {
+    let den = time_base.denominator().max(1) as f64;
+    let secs = ts as f64 * time_base.numerator() as f64 / den;
+    if secs.is_finite() && secs > 0.0 {
+        Duration::from_secs_f64(secs)
+    } else {
+        Duration::ZERO
+    }
+}
+
 /// Pull one frame out of `v`'s decoder and convert it to tightly packed RGBA.
 /// `None` means the decoder has no frame ready (or the conversion failed).
 fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
@@ -722,4 +897,34 @@ fn audio_frame_to_f32(frame: &AudioFrame) -> Vec<f32> {
         i += 4;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_packets_are_the_text_itself() {
+        assert_eq!(
+            subtitle_text(b"hello\nworld\0", SubKind::Plain).as_deref(),
+            Some("hello\nworld")
+        );
+    }
+
+    #[test]
+    fn ass_packets_use_the_last_field_and_drop_overrides() {
+        let payload = b"12,0,Default,,0,0,0,,{\\an8}Hello, world\\Nsecond";
+        assert_eq!(
+            subtitle_text(payload, SubKind::Ass).as_deref(),
+            Some("Hello, world\nsecond")
+        );
+    }
+
+    #[test]
+    fn only_text_codecs_are_offered() {
+        assert!(sub_kind("hdmv_pgs_subtitle").is_none());
+        assert!(sub_kind("dvd_subtitle").is_none());
+        assert!(sub_kind("subrip").is_some());
+        assert!(sub_kind("ass").is_some());
+    }
 }
