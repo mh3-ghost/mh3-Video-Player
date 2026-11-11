@@ -28,17 +28,20 @@ fn main() -> anyhow::Result<()> {
     let src_format = decoder.format();
     println!("stream: {w}x{h} src_format={src_format:?}");
 
-    let mut scaler = ScalingContext::get(
-        src_format,
-        w,
-        h,
-        Pixel::RGBA,
-        w,
-        h,
-        ScalingFlags::BILINEAR,
-    )?;
-    println!("scaler: in={:?} out={:?}", scaler.input().format, scaler.output().format);
-    println!("scaler: in_w={} in_h={} out_w={} out_h={}", scaler.input().width, scaler.input().height, scaler.output().width, scaler.output().height);
+    let mut scaler =
+        ScalingContext::get(src_format, w, h, Pixel::RGBA, w, h, ScalingFlags::BILINEAR)?;
+    println!(
+        "scaler: in={:?} out={:?}",
+        scaler.input().format,
+        scaler.output().format
+    );
+    println!(
+        "scaler: in_w={} in_h={} out_w={} out_h={}",
+        scaler.input().width,
+        scaler.input().height,
+        scaler.output().width,
+        scaler.output().height
+    );
 
     let mut decoded_frames = 0usize;
     let mut errors = Vec::new();
@@ -76,9 +79,18 @@ fn main() -> anyhow::Result<()> {
                 };
                 let mut nz = 0usize;
                 for &b in slice.iter().take(100_000) {
-                    if b != 0 { nz += 1; }
+                    if b != 0 {
+                        nz += 1;
+                    }
                 }
-                println!("    plane {}: ptr_null={} linesize={} nz={} len={}", i, p.is_null(), ls, nz, slice.len());
+                println!(
+                    "    plane {}: ptr_null={} linesize={} nz={} len={}",
+                    i,
+                    p.is_null(),
+                    ls,
+                    nz,
+                    slice.len()
+                );
             }
 
             let mut rgba = RawVideoFrame::empty();
@@ -94,7 +106,8 @@ fn main() -> anyhow::Result<()> {
             }
 
             // Debug: check output frame before scaler
-            println!("  out before: format={:?} {}x{} data0_null={} linesize0={}",
+            println!(
+                "  out before: format={:?} {}x{} data0_null={} linesize0={}",
                 rgba.format(),
                 rgba.width(),
                 rgba.height(),
@@ -106,14 +119,15 @@ fn main() -> anyhow::Result<()> {
                 Ok(()) => {
                     println!("  scaler.run OK");
                     // Debug: check output frame after scaler
-                    println!("  out after: format={:?} {}x{} data0_null={} linesize0={}",
+                    println!(
+                        "  out after: format={:?} {}x{} data0_null={} linesize0={}",
                         rgba.format(),
                         rgba.width(),
                         rgba.height(),
                         unsafe { (*rgba.as_ptr()).data[0].is_null() },
                         unsafe { (*rgba.as_ptr()).linesize[0] }
                     );
-                    
+
                     let stride = rgba.stride(0);
                     let ptr = unsafe { (*rgba.as_ptr()).data[0] };
                     let len = stride * h as usize;

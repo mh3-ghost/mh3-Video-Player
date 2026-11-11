@@ -115,7 +115,11 @@ impl Sync {
         let anchor = self.anchor_us.load(Ordering::Relaxed);
         let next = anchor.saturating_add(delta.as_micros() as u64);
         let duration = self.duration_us.load(Ordering::Relaxed);
-        let next = if duration > 0 { next.min(duration) } else { next };
+        let next = if duration > 0 {
+            next.min(duration)
+        } else {
+            next
+        };
         self.anchor_us.store(next, Ordering::Relaxed);
     }
 

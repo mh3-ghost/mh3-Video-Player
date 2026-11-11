@@ -13,10 +13,10 @@ use winit::window::{Fullscreen, Window};
 
 use crate::player::engine::Player;
 use crate::player::video::VideoTexture;
-use controls::{ControlAction, ControlBar, ControlState};
 use crate::utils::color::{self, Color};
 use crate::utils::format::{file_name, format_bytes, format_size, format_time};
 use crate::utils::logger;
+use controls::{ControlAction, ControlBar, ControlState};
 
 /// wgpu graphics state + egui renderer.
 struct Gfx {
@@ -265,8 +265,8 @@ impl App {
             .add_filter(
                 "Video",
                 &[
-                    "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg",
-                    "mpeg", "3gp", "ogv", "mp3", "m4a", "aac", "flac", "wav", "opus",
+                    "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg", "mpeg",
+                    "3gp", "ogv", "mp3", "m4a", "aac", "flac", "wav", "opus",
                 ],
             )
             .pick_file()
@@ -291,9 +291,7 @@ impl App {
                         } else {
                             info.video_codec.clone()
                         },
-                        format_bytes(
-                            std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)
-                        ),
+                        format_bytes(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)),
                     );
                 } else {
                     self.status = format!("Opened: {}", path.display());
@@ -320,7 +318,11 @@ impl App {
 
         // ---- menu bar ----
         egui::TopBottomPanel::top("menu_bar")
-            .frame(egui::Frame::none().fill(Color::PANEL.to_egui()).inner_margin(6.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(Color::PANEL.to_egui())
+                    .inner_margin(6.0),
+            )
             .show(ctx, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.menu_button("File", |ui| {
@@ -350,7 +352,11 @@ impl App {
                     });
 
                     ui.menu_button("Playback", |ui| {
-                        let label = if playing { "Pause   Space" } else { "Play   Space" };
+                        let label = if playing {
+                            "Pause   Space"
+                        } else {
+                            "Play   Space"
+                        };
                         if ui.button(label).clicked() {
                             self.player.toggle_play();
                             ui.close_menu();
@@ -360,10 +366,7 @@ impl App {
                             ui.close_menu();
                         }
                         ui.separator();
-                        for (label, delta) in [
-                            ("Back 10s   ?", -10.0),
-                            ("Forward 10s   ?", 10.0),
-                        ] {
+                        for (label, delta) in [("Back 10s   ?", -10.0), ("Forward 10s   ?", 10.0)] {
                             if ui.button(label).clicked() {
                                 self.player.seek_relative(delta);
                                 ui.close_menu();
@@ -426,9 +429,7 @@ impl App {
                     let (vw, vh) = self.texture.size();
                     if vw > 0 && vh > 0 {
                         let avail = rect.size();
-                        let scale = (avail.x / vw as f32)
-                            .min(avail.y / vh as f32)
-                            .max(0.0001);
+                        let scale = (avail.x / vw as f32).min(avail.y / vh as f32).max(0.0001);
                         let size = egui::vec2(vw as f32 * scale, vh as f32 * scale);
                         let image_rect = egui::Rect::from_center_size(rect.center(), size);
                         ui.painter().image(
@@ -458,11 +459,8 @@ impl App {
                 }
 
                 // Click on the picture toggles play/pause (single click).
-                let response = ui.interact(
-                    rect,
-                    ui.id().with("video_surface"),
-                    egui::Sense::click(),
-                );
+                let response =
+                    ui.interact(rect, ui.id().with("video_surface"), egui::Sense::click());
                 if response.clicked() && has_file {
                     self.player.toggle_play();
                 }
@@ -580,7 +578,11 @@ impl App {
                                     ),
                                     (
                                         "Audio device".into(),
-                                        if audio { "active".into() } else { "unavailable".into() },
+                                        if audio {
+                                            "active".into()
+                                        } else {
+                                            "unavailable".into()
+                                        },
                                     ),
                                     ("Position".into(), format_time(snapshot.position)),
                                     ("Speed".into(), format!("{:.2}x", sync.speed())),
@@ -652,8 +654,12 @@ impl App {
 
     fn render(&mut self) {
         self.last_repaint = std::time::Instant::now();
-        let Some(window) = self.window.clone() else { return };
-        let Some(mut egui_state) = self.egui_state.take() else { return };
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        let Some(mut egui_state) = self.egui_state.take() else {
+            return;
+        };
         let egui_ctx = self.egui_ctx.clone();
 
         let raw_input = egui_state.take_egui_input(&window);
@@ -670,11 +676,7 @@ impl App {
         egui_state.handle_platform_output(&window, full_output.platform_output);
 
         let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-        let (surface_w, surface_h) = self
-            .gfx
-            .as_ref()
-            .map(|g| g.size)
-            .unwrap_or((1, 1));
+        let (surface_w, surface_h) = self.gfx.as_ref().map(|g| g.size).unwrap_or((1, 1));
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
             size_in_pixels: [surface_w.max(1), surface_h.max(1)],
             pixels_per_point: full_output.pixels_per_point,
@@ -740,8 +742,11 @@ impl App {
                 .render(&mut rpass, &paint_jobs, &screen_descriptor);
         }
 
-        gfx.queue
-            .submit(cmd_buffers.into_iter().chain(std::iter::once(encoder.finish())));
+        gfx.queue.submit(
+            cmd_buffers
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
         frame.present();
 
         self.egui_state = Some(egui_state);

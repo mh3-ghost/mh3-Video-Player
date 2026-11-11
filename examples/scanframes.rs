@@ -1,6 +1,6 @@
-use ffmpeg_next as ffmpeg;
 use ffmpeg::media::Type;
 use ffmpeg::util::frame::Video as RawVideoFrame;
+use ffmpeg_next as ffmpeg;
 use std::path::Path;
 
 fn main() -> anyhow::Result<()> {

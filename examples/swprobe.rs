@@ -1,8 +1,8 @@
-use ffmpeg_next as ffmpeg;
 use ffmpeg::media::Type;
 use ffmpeg::software::scaling::{Context as ScalingContext, Flags as ScalingFlags};
 use ffmpeg::util::format::Pixel;
 use ffmpeg::util::frame::Video as RawVideoFrame;
+use ffmpeg_next as ffmpeg;
 use std::path::Path;
 
 fn main() -> anyhow::Result<()> {

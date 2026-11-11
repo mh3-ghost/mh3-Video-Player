@@ -10,14 +10,54 @@ pub struct Color {
 }
 
 impl Color {
-    pub const ROOT: Self = Color { r: 18, g: 19, b: 22, a: 255 };
-    pub const PANEL: Self = Color { r: 26, g: 28, b: 32, a: 255 };
-    pub const ELEVATED: Self = Color { r: 34, g: 37, b: 42, a: 255 };
-    pub const WHITE: Self = Color { r: 240, g: 242, b: 245, a: 255 };
-    pub const MUTED: Self = Color { r: 150, g: 156, b: 166, a: 255 };
-    pub const BLACK: Self = Color { r: 8, g: 8, b: 10, a: 255 };
-    pub const ACCENT: Self = Color { r: 88, g: 152, b: 255, a: 255 };
-    pub const ACCENT_DIM: Self = Color { r: 48, g: 88, b: 158, a: 255 };
+    pub const ROOT: Self = Color {
+        r: 18,
+        g: 19,
+        b: 22,
+        a: 255,
+    };
+    pub const PANEL: Self = Color {
+        r: 26,
+        g: 28,
+        b: 32,
+        a: 255,
+    };
+    pub const ELEVATED: Self = Color {
+        r: 34,
+        g: 37,
+        b: 42,
+        a: 255,
+    };
+    pub const WHITE: Self = Color {
+        r: 240,
+        g: 242,
+        b: 245,
+        a: 255,
+    };
+    pub const MUTED: Self = Color {
+        r: 150,
+        g: 156,
+        b: 166,
+        a: 255,
+    };
+    pub const BLACK: Self = Color {
+        r: 8,
+        g: 8,
+        b: 10,
+        a: 255,
+    };
+    pub const ACCENT: Self = Color {
+        r: 88,
+        g: 152,
+        b: 255,
+        a: 255,
+    };
+    pub const ACCENT_DIM: Self = Color {
+        r: 48,
+        g: 88,
+        b: 158,
+        a: 255,
+    };
 
     pub fn to_egui(self) -> egui::Color32 {
         egui::Color32::from_rgba_unmultiplied(self.r, self.g, self.b, self.a)

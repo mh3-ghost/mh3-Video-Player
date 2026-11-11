@@ -11,8 +11,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 
-use ffmpeg_next::codec::decoder::Video as VideoDecoder;
 use ffmpeg_next::codec::decoder::Audio as AudioDecoder;
+use ffmpeg_next::codec::decoder::Video as VideoDecoder;
+use ffmpeg_next::ffi::av_frame_get_buffer;
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::resampling::Context as ResampleContext;
@@ -20,7 +21,6 @@ use ffmpeg_next::software::scaling::{Context as ScalingContext, Flags as Scaling
 use ffmpeg_next::util::channel_layout::ChannelLayout;
 use ffmpeg_next::util::format::{Pixel, Sample};
 use ffmpeg_next::util::frame::{Audio as AudioFrame, Video as RawVideoFrame};
-use ffmpeg_next::ffi::av_frame_get_buffer;
 use ffmpeg_next::{Packet, Rational};
 
 /// Target sample format handed to the audio device.
@@ -168,16 +168,18 @@ impl Media {
                     .map_err(|e| anyhow!("no video decoder: {e}"))?;
                 let width = decoder.width();
                 let height = decoder.height();
-                let scaler = Scaler(ScalingContext::get(
-                    decoder.format(),
-                    width,
-                    height,
-                    Pixel::RGBA,
-                    width,
-                    height,
-                    ScalingFlags::BILINEAR,
-                )
-                .map_err(|e| anyhow!("scaler: {e}"))?);
+                let scaler = Scaler(
+                    ScalingContext::get(
+                        decoder.format(),
+                        width,
+                        height,
+                        Pixel::RGBA,
+                        width,
+                        height,
+                        ScalingFlags::BILINEAR,
+                    )
+                    .map_err(|e| anyhow!("scaler: {e}"))?,
+                );
                 let codec = ffmpeg_next::codec::decoder::find(decoder.id())
                     .map(|c| c.name().to_string())
                     .unwrap_or_else(|| format!("{:?}", decoder.id()));
@@ -543,7 +545,8 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
         if src_start + row_bytes > src.len() {
             break;
         }
-        data[dst_start..dst_start + row_bytes].copy_from_slice(&src[src_start..src_start + row_bytes]);
+        data[dst_start..dst_start + row_bytes]
+            .copy_from_slice(&src[src_start..src_start + row_bytes]);
     }
     Some(DecodedVideo {
         pts,
@@ -561,9 +564,7 @@ fn decode_audio_block(a: &mut AudioStream) -> Option<DecodedAudio> {
         return None;
     }
     // Taken before resampling: the timestamp belongs to the source frame.
-    let pts = raw
-        .timestamp()
-        .map(|ts| frame_pts(Some(ts), a.time_base));
+    let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), a.time_base));
     let mut out = AudioFrame::empty();
     if a.resampler.run(&raw, &mut out).is_err() {
         return None;
@@ -598,7 +599,12 @@ fn audio_frame_to_f32(frame: &AudioFrame) -> Vec<f32> {
     let mut out = Vec::with_capacity(usable / 4);
     let mut i = 0;
     while i + 4 <= usable {
-        out.push(f32::from_ne_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]));
+        out.push(f32::from_ne_bytes([
+            bytes[i],
+            bytes[i + 1],
+            bytes[i + 2],
+            bytes[i + 3],
+        ]));
         i += 4;
     }
     out

@@ -1,6 +1,6 @@
-use ffmpeg_next as ffmpeg;
 use ffmpeg::media::Type;
 use ffmpeg::util::frame::Video as RawVideoFrame;
+use ffmpeg_next as ffmpeg;
 use std::path::Path;
 
 fn yuv_to_rgb(y: u8, u: u8, v: u8) -> (u8, u8, u8) {
@@ -65,7 +65,13 @@ fn main() -> anyhow::Result<()> {
         let y = ybuf[cy * yls + cx];
         let u = ubuf[(cy / 2) * uls + cx / 2];
         let v = vbuf[(cy / 2) * vls + cx / 2];
-        println!("center YUV=({},{},{}) rgb={:?}", y, u, v, yuv_to_rgb(y, u, v));
+        println!(
+            "center YUV=({},{},{}) rgb={:?}",
+            y,
+            u,
+            v,
+            yuv_to_rgb(y, u, v)
+        );
 
         // full manual convert + dump ppm
         let mut f = std::fs::File::create("frame_manual.ppm").unwrap();

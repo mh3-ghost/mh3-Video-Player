@@ -208,5 +208,4 @@ impl AudioOutput {
             channels,
         })
     }
-
 }

@@ -141,10 +141,8 @@ impl Player {
             .as_ref()
             .map(|a| a.sample_rate)
             .unwrap_or(crate::player::decoder::AUDIO_RATE);
-        let (media, media_info) = Media::open_with_audio(
-            path.to_string_lossy().as_ref(),
-            target_rate,
-        )?;
+        let (media, media_info) =
+            Media::open_with_audio(path.to_string_lossy().as_ref(), target_rate)?;
         self.sync.set_duration(media_info.duration);
         let info_copy = MediaInfo {
             path: media_info.path.clone(),
@@ -186,7 +184,16 @@ impl Player {
         let has_audio = media_info.has_audio;
 
         self.thread = Some(std::thread::spawn(move || {
-            decode_loop(media, sync, info, commands_rx, tx, audio_buffer, ended, has_audio);
+            decode_loop(
+                media,
+                sync,
+                info,
+                commands_rx,
+                tx,
+                audio_buffer,
+                ended,
+                has_audio,
+            );
         }));
 
         self.sync.set_playing(true);
@@ -279,7 +286,6 @@ impl Player {
         }
         self.frames = None;
     }
-
 }
 
 impl Default for Player {
@@ -546,4 +552,3 @@ fn clamp(d: Duration, max: Duration) -> Duration {
         d
     }
 }
-
