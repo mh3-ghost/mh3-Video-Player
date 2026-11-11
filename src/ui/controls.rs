@@ -100,15 +100,23 @@ pub struct ControlState<'a> {
 /// The bottom control bar: timeline + transport buttons.
 pub struct ControlBar {
     hover_fraction: Option<f32>,
-    /// Pointer position while scrubbing; the seek itself is issued on release.
+    /// Pointer position while scrubbing.
     scrub_fraction: Option<f32>,
+    /// When the last live scrub seek was issued; only used while paused.
+    last_scrub_seek: Option<std::time::Instant>,
 }
+
+/// How often a paused scrub asks the decoder to follow the pointer. Fast
+/// enough to feel live, slow enough that each seek (which flushes both
+/// decoders) finishes before the next one arrives.
+const SCRUB_SEEK_INTERVAL: std::time::Duration = std::time::Duration::from_millis(80);
 
 impl ControlBar {
     pub fn new() -> Self {
         Self {
             hover_fraction: None,
             scrub_fraction: None,
+            last_scrub_seek: None,
         }
     }
 
@@ -121,10 +129,8 @@ impl ControlBar {
         // ---- timeline ----
         let height: f32 = 6.0;
         let width = ui.available_width();
-        let (rect, response) = ui.allocate_exact_size(
-            Vec2::new(width, height.max(16.0)),
-            Sense::click_and_drag(),
-        );
+        let (rect, response) =
+            ui.allocate_exact_size(Vec2::new(width, height.max(16.0)), Sense::click_and_drag());
         let bar = egui::Rect::from_center_size(rect.center(), Vec2::new(width, height));
         let rounding = egui::Rounding::same(height * 0.5);
 
@@ -162,11 +168,28 @@ impl ControlBar {
             );
         }
 
-        // Seek on click, and on the frame the drag ends. Seeking every frame
-        // while the pointer moves would issue dozens of demuxer seeks per
-        // second (each one flushes both decoders), which stalls the decode
-        // thread and makes playback race ahead once the drag stops.
+        // While paused the picture follows the scrubber: there is no clock to
+        // race, and a paused seek refreshes the frame at the new position.
+        // During playback only the release seeks — a demuxer seek per frame
+        // flushes both decoders, stalls the decode thread and makes playback
+        // race ahead once the drag stops.
+        if dragging && !state.playing {
+            let due = self
+                .last_scrub_seek
+                .map(|t| t.elapsed() >= SCRUB_SEEK_INTERVAL)
+                .unwrap_or(true);
+            if due {
+                if let Some(frac) = pointer_frac {
+                    self.last_scrub_seek = Some(std::time::Instant::now());
+                    let target = std::time::Duration::from_secs_f32(duration_s * frac);
+                    actions.push(ControlAction::SeekTo(target));
+                }
+            }
+        }
+
+        // Seek on click, and on the frame the drag ends.
         if response.drag_stopped() || response.clicked() {
+            self.last_scrub_seek = None;
             if let Some(frac) = pointer_frac {
                 self.scrub_fraction = None;
                 let target = std::time::Duration::from_secs_f32(duration_s * frac);
@@ -287,7 +310,11 @@ impl Default for ControlBar {
 pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() * 0.32);
-        ui.label(RichText::new(title).size(20.0).color(Color::WHITE.to_egui()));
+        ui.label(
+            RichText::new(title)
+                .size(20.0)
+                .color(Color::WHITE.to_egui()),
+        );
         ui.add_space(6.0);
         ui.label(RichText::new(subtitle).color(Color::MUTED.to_egui()));
     });
