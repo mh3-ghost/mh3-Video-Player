@@ -1240,10 +1240,9 @@ fn install_subtitle_font(ctx: &egui::Context) {
             continue;
         };
         let mut fonts = egui::FontDefinitions::default();
-        fonts.font_data.insert(
-            "subtitle".to_owned(),
-            egui::FontData::from_owned(bytes).into(),
-        );
+        fonts
+            .font_data
+            .insert("subtitle".to_owned(), egui::FontData::from_owned(bytes));
         // Appended, so Latin text keeps using egui's own font and only the
         // glyphs it lacks fall through to this one.
         for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
