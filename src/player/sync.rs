@@ -32,6 +32,8 @@ pub struct Sync {
     duration_us: AtomicU64,
     /// Playback rate in thousandths (1000 = normal speed).
     speed: AtomicU64,
+    /// Restart the file when the end is reached.
+    looping: AtomicBool,
     ended: AtomicBool,
 }
 
@@ -44,6 +46,7 @@ impl Sync {
             sample_rate: AtomicU64::new(sample_rate as u64),
             duration_us: AtomicU64::new(0),
             speed: AtomicU64::new(1000),
+            looping: AtomicBool::new(false),
             ended: AtomicBool::new(false),
         }
     }
@@ -137,6 +140,14 @@ impl Sync {
 
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::Relaxed)
+    }
+
+    pub fn set_looping(&self, looping: bool) {
+        self.looping.store(looping, Ordering::Relaxed);
+    }
+
+    pub fn is_looping(&self) -> bool {
+        self.looping.load(Ordering::Relaxed)
     }
 
     pub fn set_speed(&self, speed: f32) {

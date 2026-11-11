@@ -16,6 +16,8 @@ use crate::player::video::VideoTexture;
 use crate::utils::color::{self, Color};
 use crate::utils::format::{file_name, format_bytes, format_size, format_time};
 use crate::utils::logger;
+use crate::utils::screenshot;
+use crate::utils::settings::Settings;
 use controls::{ControlAction, ControlBar, ControlState};
 
 /// wgpu graphics state + egui renderer.
@@ -97,6 +99,9 @@ pub struct App {
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     player: Player,
+    /// Latest picture (RGBA), kept so it can be saved without decoding again.
+    last_frame: Option<(u32, u32, Vec<u8>)>,
+    settings: Settings,
     texture: VideoTexture,
     control_bar: ControlBar,
     status: String,
@@ -112,6 +117,15 @@ pub struct App {
 impl App {
     pub fn new(initial_path: Option<String>, window: Arc<Window>) -> anyhow::Result<Self> {
         let gfx = Gfx::new(&window)?;
+        let settings = Settings::load();
+        let (volume, muted, speed, looping) = (
+            settings.volume,
+            settings.muted,
+            settings.speed,
+            settings.looping,
+        );
+        let recent = settings.recent.clone();
+        let window_size = settings.window;
         let egui_ctx = egui::Context::default();
         color::apply_theme(&egui_ctx);
 
@@ -129,6 +143,8 @@ impl App {
             egui_ctx,
             egui_state: Some(egui_state),
             player: Player::new(),
+            last_frame: None,
+            settings,
             texture: VideoTexture::new(),
             control_bar: ControlBar::new(),
             status: "Open a video file, or drop one onto the window".to_string(),
@@ -140,6 +156,16 @@ impl App {
             last_repaint: std::time::Instant::now(),
             started: std::time::Instant::now(),
         };
+
+        // Restore the session: level, rate, looping, recents, window size.
+        app.player.set_volume(volume);
+        app.player.set_muted(muted);
+        app.player.set_speed(speed);
+        app.player.sync().set_looping(looping);
+        app.player.set_recent(recent);
+        if let (Some((w, h)), Some(window)) = (window_size, app.window.as_ref()) {
+            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+        }
 
         if let Some(p) = initial_path {
             app.open_path(PathBuf::from(p));
@@ -230,6 +256,12 @@ impl App {
                 self.player.set_volume(v);
             }
             KeyCode::KeyM => self.player.toggle_mute(),
+            KeyCode::KeyL => self.toggle_loop(),
+            KeyCode::KeyP => self.save_frame(),
+            KeyCode::BracketLeft => self.change_speed(-1),
+            KeyCode::BracketRight => self.change_speed(1),
+            KeyCode::Comma => self.step_frames(-1),
+            KeyCode::Period => self.step_frames(1),
             KeyCode::KeyF | KeyCode::F11 => self.toggle_fullscreen(),
             KeyCode::Escape => {
                 if self.interaction.fullscreen {
@@ -259,19 +291,92 @@ impl App {
         }
     }
 
+    /// Nudge the playback rate up or down the preset list.
+    fn change_speed(&mut self, direction: i32) {
+        let current = self.player.sync().speed();
+        // A rate that is not a preset is treated as 1x, the nearest common case.
+        let index = SPEEDS
+            .iter()
+            .position(|s| (s - current).abs() < 0.001)
+            .unwrap_or(3);
+        let next = (index as i32 + direction).clamp(0, SPEEDS.len() as i32 - 1) as usize;
+        if next != index {
+            self.player.set_speed(SPEEDS[next]);
+            self.settings.speed = SPEEDS[next];
+        }
+    }
+
+    /// Step the picture by frames; stepping always leaves the player paused.
+    fn step_frames(&mut self, frames: i32) {
+        if self.player.sync().is_playing() {
+            self.player.toggle_play();
+        }
+        self.player.step(frames);
+    }
+
+    fn toggle_loop(&mut self) {
+        let sync = self.player.sync();
+        let looping = !sync.is_looping();
+        sync.set_looping(looping);
+        self.settings.looping = looping;
+        self.status = if looping {
+            "Loop on".to_string()
+        } else {
+            "Loop off".to_string()
+        };
+    }
+
+    /// Save the picture currently on screen next to the video.
+    fn save_frame(&mut self) {
+        let Some((width, height, rgba)) = self.last_frame.as_ref() else {
+            self.status = "No picture to save yet".to_string();
+            return;
+        };
+        let info = self.player.info();
+        let stem = info
+            .as_ref()
+            .and_then(|i| {
+                std::path::Path::new(&i.path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+            })
+            .unwrap_or_else(|| "frame".to_string());
+        let dir = info
+            .as_ref()
+            .and_then(|i| {
+                std::path::Path::new(&i.path)
+                    .parent()
+                    .map(|p| p.to_path_buf())
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        match screenshot::save_frame(&dir, &stem, *width, *height, rgba) {
+            Ok(path) => {
+                logger::info(&format!("saved frame {}", path.display()));
+                self.status = format!("Saved {}", path.display());
+            }
+            Err(e) => {
+                logger::error(&format!("save frame failed: {e}"));
+                self.status = format!("Cannot save frame: {e}");
+            }
+        }
+    }
+
     // ------------------------------------------------------------- open file
 
     fn pick_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter(
-                "Video",
-                &[
-                    "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg", "mpeg",
-                    "3gp", "ogv", "mp3", "m4a", "aac", "flac", "wav", "opus",
-                ],
-            )
-            .pick_file()
-        {
+        let mut dialog = rfd::FileDialog::new().add_filter(
+            "Video",
+            &[
+                "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg", "mpeg",
+                "3gp", "ogv", "mp3", "m4a", "aac", "flac", "wav", "opus",
+            ],
+        );
+        // Start where the last file came from, when that folder still exists.
+        if let Some(dir) = self.settings.last_dir.clone().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
             self.open_path(path);
         }
     }
@@ -300,6 +405,8 @@ impl App {
                 if let Some(window) = &self.window {
                     window.set_title(&format!("{} - Video Player", file_name(&path)));
                 }
+                self.settings.push_recent(&path);
+                self.settings.save();
             }
             Err(e) => {
                 logger::error(&format!("open failed: {e}"));
@@ -365,6 +472,15 @@ impl App {
                         if ui.button("Stop").clicked() {
                             self.player.stop();
                             ui.close_menu();
+                        }
+                        let mut looping = sync.is_looping();
+                        if ui.checkbox(&mut looping, "Loop   L").changed() {
+                            self.player.sync().set_looping(looping);
+                            self.settings.looping = looping;
+                        }
+                        if ui.button("Save frame as image   P").clicked() {
+                            ui.close_menu();
+                            self.save_frame();
                         }
                         ui.separator();
                         for (label, delta) in [("Back 10s   ?", -10.0), ("Forward 10s   ?", 10.0)] {
@@ -502,6 +618,7 @@ impl App {
                         volume: self.player.volume(),
                         muted: self.player.muted(),
                         speed: sync.speed(),
+                        looping: sync.is_looping(),
                         file_name: if has_file { Some(&name) } else { None },
                         audio: info.as_ref().map(|i| i.has_audio).unwrap_or(false),
                     };
@@ -514,6 +631,7 @@ impl App {
                             ControlAction::Volume(v) => self.player.set_volume(v),
                             ControlAction::ToggleMute => self.player.toggle_mute(),
                             ControlAction::Speed(s) => self.player.set_speed(s),
+                            ControlAction::ToggleLoop => self.toggle_loop(),
                             ControlAction::Fullscreen => self.toggle_fullscreen(),
                         }
                     }
@@ -613,6 +731,10 @@ impl App {
                         ("F11 / F", "Fullscreen"),
                         ("Home / End", "Start / end"),
                         ("Ctrl+O", "Open file"),
+                        ("[ / ]", "Slower / faster"),
+                        (". / ,", "Next / previous frame"),
+                        ("L", "Loop"),
+                        ("P", "Save frame as image"),
                         ("S", "Statistics"),
                         ("Double click", "Fullscreen"),
                     ];
@@ -696,6 +818,8 @@ impl App {
             if let Some(frame) = self.player.take_frame_owned() {
                 self.texture
                     .upload(ctx, frame.width, frame.height, &frame.data);
+                // Kept for "save frame" until the next picture replaces it.
+                self.last_frame = Some((frame.width, frame.height, frame.data));
             }
             self.build_ui(ctx);
         });
@@ -776,5 +900,28 @@ impl App {
         frame.present();
 
         self.egui_state = Some(egui_state);
+    }
+}
+
+/// Playback rates offered by `[` / `]` and the speed menus.
+const SPEEDS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Everything worth remembering is written once, on the way out.
+        self.settings.volume = self.player.volume();
+        self.settings.muted = self.player.muted();
+        self.settings.speed = self.player.sync().speed();
+        self.settings.looping = self.player.sync().is_looping();
+        if !self.interaction.fullscreen {
+            if let Some(window) = &self.window {
+                let size = window.inner_size();
+                if size.width >= 200 && size.height >= 150 {
+                    self.settings.window = Some((size.width, size.height));
+                }
+            }
+        }
+        self.settings.recent = self.player.playlist().to_vec();
+        self.settings.save();
     }
 }

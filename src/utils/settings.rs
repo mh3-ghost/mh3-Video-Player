@@ -1,0 +1,135 @@
+//! Preferences kept between runs: volume, speed, loop, window size and the
+//! recent-file list.
+//!
+//! Stored as plain `key=value` lines so a hand-edited or truncated file can
+//! never make the player fail to start: anything unreadable falls back to the
+//! default.
+
+use std::path::{Path, PathBuf};
+
+/// How many recent files are remembered.
+const MAX_RECENT: usize = 12;
+
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub volume: f32,
+    pub muted: bool,
+    pub speed: f32,
+    pub looping: bool,
+    /// Last window size in physical pixels.
+    pub window: Option<(u32, u32)>,
+    /// Folder the open dialog starts in.
+    pub last_dir: Option<PathBuf>,
+    /// Most recent first.
+    pub recent: Vec<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            volume: 0.8,
+            muted: false,
+            speed: 1.0,
+            looping: false,
+            window: None,
+            last_dir: None,
+            recent: Vec::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// `%APPDATA%\video-player\settings.txt`, or the current directory when
+    /// roaming app data is unavailable.
+    pub fn path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        base.join("video-player").join("settings.txt")
+    }
+
+    pub fn load() -> Self {
+        let mut settings = Settings::default();
+        let Ok(text) = std::fs::read_to_string(Self::path()) else {
+            return settings;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "volume" => settings.volume = parse_f32(value, settings.volume, 0.0, 1.0),
+                "muted" => settings.muted = value.eq_ignore_ascii_case("true"),
+                "speed" => settings.speed = parse_f32(value, settings.speed, 0.25, 4.0),
+                "looping" => settings.looping = value.eq_ignore_ascii_case("true"),
+                "window" => settings.window = parse_size(value),
+                "last_dir" => settings.last_dir = Some(PathBuf::from(value)),
+                "recent" => {
+                    let path = PathBuf::from(value);
+                    if !value.is_empty() && !settings.recent.iter().any(|p| p == &path) {
+                        settings.recent.push(path);
+                    }
+                }
+                _ => {}
+            }
+        }
+        settings.recent.truncate(MAX_RECENT);
+        settings
+    }
+
+    /// Record a file as most recent and remember its folder.
+    pub fn push_recent(&mut self, path: &Path) {
+        self.recent.retain(|p| p != path);
+        self.recent.insert(0, path.to_path_buf());
+        self.recent.truncate(MAX_RECENT);
+        if let Some(dir) = path.parent() {
+            self.last_dir = Some(dir.to_path_buf());
+        }
+    }
+
+    pub fn save(&self) {
+        let path = Self::path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let mut out = String::from("# video-player settings\n");
+        out.push_str(&format!("volume={:.3}\n", self.volume));
+        out.push_str(&format!("muted={}\n", self.muted));
+        out.push_str(&format!("speed={:.2}\n", self.speed));
+        out.push_str(&format!("looping={}\n", self.looping));
+        if let Some((w, h)) = self.window {
+            out.push_str(&format!("window={w}x{h}\n"));
+        }
+        if let Some(dir) = self.last_dir.as_ref().filter(|d| d.is_dir()) {
+            out.push_str(&format!("last_dir={}\n", dir.display()));
+        }
+        for path in &self.recent {
+            out.push_str(&format!("recent={}\n", path.display()));
+        }
+        if let Err(e) = std::fs::write(&path, out) {
+            crate::utils::logger::warn(&format!("settings save: {e}"));
+        }
+    }
+}
+
+fn parse_f32(value: &str, fallback: f32, min: f32, max: f32) -> f32 {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(fallback)
+        .clamp(min, max)
+}
+
+fn parse_size(value: &str) -> Option<(u32, u32)> {
+    let (w, h) = value.split_once('x')?;
+    let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
+    // Anything smaller than a usable window is a corrupt or stale value.
+    (w >= 200 && h >= 150 && w <= 16_000 && h <= 16_000).then_some((w, h))
+}

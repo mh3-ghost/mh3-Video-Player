@@ -30,6 +30,8 @@ pub enum Command {
     Seek(Duration),
     SeekRelative(f64),
     SetSpeed(f32),
+    /// Move by this many frames; negative steps back. Stepping pauses first.
+    Step(i32),
     Shutdown,
 }
 
@@ -49,6 +51,8 @@ pub struct Player {
     last_frame: Option<Frame>,
     volume: f32,
     muted: bool,
+    /// The rate the user last asked for, re-applied to the next file.
+    speed_setting: f32,
     playlist: Vec<PathBuf>,
     /// Wall-clock anchor used when the file has no audio track.
     last_tick: Instant,
@@ -79,6 +83,7 @@ impl Player {
             last_frame: None,
             volume: 0.8,
             muted: false,
+            speed_setting: 1.0,
             playlist: Vec::new(),
             last_tick: Instant::now(),
             audio_clock_driven: false,
@@ -196,6 +201,12 @@ impl Player {
             );
         }));
 
+        // The playback rate is a session-wide preference, so the fresh decode
+        // thread has to be told about it (the old channel died with the file).
+        self.sync.set_speed(self.speed_setting);
+        if (self.speed_setting - 1.0).abs() > 0.001 {
+            self.send(Command::SetSpeed(self.speed_setting));
+        }
         self.sync.set_playing(true);
         self.last_tick = Instant::now();
         Ok(())
@@ -235,8 +246,21 @@ impl Player {
         self.send(Command::SeekRelative(seconds));
     }
 
-    pub fn set_speed(&self, speed: f32) {
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed_setting = speed;
         self.send(Command::SetSpeed(speed));
+    }
+
+    /// Step `frames` frames; negative steps backwards. Always ends up paused.
+    pub fn step(&self, frames: i32) {
+        if frames != 0 {
+            self.send(Command::Step(frames));
+        }
+    }
+
+    /// Replace the recent-file list, e.g. with the one from saved settings.
+    pub fn set_recent(&mut self, paths: Vec<PathBuf>) {
+        self.playlist = paths;
     }
 
     /// Called by the UI once per frame: collects the newest decoded picture and
@@ -323,7 +347,15 @@ fn decode_loop(
     let mut video_eof = false;
     let mut playing = true;
     let mut wall_anchor = Instant::now();
-    let _ = info;
+    // Frame length for stepping: the file's own rate, with a sane fallback.
+    let frame_dur = info
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|i| i.frame_rate))
+        .filter(|fps| *fps > 0.5)
+        .map(|fps| Duration::from_secs_f64(1.0 / fps))
+        .unwrap_or(Duration::from_millis(42));
+    let mut step_pending: i32 = 0;
 
     loop {
         // ---- commands ----
@@ -402,12 +434,63 @@ fn decode_loop(
                     sync.set_speed(speed);
                     wall_anchor = Instant::now();
                 }
+                Ok(Command::Step(frames)) => {
+                    playing = false;
+                    sync.set_playing(false);
+                    if frames > 0 {
+                        step_pending += frames;
+                    } else {
+                        // A decoder cannot walk backwards, so a backwards step
+                        // re-seeks to half a frame before the previous one and
+                        // lets the paused refresh draw that frame.
+                        let back = frame_dur.mul_f64((-frames) as f64 + 0.5);
+                        let target = clamp(sync.position().saturating_sub(back), sync.duration());
+                        let _ = media.seek(target);
+                        pending_video = None;
+                        hide_before = Some(target);
+                        if let Some(a) = audio.as_ref() {
+                            a.clear();
+                            a.set_eof(false);
+                        }
+                        sync.reset_clock(target);
+                        sync.set_ended(false);
+                        ended.store(false, Ordering::Relaxed);
+                        audio_eof = !has_audio;
+                        video_eof = false;
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
         }
 
         if !playing {
+            // Frame stepping: hand out exactly one picture per queued step and
+            // move the clock with it, so the timeline follows the picture.
+            if step_pending > 0 {
+                step_pending -= 1;
+                if pending_video.is_none() && !video_eof {
+                    pending_video = media.next_video_frame();
+                    if pending_video.is_none() && media.is_eof() {
+                        video_eof = true;
+                    }
+                }
+                if let Some(frame) = pending_video.take() {
+                    if let Some(pts) = frame.pts {
+                        sync.reset_clock(pts);
+                    }
+                    let out_frame = Frame {
+                        width: frame.width,
+                        height: frame.height,
+                        data: frame.data,
+                    };
+                    if out.send(out_frame).is_err() {
+                        return;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            }
             // A paused player still has to follow a seek: decode up to the
             // target, throw the keyframe pre-roll away, and hand that single
             // picture to the renderer instead of leaving the old one on screen.
@@ -434,6 +517,11 @@ fn decode_loop(
                     }
                     if let Some(frame) = pending_video.take() {
                         hide_before = None;
+                        // Picture and clock must agree: the frame shown can be
+                        // up to one GOP past the requested target.
+                        if let Some(pts) = frame.pts {
+                            sync.reset_clock(pts);
+                        }
                         let out_frame = Frame {
                             width: frame.width,
                             height: frame.height,
@@ -454,6 +542,22 @@ fn decode_loop(
         let pos = sync.position();
         let duration = sync.duration();
         if duration > Duration::ZERO && pos >= duration && video_eof && audio_eof {
+            if sync.is_looping() {
+                // Loop: start over instead of ending.
+                let _ = media.seek(Duration::ZERO);
+                if let Some(a) = audio.as_ref() {
+                    a.clear();
+                    a.set_eof(false);
+                }
+                sync.reset_clock(Duration::ZERO);
+                sync.set_ended(false);
+                ended.store(false, Ordering::Relaxed);
+                audio_eof = !has_audio;
+                video_eof = false;
+                pending_video = None;
+                hide_before = None;
+                continue;
+            }
             sync.set_ended(true);
             ended.store(true, Ordering::Relaxed);
             sync.set_playing(false);
@@ -537,16 +641,7 @@ fn decode_loop(
             std::thread::sleep(Duration::from_millis(2));
         }
 
-        // Nothing left to decode and everything played out.
-        if video_eof && audio_eof && duration > Duration::ZERO && pos >= duration {
-            sync.set_ended(true);
-            ended.store(true, Ordering::Relaxed);
-            sync.set_playing(false);
-            playing = false;
-            if let Some(a) = audio.as_ref() {
-                a.set_eof(true);
-            }
-        }
+        // End of file is detected at the top of the loop, on the next pass.
         let _ = wall_anchor;
     }
 }

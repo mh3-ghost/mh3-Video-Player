@@ -17,11 +17,17 @@ ffmpeg-next 9.0 (demux/decode) · cpal 0.18 (audio out)
   video frames are scheduled against it and late frames are dropped, so picture
   and sound cannot drift.
 - **Transport** — play/pause, stop, seek by clicking or dragging the timeline
-  (the seek is issued on release, not per frame), ±5 s / ±10 s jumps, Home/End,
-  speed 0.25×–4× (video is retimed by the clock, audio by resampling), volume
-  slider, mute.
-- **UI** — dark theme, auto-hiding control bar, inline volume, speed menu,
-  status bar with resolution/fps/codec, playback statistics window,
+  (while paused the picture follows the scrubber; during playback the seek is
+  issued on release), ±5 s / ±10 s jumps, Home/End, frame-by-frame stepping,
+  speed 0.25×–3× (video is retimed by the clock, audio by resampling), volume
+  slider, mute, and single-file looping that restarts at the end.
+- **Frame capture** — `P` writes the picture on screen next to the video as
+  `<name>_frame_001.bmp` (24-bit BMP, no encoder dependency).
+- **Remembers the session** — volume, mute, rate, looping, window size, the
+  folder the open dialog starts in and the recent-file list are restored on the
+  next start (`%APPDATA%\video-player\settings.txt`).
+- **UI** — dark theme, auto-hiding control bar, loop toggle, inline volume,
+  speed menu, status bar with resolution/fps/codec, playback statistics window,
   keyboard-shortcut window, fullscreen (F11), drag & drop, recent files.
 - **Stable GPU texture** — one video texture is created and then updated in
   place; no per-frame allocation.
@@ -57,6 +63,10 @@ cargo run --release -- "C:\path\to\video.mp4"
 | `M` | Mute |
 | `F` / `F11` | Fullscreen |
 | `Home` / `End` | Jump to start / end |
+| `[` / `]` | Slower / faster |
+| `.` / `,` | Next / previous frame (pauses) |
+| `L` | Loop the file |
+| `P` | Save the current frame as an image |
 | `Ctrl+O` | Open file |
 | `S` | Playback statistics |
 | `F1` | Shortcut list |
@@ -69,7 +79,7 @@ src/
   main.rs              entry point, winit event loop
   player/
     decoder.rs         Media: demuxer + video/audio decoders + swscale/swresample
-    player.rs          Player: decode thread, commands, frame hand-off
+    engine.rs          Player: decode thread, commands, frame hand-off
     audio.rs           cpal output stream + ring buffer
     sync.rs            playback clock (audio-sample based) and shared state
     video.rs           the GPU texture that video frames are uploaded into
@@ -80,6 +90,8 @@ src/
     color.rs           palette + egui theme
     format.rs          time / size formatting
     logger.rs          stderr + player.log logging
+    screenshot.rs      24-bit BMP writer for "save frame"
+    settings.rs        preferences and recent files between runs
 ```
 
 ## Notes
@@ -90,3 +102,8 @@ src/
 - When the file has no audio track (or no output device is available), the clock
   falls back to wall time scaled by the playback speed.
 - `player.log` next to the executable records what was opened and any failures.
+- Frame stepping pauses first: a forward step decodes the next picture, a
+  backward step re-seeks half a frame before the previous one, because a
+  decoder cannot walk backwards.
+- Settings are written on exit (and after opening a file), so a hard kill of the
+  window can lose the last change.

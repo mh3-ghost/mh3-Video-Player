@@ -16,6 +16,7 @@ pub mod icons {
     pub const VOLUME: &str = "🔊";
     pub const MUTE: &str = "🔇";
     pub const FULLSCREEN: &str = "⛶";
+    pub const LOOP: &str = "⟳";
 }
 
 /// A borderless icon button that highlights on hover.
@@ -82,6 +83,7 @@ pub enum ControlAction {
     Volume(f32),
     ToggleMute,
     Speed(f32),
+    ToggleLoop,
     Fullscreen,
 }
 
@@ -93,6 +95,7 @@ pub struct ControlState<'a> {
     pub volume: f32,
     pub muted: bool,
     pub speed: f32,
+    pub looping: bool,
     pub file_name: Option<&'a str>,
     pub audio: bool,
 }
@@ -269,6 +272,30 @@ impl ControlBar {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, icons::FULLSCREEN, 13.0, "Fullscreen (F11)").clicked() {
                     actions.push(ControlAction::Fullscreen);
+                }
+
+                // Loop is a toggle with a visible on-state, not just an icon.
+                let glyph = RichText::new(icons::LOOP)
+                    .size(17.0)
+                    .color(if state.looping {
+                        Color::ACCENT.to_egui()
+                    } else {
+                        Color::MUTED.to_egui()
+                    });
+                if ui
+                    .add(
+                        egui::Button::new(glyph)
+                            .frame(false)
+                            .min_size(Vec2::splat(20.0)),
+                    )
+                    .on_hover_text(if state.looping {
+                        "Looping (L)"
+                    } else {
+                        "Loop (L)"
+                    })
+                    .clicked()
+                {
+                    actions.push(ControlAction::ToggleLoop);
                 }
 
                 let mut speed = state.speed;
