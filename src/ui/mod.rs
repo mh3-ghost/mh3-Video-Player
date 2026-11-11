@@ -170,6 +170,15 @@ impl App {
         if let Some(p) = initial_path {
             app.open_path(PathBuf::from(p));
         }
+
+        // What the session actually ended up as (useful when a saved setting
+        // does not do what the file says it should).
+        logger::info(&format!(
+            "session: volume {:.2} speed {:.2} loop {}",
+            app.player.volume(),
+            app.player.sync().speed(),
+            app.player.sync().is_looping()
+        ));
         Ok(app)
     }
 
@@ -350,9 +359,19 @@ impl App {
             })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
+        let fps = info.as_ref().map(|i| i.frame_rate).unwrap_or(0.0);
+        let note = match (self.player.sync().frame_pts(), fps) {
+            (Some(pts), fps) if fps > 0.5 => format!(
+                " at frame {} pts {:.3}s",
+                (pts.as_secs_f64() * fps).round() as u64,
+                pts.as_secs_f64()
+            ),
+            (Some(pts), _) => format!(" at pts {:.3}s", pts.as_secs_f64()),
+            _ => String::new(),
+        };
         match screenshot::save_frame(&dir, &stem, *width, *height, rgba) {
             Ok(path) => {
-                logger::info(&format!("saved frame {}", path.display()));
+                logger::info(&format!("saved frame {}{note}", path.display()));
                 self.status = format!("Saved {}", path.display());
             }
             Err(e) => {
@@ -654,11 +673,25 @@ impl App {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(info) = info.as_ref() {
+                            // The frame on screen, as a number and as a
+                            // timestamp: the number comes from the picture's
+                            // own pts, so it stays right after a seek.
+                            let frame = sync
+                                .frame_pts()
+                                .map(|pts| {
+                                    format!(
+                                        "frame {}  *  {:.3}s  *  ",
+                                        (pts.as_secs_f64() * info.frame_rate).round() as u64,
+                                        pts.as_secs_f64()
+                                    )
+                                })
+                                .unwrap_or_default();
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{}  *  {} fps  *  {}",
+                                    "{}  *  {} fps  *  {}{}",
                                     format_size(info.width, info.height),
                                     info.frame_rate.round() as u32,
+                                    frame,
                                     info.audio_codec
                                 ))
                                 .color(Color::MUTED.to_egui())
@@ -705,6 +738,23 @@ impl App {
                                     ),
                                     ("Position".into(), format_time(snapshot.position)),
                                     ("Speed".into(), format!("{:.2}x", sync.speed())),
+                                    (
+                                        "Frame".into(),
+                                        match sync.frame_pts() {
+                                            Some(pts) => ((pts.as_secs_f64() * info.frame_rate)
+                                                .round()
+                                                as u64)
+                                                .to_string(),
+                                            None => "-".into(),
+                                        },
+                                    ),
+                                    (
+                                        "Frame pts".into(),
+                                        match sync.frame_pts() {
+                                            Some(pts) => format!("{:.3}s", pts.as_secs_f64()),
+                                            None => "-".into(),
+                                        },
+                                    ),
                                 ]
                             } else {
                                 vec![("File".into(), "-".into())]

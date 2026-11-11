@@ -27,7 +27,8 @@ ffmpeg-next 9.0 (demux/decode) · cpal 0.18 (audio out)
   folder the open dialog starts in and the recent-file list are restored on the
   next start (`%APPDATA%\video-player\settings.txt`).
 - **UI** — dark theme, auto-hiding control bar, loop toggle, inline volume,
-  speed menu, status bar with resolution/fps/codec, playback statistics window,
+  speed menu, status bar with resolution, fps, the frame on screen (number and
+  pts) and codec, playback statistics window,
   keyboard-shortcut window, fullscreen (F11), drag & drop, recent files.
 - **Stable GPU texture** — one video texture is created and then updated in
   place; no per-frame allocation.
@@ -107,3 +108,7 @@ src/
   decoder cannot walk backwards.
 - Settings are written on exit (and after opening a file), so a hard kill of the
   window can lose the last change.
+- `player.log` records the frame number and pts (`frame 123 pts 5.125s`) at every
+  seek, frame step, stop, loop and end of file, and for every saved frame. The
+  frame number is derived from the picture's own pts, so it stays correct after a
+  seek; playing frames are not logged one by one to keep the file small.

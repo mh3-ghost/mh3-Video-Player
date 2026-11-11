@@ -34,6 +34,8 @@ pub struct Sync {
     speed: AtomicU64,
     /// Restart the file when the end is reached.
     looping: AtomicBool,
+    /// Timestamp of the picture on screen (µs); `u64::MAX` means "unknown".
+    frame_pts_us: AtomicU64,
     ended: AtomicBool,
 }
 
@@ -47,6 +49,7 @@ impl Sync {
             duration_us: AtomicU64::new(0),
             speed: AtomicU64::new(1000),
             looping: AtomicBool::new(false),
+            frame_pts_us: AtomicU64::new(u64::MAX),
             ended: AtomicBool::new(false),
         }
     }
@@ -148,6 +151,19 @@ impl Sync {
 
     pub fn is_looping(&self) -> bool {
         self.looping.load(Ordering::Relaxed)
+    }
+
+    /// Record the timestamp of the picture handed to the renderer.
+    pub fn set_frame_pts(&self, pts: Option<Duration>) {
+        let value = pts.map(|p| p.as_micros() as u64).unwrap_or(u64::MAX);
+        self.frame_pts_us.store(value, Ordering::Relaxed);
+    }
+
+    pub fn frame_pts(&self) -> Option<Duration> {
+        match self.frame_pts_us.load(Ordering::Relaxed) {
+            u64::MAX => None,
+            us => Some(Duration::from_micros(us)),
+        }
     }
 
     pub fn set_speed(&self, speed: f32) {

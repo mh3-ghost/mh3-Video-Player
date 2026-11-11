@@ -139,6 +139,7 @@ impl Player {
         self.ended.store(false, Ordering::Relaxed);
         self.sync.set_ended(false);
         self.sync.reset_clock(Duration::ZERO);
+        self.sync.set_frame_pts(None);
 
         // Resample to whatever the output device actually runs at.
         let target_rate = self
@@ -327,6 +328,34 @@ impl Drop for Player {
 /// How far ahead of the audio clock we let the decoder run.
 const VIDEO_AHEAD: Duration = Duration::from_millis(120);
 
+/// Hand a picture to the renderer and publish its timestamp so the status bar
+/// can show which frame is on screen. Returns false when the UI is gone.
+fn emit(
+    out: &Sender<Frame>,
+    sync: &SharedSync,
+    frame: crate::player::decoder::DecodedVideo,
+) -> bool {
+    sync.set_frame_pts(frame.pts);
+    out.send(Frame {
+        width: frame.width,
+        height: frame.height,
+        data: frame.data,
+    })
+    .is_ok()
+}
+
+/// "frame 123 pts 5.125s", the shape of every frame log line.
+fn frame_line(pts: Option<Duration>, fps: f64) -> String {
+    match pts {
+        Some(pts) => format!(
+            "frame {} pts {:.3}s",
+            (pts.as_secs_f64() * fps).round() as u64,
+            pts.as_secs_f64()
+        ),
+        None => "frame ? pts ?".to_string(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_loop(
     mut media: Media,
@@ -356,6 +385,7 @@ fn decode_loop(
         .map(|fps| Duration::from_secs_f64(1.0 / fps))
         .unwrap_or(Duration::from_millis(42));
     let mut step_pending: i32 = 0;
+    let fps = 1.0 / frame_dur.as_secs_f64();
 
     loop {
         // ---- commands ----
@@ -372,6 +402,10 @@ fn decode_loop(
                     sync.set_playing(false);
                 }
                 Ok(Command::Stop) => {
+                    crate::utils::logger::info(&format!(
+                        "{} (stop)",
+                        frame_line(Some(sync.position()), fps)
+                    ));
                     playing = false;
                     sync.set_playing(false);
                     sync.reset_clock(Duration::ZERO);
@@ -476,17 +510,14 @@ fn decode_loop(
                     }
                 }
                 if let Some(frame) = pending_video.take() {
-                    if let Some(pts) = frame.pts {
+                    let pts = frame.pts;
+                    if let Some(pts) = pts {
                         sync.reset_clock(pts);
                     }
-                    let out_frame = Frame {
-                        width: frame.width,
-                        height: frame.height,
-                        data: frame.data,
-                    };
-                    if out.send(out_frame).is_err() {
+                    if !emit(&out, &sync, frame) {
                         return;
                     }
+                    crate::utils::logger::info(&format!("{} (step)", frame_line(pts, fps)));
                 }
                 std::thread::sleep(Duration::from_millis(8));
                 continue;
@@ -519,17 +550,14 @@ fn decode_loop(
                         hide_before = None;
                         // Picture and clock must agree: the frame shown can be
                         // up to one GOP past the requested target.
-                        if let Some(pts) = frame.pts {
+                        let pts = frame.pts;
+                        if let Some(pts) = pts {
                             sync.reset_clock(pts);
                         }
-                        let out_frame = Frame {
-                            width: frame.width,
-                            height: frame.height,
-                            data: frame.data,
-                        };
-                        if out.send(out_frame).is_err() {
+                        if !emit(&out, &sync, frame) {
                             return;
                         }
+                        crate::utils::logger::info(&format!("{} (seek)", frame_line(pts, fps)));
                     }
                     break;
                 }
@@ -544,6 +572,10 @@ fn decode_loop(
         if duration > Duration::ZERO && pos >= duration && video_eof && audio_eof {
             if sync.is_looping() {
                 // Loop: start over instead of ending.
+                crate::utils::logger::info(&format!(
+                    "{} (loop)",
+                    frame_line(Some(Duration::ZERO), fps)
+                ));
                 let _ = media.seek(Duration::ZERO);
                 if let Some(a) = audio.as_ref() {
                     a.clear();
@@ -558,6 +590,10 @@ fn decode_loop(
                 hide_before = None;
                 continue;
             }
+            crate::utils::logger::info(&format!(
+                "{} (end of file)",
+                frame_line(Some(duration), fps)
+            ));
             sync.set_ended(true);
             ended.store(true, Ordering::Relaxed);
             sync.set_playing(false);
@@ -623,12 +659,7 @@ fn decode_loop(
             let due = pts <= pos + Duration::from_millis(8);
             if due {
                 let frame = pending_video.take().unwrap();
-                let out_frame = Frame {
-                    width: frame.width,
-                    height: frame.height,
-                    data: frame.data,
-                };
-                if out.send(out_frame).is_err() {
+                if !emit(&out, &sync, frame) {
                     return;
                 }
             } else if pts > pos + VIDEO_AHEAD {
