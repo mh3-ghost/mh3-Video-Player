@@ -50,9 +50,12 @@ impl Gfx {
         ))?;
 
         let size = window.inner_size();
-        let config = surface
+        let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| anyhow::anyhow!("failed to get surface config"))?;
+        // Block on the display: without vsync the redraw loop presents frames as
+        // fast as the GPU can take them, which pegs the card for no visible gain.
+        config.present_mode = wgpu::PresentMode::Fifo;
         surface.configure(&device, &config);
 
         let egui_renderer = egui_wgpu::Renderer::new(&device, config.format, None, 1);
@@ -149,7 +152,7 @@ impl App {
     pub fn handle_event(
         &mut self,
         elwt: &winit::event_loop::EventLoopWindowTarget<()>,
-        _control_flow: &mut ControlFlow,
+        control_flow: &mut ControlFlow,
         event: Event<()>,
     ) {
         match event {
@@ -195,15 +198,13 @@ impl App {
                     elwt.exit();
                     return;
                 }
-                // The player drives repaints while playing; the UI also keeps a
-                // slow heartbeat so overlays fade and state stays fresh.
+                // Repaint at the rate the picture actually changes. Waiting
+                // with `WaitUntil` lets the loop sleep instead of spinning
+                // through `AboutToWait` and presenting thousands of identical
+                // frames per second.
                 let now = std::time::Instant::now();
-                let playing = self.player.sync().is_playing();
-                let interval = if playing {
-                    Duration::from_millis(8)
-                } else {
-                    Duration::from_millis(50)
-                };
+                let interval = self.repaint_interval();
+                *control_flow = ControlFlow::WaitUntil(now + interval);
                 if now.duration_since(self.last_repaint) >= interval {
                     if let Some(window) = &self.window {
                         window.request_redraw();
@@ -652,6 +653,31 @@ impl App {
 
     // --------------------------------------------------------------- render
 
+    /// How often the UI needs to repaint: the video's own frame rate while
+    /// playing (a new picture only exists once the decoder produced a frame), a
+    /// fast heartbeat when paused so scrubbing stays responsive, and a slow one
+    /// when there is nothing to show.
+    fn repaint_interval(&self) -> Duration {
+        if !self.player.sync().is_playing() {
+            return if self.player.info().is_some() {
+                Duration::from_millis(16)
+            } else {
+                Duration::from_millis(100)
+            };
+        }
+        let fps = self
+            .player
+            .info()
+            .map(|i| i.frame_rate)
+            .filter(|f| (1.0..=240.0).contains(f))
+            .unwrap_or(60.0);
+        // Twice the frame rate: cheap next to spinning at the GPU's limit, and
+        // fast enough that a repaint never lands just before the next frame
+        // arrives and skips it.
+        Duration::from_secs_f64(0.5 / fps)
+            .clamp(Duration::from_millis(8), Duration::from_millis(100))
+    }
+
     fn render(&mut self) {
         self.last_repaint = std::time::Instant::now();
         let Some(window) = self.window.clone() else {
@@ -750,9 +776,5 @@ impl App {
         frame.present();
 
         self.egui_state = Some(egui_state);
-
-        if self.player.sync().is_playing() {
-            window.request_redraw();
-        }
     }
 }
