@@ -1,0 +1,6 @@
+{
+  "name": "video-player",
+  "version": "0.1.0",
+  "description": "Windows video player built with Rust (winit + wgpu + ffmpeg-next)",
+  "dependencies": ["ffmpeg"]
+}

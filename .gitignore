@@ -23,6 +23,9 @@ nul
 # Logs
 *.log
 
+# Test media (a sample is 1.2 GB; keep it out of the repository)
+test_media/
+
 # FFmpeg DLLs (copied to target/release by build script)
 target/release/*.dll
 

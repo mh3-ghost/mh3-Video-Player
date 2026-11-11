@@ -1,2 +1,4 @@
 [env]
-VCPKG_ROOT = { value = "C:/vcpkg", force = true }
+# `force = false` so a CI job (or a shell that already exports it) can point at
+# its own vcpkg; locally this falls back to C:/vcpkg.
+VCPKG_ROOT = { value = "C:/vcpkg", force = false }
