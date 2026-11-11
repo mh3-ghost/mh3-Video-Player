@@ -372,8 +372,10 @@ pub fn subtitle_overlay(painter: &egui::Painter, video: egui::Rect, text: &str) 
         return;
     }
     let font = egui::FontId::proportional((video.width() * 0.026).clamp(14.0, 30.0));
+    // EGUI has no shaping or bidi pass, so Arabic script is handed over already
+    // joined and in visual order.
     let galley = painter.layout(
-        text.to_owned(),
+        crate::utils::text::for_display(text),
         font,
         egui::Color32::WHITE,
         video.width() * 0.86,

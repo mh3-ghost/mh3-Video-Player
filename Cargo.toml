@@ -34,5 +34,7 @@ rfd = "0.14"
 anyhow = "1"
 cpal = "0.18"
 miniz_oxide = "0.9.1"
+arabic_reshaper = "0.4.2"
+unicode-bidi = "0.3.18"
 
 [dev-dependencies]

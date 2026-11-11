@@ -31,7 +31,9 @@ deflate stream inside saved PNGs)
   `utils/screenshot.rs`, so no image codec stack is pulled in.
 - **Subtitles** — a `.srt` next to the video is picked up automatically (any
   letter case), or load one by hand; `V` hides and shows it. Parsing is in
-  `utils/subtitle.rs`, drawing in `ui/controls.rs`.
+  `utils/subtitle.rs`, drawing in `ui/controls.rs`. Persian/Arabic text is
+  reshaped into joined letter forms and reordered right-to-left in
+  `utils/text.rs`, because egui has no shaping or bidi pass of its own.
 - **Playlist** — open one file, or add several; `PageDown` / `PageUp` walk the
   list and the next file starts by itself when one ends (unless looping is on).
 - **Remembers the session** — volume, mute, rate, looping, window size, the
@@ -124,6 +126,9 @@ src/
   window can lose the last change.
 - Subtitle files are read as UTF-8 (a BOM is allowed); a Windows-1256 file shows
   wrong characters, so convert it to UTF-8 first.
+- Subtitles are shaped for Arabic script (contextual letter forms plus a
+  right-to-left pass over each line). That covers Persian well, but a full bidi
+  engine would be needed for bidirectional multi-script paragraphs.
 - `player.log` records the frame number and pts (`frame 123 pts 5.125s`) at every
   seek, frame step, stop, loop and end of file, and for every saved frame. The
   frame number is derived from the picture's own pts, so it stays correct after a
