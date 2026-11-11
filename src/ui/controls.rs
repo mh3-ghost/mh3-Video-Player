@@ -365,3 +365,29 @@ pub fn overlay_badge(painter: &egui::Painter, rect: egui::Rect, text: &str) {
     );
     painter.galley(center - galley.size() * 0.5, galley, Color32::WHITE);
 }
+
+/// One subtitle line, wrapped, sitting just above the bottom of the picture.
+pub fn subtitle_overlay(painter: &egui::Painter, video: egui::Rect, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let font = egui::FontId::proportional((video.width() * 0.026).clamp(14.0, 30.0));
+    let galley = painter.layout(
+        text.to_owned(),
+        font,
+        egui::Color32::WHITE,
+        video.width() * 0.86,
+    );
+    let pad = Vec2::new(12.0, 7.0);
+    let center = egui::pos2(
+        video.center().x,
+        video.bottom() - video.height() * 0.06 - galley.size().y * 0.5,
+    );
+    let bg = egui::Rect::from_center_size(center, galley.size() + pad * 2.0);
+    painter.rect_filled(
+        bg,
+        egui::Rounding::same(6.0),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+    );
+    painter.galley(bg.center() - galley.size() * 0.5, galley, Color32::WHITE);
+}

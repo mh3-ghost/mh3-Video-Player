@@ -16,7 +16,8 @@ fn main() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     ));
 
-    let path = std::env::args().nth(1);
+    // Every argument is a playlist entry; the first one starts playing.
+    let files: Vec<String> = std::env::args().skip(1).collect();
     let event_loop = EventLoop::new()?;
     let window = Arc::new(
         WindowBuilder::new()
@@ -26,7 +27,7 @@ fn main() -> anyhow::Result<()> {
             .build(&event_loop)?,
     );
 
-    let mut app = ui::App::new(path, window)?;
+    let mut app = ui::App::new(files, window)?;
 
     // winit 0.29: `run` takes the handler only; control flow is set through the
     // event loop target (`elwt.exit()` / `elwt.set_control_flow(..)`).

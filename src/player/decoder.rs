@@ -46,6 +46,15 @@ pub struct DecodedAudio {
     pub samples: Vec<f32>,
 }
 
+/// One audio stream of the file, as the UI shows it.
+#[derive(Clone, Debug)]
+pub struct AudioTrack {
+    pub ordinal: usize,
+    pub language: String,
+    pub title: String,
+    pub codec: String,
+}
+
 #[derive(Clone)]
 pub struct MediaInfo {
     pub path: String,
@@ -56,6 +65,10 @@ pub struct MediaInfo {
     pub video_codec: String,
     pub audio_codec: String,
     pub has_audio: bool,
+    /// Every audio stream, in container order.
+    pub audio_tracks: Vec<AudioTrack>,
+    /// Ordinal of the audio stream that is open.
+    pub audio_track: usize,
 }
 
 pub struct Media {
@@ -74,6 +87,10 @@ pub struct Media {
     /// instead of being dropped, which would break the reference chain and
     /// leave the picture corrupt until the next keyframe.
     pending: Option<Packet>,
+    /// Rate the output device runs at; audio is resampled to this.
+    audio_rate: u32,
+    /// Playback rate, kept so a track switch rebuilds the resampler correctly.
+    speed: f32,
 }
 
 /// How many decoded frames we may take out of a decoder in one go while trying
@@ -116,6 +133,7 @@ struct AudioStream {
     src_rate: u32,
     /// Rate the resampler currently outputs at.
     out_rate: u32,
+    codec: String,
 }
 
 /// `ffmpeg-next` does not mark its scaling context `Send`, but `sws_*` is safe
@@ -212,48 +230,14 @@ impl Media {
         };
 
         // ---- audio ----
-        let (audio, audio_codec) = match input.streams().best(Type::Audio) {
-            Some(stream) => {
-                let index = stream.index();
-                let time_base = stream.time_base();
-                let params = stream.parameters();
-                let ctx = ffmpeg_next::codec::context::Context::from_parameters(params)
-                    .map_err(|e| anyhow!("audio codec context: {e}"))?;
-                let decoder = ctx
-                    .decoder()
-                    .audio()
-                    .map_err(|e| anyhow!("no audio decoder: {e}"))?;
-                let src_format = decoder.format();
-                let src_layout = decoder.channel_layout();
-                let src_rate = decoder.rate();
-                let resampler = ResampleContext::get(
-                    src_format,
-                    src_layout,
-                    src_rate,
-                    Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
-                    ChannelLayout::STEREO,
-                    audio_rate,
-                )
-                .map_err(|e| anyhow!("resampler: {e}"))?;
-                let codec = ffmpeg_next::codec::decoder::find(decoder.id())
-                    .map(|c| c.name().to_string())
-                    .unwrap_or_else(|| format!("{:?}", decoder.id()));
-                (
-                    Some(AudioStream {
-                        index,
-                        decoder,
-                        time_base,
-                        resampler,
-                        src_format,
-                        src_layout,
-                        src_rate,
-                        out_rate: audio_rate,
-                    }),
-                    codec,
-                )
-            }
-            None => (None, String::new()),
-        };
+        let audio_tracks = audio_track_list(&input);
+        // The first track is the usual default; the UI offers the rest.
+        let audio_track = 0usize;
+        let audio = build_audio_stream(&input, audio_track, audio_rate, 1.0)?;
+        let audio_codec = audio
+            .as_ref()
+            .map(|stream| stream.codec.clone())
+            .unwrap_or_default();
 
         if video.is_none() && audio.is_none() {
             return Err(anyhow!("no decodable stream in {path}"));
@@ -268,6 +252,8 @@ impl Media {
             video_codec: vinfo.2,
             audio_codec,
             has_audio: audio.is_some(),
+            audio_tracks,
+            audio_track,
         };
 
         Ok((
@@ -279,6 +265,8 @@ impl Media {
                 ready_video: VecDeque::new(),
                 ready_audio: VecDeque::new(),
                 pending: None,
+                audio_rate,
+                speed: 1.0,
             },
             info,
         ))
@@ -289,11 +277,13 @@ impl Media {
     /// `out_rate / speed`, which changes both pitch and duration exactly the
     /// way a tape-speed change does.
     pub fn set_speed(&mut self, speed: f32) -> Result<()> {
-        let speed = speed.clamp(0.1, 4.0);
+        self.speed = speed.clamp(0.1, 4.0);
+        // Always derived from the device rate, so changing the speed twice does
+        // not compound the resampling rate.
+        let target = resample_rate(self.audio_rate, self.speed);
         let Some(a) = self.audio.as_mut() else {
             return Ok(());
         };
-        let target = ((a.out_rate as f64 / speed as f64).round() as u32).clamp(1000, 192_000);
         if target == a.out_rate {
             return Ok(());
         }
@@ -309,6 +299,22 @@ impl Media {
         a.out_rate = target;
         // Anything already queued was resampled at the old rate.
         Ok(())
+    }
+
+    /// Switch to the audio stream at `ordinal` (0-based among audio streams).
+    /// Returns the new codec name, or `None` when the file has no audio.
+    pub fn set_audio_track(&mut self, ordinal: usize) -> Result<Option<String>> {
+        self.audio = build_audio_stream(&self.input, ordinal, self.audio_rate, self.speed)?;
+        if let Some(audio) = self.audio.as_mut() {
+            audio.decoder.flush();
+        }
+        self.ready_audio.clear();
+        Ok(self.audio.as_ref().map(|audio| audio.codec.clone()))
+    }
+
+    /// True when an audio stream is open.
+    pub fn has_audio(&self) -> bool {
+        self.audio.is_some()
     }
 
     /// Seek to `target`. The demuxer lands on the keyframe at or before it, so
@@ -513,6 +519,89 @@ impl Media {
             }
         }
     }
+}
+
+/// Audio streams in container order, with the metadata the UI shows.
+fn audio_track_list(input: &Input) -> Vec<AudioTrack> {
+    input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Audio)
+        .enumerate()
+        .map(|(ordinal, stream)| {
+            let metadata = stream.metadata();
+            let language = metadata.get("language").unwrap_or_default().to_string();
+            let title = metadata.get("title").unwrap_or_default().to_string();
+            let codec = ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())
+                .ok()
+                .and_then(|ctx| ctx.decoder().audio().ok())
+                .and_then(|decoder| ffmpeg_next::codec::decoder::find(decoder.id()))
+                .map(|codec| codec.name().to_string())
+                .unwrap_or_else(|| "audio".to_string());
+            AudioTrack {
+                ordinal,
+                language,
+                title,
+                codec,
+            }
+        })
+        .collect()
+}
+
+/// Output rate the resampler must produce: audio is retimed by resampling, so a
+/// 2x rate means twice as many samples per media second.
+fn resample_rate(device_rate: u32, speed: f32) -> u32 {
+    ((device_rate as f64 / speed as f64).round() as u32).clamp(1000, 192_000)
+}
+
+/// Build the decoder and resampler for one audio stream.
+fn build_audio_stream(
+    input: &Input,
+    ordinal: usize,
+    device_rate: u32,
+    speed: f32,
+) -> Result<Option<AudioStream>> {
+    let mut streams = input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Audio);
+    let Some(stream) = streams.nth(ordinal) else {
+        return Ok(None);
+    };
+    let index = stream.index();
+    let time_base = stream.time_base();
+    let params = stream.parameters();
+    let ctx = ffmpeg_next::codec::context::Context::from_parameters(params)
+        .map_err(|e| anyhow!("audio codec context: {e}"))?;
+    let decoder = ctx
+        .decoder()
+        .audio()
+        .map_err(|e| anyhow!("no audio decoder: {e}"))?;
+    let src_format = decoder.format();
+    let src_layout = decoder.channel_layout();
+    let src_rate = decoder.rate();
+    let out_rate = resample_rate(device_rate, speed);
+    let resampler = ResampleContext::get(
+        src_format,
+        src_layout,
+        src_rate,
+        Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
+        ChannelLayout::STEREO,
+        out_rate,
+    )
+    .map_err(|e| anyhow!("resampler: {e}"))?;
+    let codec = ffmpeg_next::codec::decoder::find(decoder.id())
+        .map(|c| c.name().to_string())
+        .unwrap_or_else(|| format!("{:?}", decoder.id()));
+    Ok(Some(AudioStream {
+        index,
+        decoder,
+        time_base,
+        resampler,
+        src_format,
+        src_layout,
+        src_rate,
+        out_rate,
+        codec,
+    }))
 }
 
 /// Pull one frame out of `v`'s decoder and convert it to tightly packed RGBA.

@@ -14,6 +14,9 @@ deflate stream inside saved PNGs)
   preferred) as stereo `f32`, played through a lock-free SPSC ring buffer. The
   audio callback never takes a mutex, so a decode stall cannot glitch the
   sound card.
+- **Audio tracks** — every audio stream in the file is listed by language, title
+  and codec; switching one re-seeks to the same position and rebuilds the
+  resampler at the current speed.
 - **A/V sync** — the master clock comes from *audio samples actually played*;
   video frames are scheduled against it and late frames are dropped, so picture
   and sound cannot drift.
@@ -26,6 +29,11 @@ deflate stream inside saved PNGs)
   `<name>_frame_001.png`: a real PNG with per-row filtered scanlines, deflated
   through `miniz_oxide`. The container, CRC and filters are written in
   `utils/screenshot.rs`, so no image codec stack is pulled in.
+- **Subtitles** — a `.srt` next to the video is picked up automatically (any
+  letter case), or load one by hand; `V` hides and shows it. Parsing is in
+  `utils/subtitle.rs`, drawing in `ui/controls.rs`.
+- **Playlist** — open one file, or add several; `PageDown` / `PageUp` walk the
+  list and the next file starts by itself when one ends (unless looping is on).
 - **Remembers the session** — volume, mute, rate, looping, window size, the
   folder the open dialog starts in and the recent-file list are restored on the
   next start (`%APPDATA%\video-player\settings.txt`).
@@ -71,6 +79,8 @@ cargo run --release -- "C:\path\to\video.mp4"
 | `.` / `,` | Next / previous frame (pauses) |
 | `L` | Loop the file |
 | `P` | Save the current frame as an image |
+| `V` | Subtitles on / off |
+| `PageUp` / `PageDown` | Previous / next file in the playlist |
 | `Ctrl+O` | Open file |
 | `S` | Playback statistics |
 | `F1` | Shortcut list |
@@ -96,6 +106,7 @@ src/
     logger.rs          stderr + player.log logging
     screenshot.rs      PNG writer for "save frame"
     settings.rs        preferences and recent files between runs
+    subtitle.rs        SRT parsing and cue lookup
 ```
 
 ## Notes
@@ -111,6 +122,8 @@ src/
   decoder cannot walk backwards.
 - Settings are written on exit (and after opening a file), so a hard kill of the
   window can lose the last change.
+- Subtitle files are read as UTF-8 (a BOM is allowed); a Windows-1256 file shows
+  wrong characters, so convert it to UTF-8 first.
 - `player.log` records the frame number and pts (`frame 123 pts 5.125s`) at every
   seek, frame step, stop, loop and end of file, and for every saved frame. The
   frame number is derived from the picture's own pts, so it stays correct after a

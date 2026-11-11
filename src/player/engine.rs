@@ -32,6 +32,8 @@ pub enum Command {
     SetSpeed(f32),
     /// Move by this many frames; negative steps back. Stepping pauses first.
     Step(i32),
+    /// Open the audio stream at this position among the file's audio streams.
+    SetAudioTrack(usize),
     Shutdown,
 }
 
@@ -150,16 +152,9 @@ impl Player {
         let (media, media_info) =
             Media::open_with_audio(path.to_string_lossy().as_ref(), target_rate)?;
         self.sync.set_duration(media_info.duration);
-        let info_copy = MediaInfo {
-            path: media_info.path.clone(),
-            width: media_info.width,
-            height: media_info.height,
-            duration: media_info.duration,
-            frame_rate: media_info.frame_rate,
-            video_codec: media_info.video_codec.clone(),
-            audio_codec: media_info.audio_codec.clone(),
-            has_audio: media_info.has_audio,
-        };
+        // The decode thread reads the same info the UI does: the frame rate for
+        // stepping and the audio-track list for the track menu.
+        let info_copy = media_info.clone();
         *self.info.lock().unwrap() = Some(info_copy);
 
         // (Re)build the audio buffer for this file.
@@ -262,6 +257,11 @@ impl Player {
     /// Replace the recent-file list, e.g. with the one from saved settings.
     pub fn set_recent(&mut self, paths: Vec<PathBuf>) {
         self.playlist = paths;
+    }
+
+    /// Switch the audio stream by its position among the file's audio streams.
+    pub fn set_audio_track(&self, ordinal: usize) {
+        self.send(Command::SetAudioTrack(ordinal));
     }
 
     /// Called by the UI once per frame: collects the newest decoded picture and
@@ -491,6 +491,44 @@ fn decode_loop(
                         ended.store(false, Ordering::Relaxed);
                         audio_eof = !has_audio;
                         video_eof = false;
+                    }
+                }
+                Ok(Command::SetAudioTrack(ordinal)) => {
+                    let pos = sync.position();
+                    match media.set_audio_track(ordinal) {
+                        Ok(codec) => {
+                            crate::utils::logger::info(&format!(
+                                "audio track {ordinal}{}",
+                                codec
+                                    .as_deref()
+                                    .map(|name| format!(" ({name})"))
+                                    .unwrap_or_else(|| " (none)".to_string())
+                            ));
+                            if let Ok(mut guard) = info.lock() {
+                                if let Some(entry) = guard.as_mut() {
+                                    entry.audio_track = ordinal;
+                                    entry.has_audio = codec.is_some();
+                                    entry.audio_codec = codec.unwrap_or_default();
+                                }
+                            }
+                            if let Some(buffer) = audio.as_ref() {
+                                buffer.clear();
+                                buffer.set_eof(false);
+                            }
+                            // The demuxer has to be moved to the new stream's
+                            // packets, so seek back to where we were.
+                            let _ = media.seek(pos);
+                            pending_video = None;
+                            hide_before = Some(pos);
+                            sync.reset_clock(pos);
+                            sync.set_ended(false);
+                            ended.store(false, Ordering::Relaxed);
+                            audio_eof = !media.has_audio();
+                            video_eof = false;
+                        }
+                        Err(e) => {
+                            crate::utils::logger::warn(&format!("audio track {ordinal}: {e}"))
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,

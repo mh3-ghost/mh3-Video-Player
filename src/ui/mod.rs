@@ -18,6 +18,7 @@ use crate::utils::format::{file_name, format_bytes, format_size, format_time};
 use crate::utils::logger;
 use crate::utils::screenshot;
 use crate::utils::settings::Settings;
+use crate::utils::subtitle::Subtitles;
 use controls::{ControlAction, ControlBar, ControlState};
 
 /// wgpu graphics state + egui renderer.
@@ -102,6 +103,12 @@ pub struct App {
     /// Latest picture (RGBA), kept so it can be saved without decoding again.
     last_frame: Option<(u32, u32, Vec<u8>)>,
     settings: Settings,
+    subtitles: Subtitles,
+    /// Files opened together; next/previous and auto-advance walk this list.
+    queue: Vec<PathBuf>,
+    queue_index: usize,
+    /// The file we already auto-advanced away from, so it happens once.
+    advanced_from: Option<String>,
     texture: VideoTexture,
     control_bar: ControlBar,
     status: String,
@@ -115,7 +122,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(initial_path: Option<String>, window: Arc<Window>) -> anyhow::Result<Self> {
+    pub fn new(files: Vec<String>, window: Arc<Window>) -> anyhow::Result<Self> {
         let gfx = Gfx::new(&window)?;
         let settings = Settings::load();
         let (volume, muted, speed, looping) = (
@@ -128,6 +135,7 @@ impl App {
         let window_size = settings.window;
         let egui_ctx = egui::Context::default();
         color::apply_theme(&egui_ctx);
+        install_subtitle_font(&egui_ctx);
 
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
@@ -145,6 +153,10 @@ impl App {
             player: Player::new(),
             last_frame: None,
             settings,
+            subtitles: Subtitles::empty(),
+            queue: Vec::new(),
+            queue_index: 0,
+            advanced_from: None,
             texture: VideoTexture::new(),
             control_bar: ControlBar::new(),
             status: "Open a video file, or drop one onto the window".to_string(),
@@ -167,8 +179,14 @@ impl App {
             let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
         }
 
-        if let Some(p) = initial_path {
-            app.open_path(PathBuf::from(p));
+        // Each argument is a playlist entry; the first one starts playing.
+        let mut rest = files.into_iter().map(PathBuf::from);
+        if let Some(first) = rest.next() {
+            app.open_path(first);
+            app.queue.extend(rest);
+            if app.queue.len() > 1 {
+                app.status = format!("Playlist: {} file(s)", app.queue.len());
+            }
         }
 
         // What the session actually ended up as (useful when a saved setting
@@ -267,6 +285,9 @@ impl App {
             KeyCode::KeyM => self.player.toggle_mute(),
             KeyCode::KeyL => self.toggle_loop(),
             KeyCode::KeyP => self.save_frame(),
+            KeyCode::KeyV => self.toggle_subtitles(),
+            KeyCode::PageDown => self.next_file(),
+            KeyCode::PageUp => self.previous_file(),
             KeyCode::BracketLeft => self.change_speed(-1),
             KeyCode::BracketRight => self.change_speed(1),
             KeyCode::Comma => self.step_frames(-1),
@@ -384,13 +405,7 @@ impl App {
     // ------------------------------------------------------------- open file
 
     fn pick_file(&mut self) {
-        let mut dialog = rfd::FileDialog::new().add_filter(
-            "Video",
-            &[
-                "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg", "mpeg",
-                "3gp", "ogv", "mp3", "m4a", "aac", "flac", "wav", "opus",
-            ],
-        );
+        let mut dialog = rfd::FileDialog::new().add_filter("Video", VIDEO_EXTENSIONS);
         // Start where the last file came from, when that folder still exists.
         if let Some(dir) = self.settings.last_dir.clone().filter(|d| d.is_dir()) {
             dialog = dialog.set_directory(dir);
@@ -400,11 +415,131 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------- subtitles
+
+    /// Load the `.srt` that sits next to a video, if there is one.
+    fn load_sibling_subtitles(&mut self, video: &std::path::Path) {
+        match Subtitles::sibling_for(video) {
+            Some(path) => self.load_subtitles(&path),
+            None => self.subtitles = Subtitles::empty(),
+        }
+    }
+
+    fn load_subtitles(&mut self, path: &std::path::Path) {
+        match Subtitles::load(path) {
+            Ok(subtitles) => {
+                logger::info(&format!(
+                    "subtitles: {} lines from {}",
+                    subtitles.len(),
+                    path.display()
+                ));
+                self.status = format!("Subtitles: {}", file_name(path));
+                self.subtitles = subtitles;
+            }
+            Err(e) => {
+                logger::warn(&format!("subtitles {}: {e}", path.display()));
+                self.status = format!("Cannot load subtitles: {e}");
+                self.subtitles = Subtitles::empty();
+            }
+        }
+    }
+
+    fn pick_subtitles(&mut self) {
+        let mut dialog = rfd::FileDialog::new().add_filter("Subtitles", &["srt"]);
+        if let Some(dir) = self.settings.last_dir.clone().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.load_subtitles(&path);
+        }
+    }
+
+    fn toggle_subtitles(&mut self) {
+        if self.subtitles.is_empty() {
+            self.status = "No subtitles loaded".to_string();
+            return;
+        }
+        self.subtitles.enabled = !self.subtitles.enabled;
+        self.status = if self.subtitles.enabled {
+            "Subtitles on".to_string()
+        } else {
+            "Subtitles off".to_string()
+        };
+    }
+
+    // -------------------------------------------------------------- playlist
+
+    fn add_files(&mut self) {
+        let mut dialog = rfd::FileDialog::new().add_filter("Video", VIDEO_EXTENSIONS);
+        if let Some(dir) = self.settings.last_dir.clone().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(paths) = dialog.pick_files() else {
+            return;
+        };
+        let was_empty = self.queue.is_empty();
+        for path in paths {
+            if !self.queue.contains(&path) {
+                self.queue.push(path);
+            }
+        }
+        if was_empty {
+            self.queue_index = 0;
+            if let Some(first) = self.queue.first().cloned() {
+                self.load_path(first);
+                return;
+            }
+        }
+        self.status = format!("Playlist: {} file(s)", self.queue.len());
+    }
+
+    fn next_file(&mut self) {
+        if self.queue_index + 1 >= self.queue.len() {
+            self.status = "End of playlist".to_string();
+            return;
+        }
+        self.queue_index += 1;
+        let path = self.queue[self.queue_index].clone();
+        self.load_path(path);
+    }
+
+    fn previous_file(&mut self) {
+        if self.queue_index == 0 {
+            self.status = "Start of playlist".to_string();
+            return;
+        }
+        self.queue_index -= 1;
+        let path = self.queue[self.queue_index].clone();
+        self.load_path(path);
+    }
+
+    /// Open a file picked or dropped by hand: it becomes the playlist.
     fn open_path(&mut self, path: PathBuf) {
+        match self.queue.iter().position(|queued| *queued == path) {
+            Some(index) => self.queue_index = index,
+            None => {
+                self.queue = vec![path.clone()];
+                self.queue_index = 0;
+            }
+        }
+        self.load_path(path);
+    }
+
+    fn load_path(&mut self, path: PathBuf) {
         logger::info(&format!("opening {}", path.display()));
         match self.player.open(path.clone()) {
             Ok(()) => {
                 self.texture.clear();
+                if let Some(info) = self.player.info() {
+                    logger::info(&format!(
+                        "{}: {}x{}, {} audio track(s), {:.2} fps",
+                        file_name(&path),
+                        info.width,
+                        info.height,
+                        info.audio_tracks.len(),
+                        info.frame_rate
+                    ));
+                }
                 let info = self.player.info();
                 if let Some(info) = info {
                     self.status = format!(
@@ -426,6 +561,8 @@ impl App {
                 }
                 self.settings.push_recent(&path);
                 self.settings.save();
+                self.advanced_from = None;
+                self.load_sibling_subtitles(&path);
             }
             Err(e) => {
                 logger::error(&format!("open failed: {e}"));
@@ -443,6 +580,27 @@ impl App {
         let has_file = info.is_some();
         let playing = snapshot.playing;
 
+        // Subtitle line for this position, owned so the closures below can still
+        // borrow `self` mutably.
+        let subtitle_line = self
+            .subtitles
+            .text_at(snapshot.position)
+            .map(|line| line.to_string());
+
+        // Walk the playlist when a file ends. Looping one file is the decode
+        // thread's job, so only advance when looping is off.
+        if snapshot.ended && !sync.is_looping() {
+            let current = info.as_ref().map(|entry| entry.path.clone());
+            if current.is_some() && self.advanced_from != current {
+                self.advanced_from = current;
+                if self.queue_index + 1 < self.queue.len() {
+                    self.queue_index += 1;
+                    let next = self.queue[self.queue_index].clone();
+                    self.load_path(next);
+                }
+            }
+        }
+
         // ---- menu bar ----
         egui::TopBottomPanel::top("menu_bar")
             .frame(
@@ -457,6 +615,10 @@ impl App {
                             ui.close_menu();
                             self.pick_file();
                         }
+                        if ui.button("Add files to playlist...").clicked() {
+                            ui.close_menu();
+                            self.add_files();
+                        }
                         ui.separator();
                         let recent: Vec<PathBuf> = self.player.playlist().to_vec();
                         if recent.is_empty() {
@@ -470,6 +632,26 @@ impl App {
                                     }
                                 }
                             });
+                        }
+                        ui.separator();
+                        let in_queue = self.queue.len() > 1;
+                        if ui
+                            .add_enabled(in_queue, egui::Button::new("Previous file   PageUp"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.previous_file();
+                        }
+                        if ui
+                            .add_enabled(in_queue, egui::Button::new("Next file   PageDown"))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.next_file();
+                        }
+                        if in_queue && ui.button("Clear playlist").clicked() {
+                            self.queue.truncate(self.queue_index + 1);
+                            ui.close_menu();
                         }
                         ui.separator();
                         if ui.button("Exit").clicked() {
@@ -496,6 +678,24 @@ impl App {
                         if ui.checkbox(&mut looping, "Loop   L").changed() {
                             self.player.sync().set_looping(looping);
                             self.settings.looping = looping;
+                        }
+                        if let Some(info) = info.as_ref() {
+                            if info.audio_tracks.len() > 1 {
+                                ui.menu_button("Audio track", |ui| {
+                                    for track in &info.audio_tracks {
+                                        if ui
+                                            .selectable_label(
+                                                info.audio_track == track.ordinal,
+                                                track_label(track),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.player.set_audio_track(track.ordinal);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
                         }
                         if ui.button("Save frame as image   P").clicked() {
                             ui.close_menu();
@@ -527,6 +727,36 @@ impl App {
                             self.player.toggle_mute();
                             ui.close_menu();
                         }
+                    });
+
+                    ui.menu_button("Subtitles", |ui| {
+                        if ui.button("Load subtitles...").clicked() {
+                            ui.close_menu();
+                            self.pick_subtitles();
+                        }
+                        let mut enabled = self.subtitles.enabled;
+                        let loaded = !self.subtitles.is_empty();
+                        if ui
+                            .add_enabled(
+                                loaded,
+                                egui::Checkbox::new(&mut enabled, "Show subtitles   V"),
+                            )
+                            .changed()
+                        {
+                            self.subtitles.enabled = enabled;
+                        }
+                        ui.separator();
+                        let label = match self.subtitles.path.as_ref() {
+                            Some(path) => {
+                                format!("{} ({} lines)", file_name(path), self.subtitles.len())
+                            }
+                            None => "no subtitle file".to_string(),
+                        };
+                        ui.label(
+                            egui::RichText::new(label)
+                                .color(Color::MUTED.to_egui())
+                                .small(),
+                        );
                     });
 
                     ui.menu_button("View", |ui| {
@@ -561,6 +791,7 @@ impl App {
             .frame(egui::Frame::none().fill(Color::BLACK.to_egui()))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
+                let mut picture_rect: Option<egui::Rect> = None;
                 if let Some(tex) = self.texture.id() {
                     let (vw, vh) = self.texture.size();
                     if vw > 0 && vh > 0 {
@@ -568,6 +799,7 @@ impl App {
                         let scale = (avail.x / vw as f32).min(avail.y / vh as f32).max(0.0001);
                         let size = egui::vec2(vw as f32 * scale, vh as f32 * scale);
                         let image_rect = egui::Rect::from_center_size(rect.center(), size);
+                        picture_rect = Some(image_rect);
                         ui.painter().image(
                             tex,
                             image_rect,
@@ -592,6 +824,11 @@ impl App {
                 }
                 if snapshot.ended {
                     controls::overlay_badge(painter, rect, "End of file");
+                }
+
+                // Subtitles sit on the picture itself, not on the letterbox.
+                if let (Some(video), Some(line)) = (picture_rect, subtitle_line.as_deref()) {
+                    controls::subtitle_overlay(ui.painter(), video, line);
                 }
 
                 // Click on the picture toggles play/pause (single click).
@@ -686,9 +923,15 @@ impl App {
                                     )
                                 })
                                 .unwrap_or_default();
+                            let queue = if self.queue.len() > 1 {
+                                format!("{}/{}  *  ", self.queue_index + 1, self.queue.len())
+                            } else {
+                                String::new()
+                            };
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{}  *  {} fps  *  {}{}",
+                                    "{}{}  *  {} fps  *  {}{}",
+                                    queue,
                                     format_size(info.width, info.height),
                                     info.frame_rate.round() as u32,
                                     frame,
@@ -734,6 +977,34 @@ impl App {
                                             "active".into()
                                         } else {
                                             "unavailable".into()
+                                        },
+                                    ),
+                                    (
+                                        "Audio track".into(),
+                                        if info.audio_tracks.len() > 1 {
+                                            format!(
+                                                "{} / {}",
+                                                info.audio_track + 1,
+                                                info.audio_tracks.len()
+                                            )
+                                        } else {
+                                            "-".into()
+                                        },
+                                    ),
+                                    (
+                                        "Subtitles".into(),
+                                        match self.subtitles.path.as_ref() {
+                                            Some(path) => format!(
+                                                "{} ({} lines{})",
+                                                file_name(path),
+                                                self.subtitles.len(),
+                                                if self.subtitles.enabled {
+                                                    ""
+                                                } else {
+                                                    ", hidden"
+                                                }
+                                            ),
+                                            None => "none".into(),
                                         },
                                     ),
                                     ("Position".into(), format_time(snapshot.position)),
@@ -785,6 +1056,8 @@ impl App {
                         (". / ,", "Next / previous frame"),
                         ("L", "Loop"),
                         ("P", "Save frame as image"),
+                        ("V", "Subtitles on / off"),
+                        ("PageUp / PageDown", "Previous / next file"),
                         ("S", "Statistics"),
                         ("Double click", "Fullscreen"),
                     ];
@@ -953,8 +1226,64 @@ impl App {
     }
 }
 
+/// egui's bundled fonts have no Arabic/Persian glyphs, so Persian subtitles
+/// would come out blank. Borrow an Arabic-capable font from Windows instead.
+fn install_subtitle_font(ctx: &egui::Context) {
+    const CANDIDATES: [&str; 4] = [
+        "C:\\Windows\\Fonts\\tahoma.ttf",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\arial.ttf",
+        "C:\\Windows\\Fonts\\verdana.ttf",
+    ];
+    for path in CANDIDATES {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert(
+            "subtitle".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        // Appended, so Latin text keeps using egui's own font and only the
+        // glyphs it lacks fall through to this one.
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("subtitle".to_owned());
+        }
+        ctx.set_fonts(fonts);
+        logger::info(&format!("subtitle font: {path}"));
+        return;
+    }
+    logger::warn("no Arabic-capable font found; non-Latin subtitles will be blank");
+}
+
 /// Playback rates offered by `[` / `]` and the speed menus.
 const SPEEDS: [f32; 8] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
+
+/// Extensions offered in the open dialog.
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg", "mpeg", "3gp", "ogv",
+    "mp3", "m4a", "aac", "flac", "wav", "opus",
+];
+
+/// "2. eng Commentary  aac" — one row of the audio-track menu.
+fn track_label(track: &crate::player::decoder::AudioTrack) -> String {
+    let mut label = format!("{}. ", track.ordinal + 1);
+    if !track.language.is_empty() {
+        label.push_str(&track.language);
+        label.push(' ');
+    }
+    if !track.title.is_empty() {
+        label.push_str("- ");
+        label.push_str(&track.title);
+        label.push(' ');
+    }
+    label.push_str(&track.codec);
+    label
+}
 
 impl Drop for App {
     fn drop(&mut self) {
