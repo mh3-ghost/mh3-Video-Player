@@ -402,6 +402,42 @@ fn decode_loop(
         }
 
         if !playing {
+            // A paused player still has to follow a seek: decode up to the
+            // target, throw the keyframe pre-roll away, and hand that single
+            // picture to the renderer instead of leaving the old one on screen.
+            if let Some(hide) = hide_before {
+                loop {
+                    if pending_video.is_none() {
+                        if video_eof {
+                            break;
+                        }
+                        pending_video = media.next_video_frame();
+                        if pending_video.is_none() {
+                            video_eof = true;
+                            break;
+                        }
+                    }
+                    // A frame without a timestamp cannot be compared, so it is
+                    // taken as "at the target" and shown.
+                    let pts = pending_video.as_ref().and_then(|f| f.pts).unwrap_or(hide);
+                    if pts < hide {
+                        pending_video = None;
+                        continue;
+                    }
+                    if let Some(frame) = pending_video.take() {
+                        hide_before = None;
+                        let out_frame = Frame {
+                            width: frame.width,
+                            height: frame.height,
+                            data: frame.data,
+                        };
+                        if out.send(out_frame).is_err() {
+                            return;
+                        }
+                    }
+                    break;
+                }
+            }
             std::thread::sleep(Duration::from_millis(8));
             continue;
         }
