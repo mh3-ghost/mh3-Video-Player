@@ -70,6 +70,10 @@ pub struct Media {
     ready_video: VecDeque<DecodedVideo>,
     /// Same for audio blocks.
     ready_audio: VecDeque<DecodedAudio>,
+    /// A packet the decoder had no room for. It is retried on the next `pump`
+    /// instead of being dropped, which would break the reference chain and
+    /// leave the picture corrupt until the next keyframe.
+    pending: Option<Packet>,
 }
 
 /// How many decoded frames we may take out of a decoder in one go while trying
@@ -274,6 +278,7 @@ impl Media {
                 eof: false,
                 ready_video: VecDeque::new(),
                 ready_audio: VecDeque::new(),
+                pending: None,
             },
             info,
         ))
@@ -346,96 +351,108 @@ impl Media {
     ///
     /// A decoder whose input queue is full answers `EAGAIN`, which is not an
     /// error: the packet is still good and must be retried, otherwise the
-    /// decoder loses reference frames and the picture turns into macroblocks.
-    /// To make room we take an already decoded frame out of the decoder and
-    /// keep it in `ready_video` / `ready_audio` for the next call.
+    /// decoder loses reference frames and the picture turns into macroblocks
+    /// until the next keyframe. To make room we take already decoded frames out
+    /// of the decoder and keep them in `ready_video` / `ready_audio`; when even
+    /// that is impossible the packet is parked in `pending` and retried later.
     fn pump(&mut self) -> bool {
         loop {
-            let mut packet = Packet::empty();
-            match packet.read(&mut self.input) {
-                Ok(()) => {}
-                Err(ffmpeg_next::Error::Eof) => {
-                    self.eof = true;
-                    return false;
+            let packet = match self.pending.take() {
+                Some(packet) => packet,
+                None => {
+                    let mut packet = Packet::empty();
+                    match packet.read(&mut self.input) {
+                        Ok(()) => packet,
+                        // A fatal demuxer error (e.g. a failed seek on a
+                        // non-seekable source) is treated as end-of-stream
+                        // instead of spinning on a dead input.
+                        Err(ffmpeg_next::Error::Eof) | Err(ffmpeg_next::Error::Exit) => {
+                            self.eof = true;
+                            return false;
+                        }
+                        // A transient read error is not end-of-file; skipping
+                        // the packet keeps playback alive where marking EOF
+                        // would end the file early.
+                        Err(_) => continue,
+                    }
                 }
-                Err(ffmpeg_next::Error::Exit) => {
-                    // The demuxer latched a fatal error (e.g. a failed seek on a
-                    // non-seekable source). Treat it as end-of-stream instead of
-                    // spinning on a dead input.
-                    self.eof = true;
-                    return false;
-                }
-                Err(_) => {
-                    // A transient read error is not end-of-file; skipping the
-                    // packet keeps playback alive where marking EOF would end
-                    // the file early.
-                    continue;
-                }
-            }
+            };
             let idx = packet.stream();
 
             if self.video.as_ref().map(|v| v.index) == Some(idx) {
-                let mut attempts = 0;
-                loop {
-                    let sent = self
-                        .video
-                        .as_mut()
-                        .map(|v| v.decoder.send_packet(&packet).is_ok())
-                        .unwrap_or(false);
-                    if sent {
-                        return true;
-                    }
-                    if self.ready_video.len() >= MAX_READY_VIDEO {
-                        break;
-                    }
-                    let frame = match self.video.as_mut() {
-                        Some(v) => decode_video_frame(v),
-                        None => None,
-                    };
-                    match frame {
-                        Some(frame) => self.ready_video.push_back(frame),
-                        // The decoder has nothing to give: the packet itself is
-                        // unusable, so dropping it is the only option left.
-                        None => break,
-                    }
-                    attempts += 1;
-                    if attempts >= MAX_MAKE_ROOM {
-                        break;
-                    }
+                if self.push_video_packet(&packet) {
+                    return true;
                 }
-                continue;
+                self.pending = Some(packet);
+                return true;
             }
 
             if self.audio.as_ref().map(|a| a.index) == Some(idx) {
-                let mut attempts = 0;
-                loop {
-                    let sent = self
-                        .audio
-                        .as_mut()
-                        .map(|a| a.decoder.send_packet(&packet).is_ok())
-                        .unwrap_or(false);
-                    if sent {
-                        return true;
-                    }
-                    if self.ready_audio.len() >= MAX_READY_AUDIO {
-                        break;
-                    }
-                    let block = match self.audio.as_mut() {
-                        Some(a) => decode_audio_block(a),
-                        None => None,
-                    };
-                    match block {
-                        Some(block) => self.ready_audio.push_back(block),
-                        None => break,
-                    }
-                    attempts += 1;
-                    if attempts >= MAX_MAKE_ROOM {
-                        break;
-                    }
+                if self.push_audio_packet(&packet) {
+                    return true;
                 }
-                continue;
+                self.pending = Some(packet);
+                return true;
             }
         }
+    }
+
+    /// Hand one video packet to the decoder, freeing space by pulling decoded
+    /// frames into `ready_video` first. `false` means "no room yet", and the
+    /// packet is retried rather than dropped.
+    fn push_video_packet(&mut self, packet: &Packet) -> bool {
+        let Some(video) = self.video.as_mut() else {
+            return false;
+        };
+        if video.decoder.send_packet(packet).is_ok() {
+            return true;
+        }
+        let mut attempts = 0;
+        while self.ready_video.len() < MAX_READY_VIDEO && attempts < MAX_MAKE_ROOM {
+            let Some(frame) = decode_video_frame(video) else {
+                break;
+            };
+            self.ready_video.push_back(frame);
+            attempts += 1;
+            if video.decoder.send_packet(packet).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Same for audio: keep the block queued and retry the packet later.
+    fn push_audio_packet(&mut self, packet: &Packet) -> bool {
+        let Some(audio) = self.audio.as_mut() else {
+            return false;
+        };
+        if audio.decoder.send_packet(packet).is_ok() {
+            return true;
+        }
+        let mut attempts = 0;
+        while self.ready_audio.len() < MAX_READY_AUDIO && attempts < MAX_MAKE_ROOM {
+            let Some(block) = decode_audio_block(audio) else {
+                break;
+            };
+            self.ready_audio.push_back(block);
+            attempts += 1;
+            if audio.decoder.send_packet(packet).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True once the container is exhausted. `next_video_frame` also answers
+    /// `None` when it simply has nothing ready right now, so callers must use
+    /// this to tell the two apart.
+    pub fn is_eof(&self) -> bool {
+        self.eof
+    }
+
+    /// True when a packet is parked because the decoder had no room for it.
+    fn blocked(&self) -> bool {
+        self.pending.is_some()
     }
 
     /// Next decoded video frame, if the decoder has one ready.
@@ -462,6 +479,11 @@ impl Media {
                 }
                 self.eof = true;
             }
+            // The decoder is full and there is no room to park another frame:
+            // come back once the consumer has taken one.
+            if self.blocked() {
+                return None;
+            }
         }
     }
 
@@ -485,6 +507,9 @@ impl Media {
                     let _ = a.decoder.send_eof();
                 }
                 self.eof = true;
+            }
+            if self.blocked() {
+                return None;
             }
         }
     }

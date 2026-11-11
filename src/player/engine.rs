@@ -419,7 +419,9 @@ fn decode_loop(
                         }
                         pending_video = media.next_video_frame();
                         if pending_video.is_none() {
-                            video_eof = true;
+                            if media.is_eof() {
+                                video_eof = true;
+                            }
                             break;
                         }
                     }
@@ -480,8 +482,10 @@ fn decode_loop(
                         buf.push(&block.samples)
                     }
                     None => {
-                        audio_eof = true;
-                        buf.set_eof(true);
+                        if media.is_eof() {
+                            audio_eof = true;
+                            buf.set_eof(true);
+                        }
                         break;
                     }
                 }
@@ -491,7 +495,9 @@ fn decode_loop(
         // ---- video: decode until we are `VIDEO_AHEAD` past the clock ----
         if pending_video.is_none() && !video_eof {
             pending_video = media.next_video_frame();
-            if pending_video.is_none() {
+            // `None` also means "nothing ready right now", so only a real
+            // end-of-container ends the stream.
+            if pending_video.is_none() && media.is_eof() {
                 video_eof = true;
             }
         }
