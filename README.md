@@ -3,7 +3,8 @@
 A desktop video player for Windows, written in Rust.
 
 **Stack:** winit 0.29 (window/events) · wgpu 0.20 (GPU surface) · egui 0.28 (UI) ·
-ffmpeg-next 9.0 (demux/decode) · cpal 0.18 (audio out)
+ffmpeg-next 9.0 (demux/decode) · cpal 0.18 (audio out) · miniz_oxide 0.9 (the
+deflate stream inside saved PNGs)
 
 ## Features
 
@@ -22,7 +23,9 @@ ffmpeg-next 9.0 (demux/decode) · cpal 0.18 (audio out)
   speed 0.25×–3× (video is retimed by the clock, audio by resampling), volume
   slider, mute, and single-file looping that restarts at the end.
 - **Frame capture** — `P` writes the picture on screen next to the video as
-  `<name>_frame_001.bmp` (24-bit BMP, no encoder dependency).
+  `<name>_frame_001.png`: a real PNG with per-row filtered scanlines, deflated
+  through `miniz_oxide`. The container, CRC and filters are written in
+  `utils/screenshot.rs`, so no image codec stack is pulled in.
 - **Remembers the session** — volume, mute, rate, looping, window size, the
   folder the open dialog starts in and the recent-file list are restored on the
   next start (`%APPDATA%\video-player\settings.txt`).
@@ -91,7 +94,7 @@ src/
     color.rs           palette + egui theme
     format.rs          time / size formatting
     logger.rs          stderr + player.log logging
-    screenshot.rs      24-bit BMP writer for "save frame"
+    screenshot.rs      PNG writer for "save frame"
     settings.rs        preferences and recent files between runs
 ```
 

@@ -33,5 +33,6 @@ pollster = "0.3"
 rfd = "0.14"
 anyhow = "1"
 cpal = "0.18"
+miniz_oxide = "0.9.1"
 
 [dev-dependencies]
