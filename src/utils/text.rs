@@ -11,31 +11,43 @@ use unicode_bidi::{BidiInfo, Level};
 /// Prepare subtitle text for drawing: joined letter forms, visual order, and
 /// one pass per line so a two-line cue keeps its line break.
 pub fn for_display(text: &str) -> String {
+    each_line(text, |line| {
+        // A Persian subtitle line is a right-to-left paragraph; one without any
+        // Arabic script keeps its natural left-to-right order.
+        let base = if has_rtl_script(line) {
+            Level::rtl()
+        } else {
+            Level::ltr()
+        };
+        visual_order(line, base)
+    })
+}
+
+/// Same, for interface labels: a path or a title reads left to right even when a
+/// folder name inside it is Persian, so the base direction is not guessed.
+pub fn for_ui(text: &str) -> String {
+    each_line(text, |line| visual_order(line, Level::ltr()))
+}
+
+fn each_line(text: &str, mut line_to_display: impl FnMut(&str) -> String) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     for (index, line) in text.split('\n').enumerate() {
         if index > 0 {
             out.push('\n');
         }
-        let shaped = arabic_reshaper::arabic_reshape(line);
-        out.push_str(&visual_order(&shaped));
+        out.push_str(&line_to_display(line));
     }
     out
 }
 
-fn visual_order(line: &str) -> String {
+fn visual_order(line: &str, base: Level) -> String {
     if line.is_empty() {
         return String::new();
     }
-    // Persian subtitles are right-to-left paragraphs; a line without any Arabic
-    // script keeps its natural left-to-right order.
-    let base = if has_rtl_script(line) {
-        Level::rtl()
-    } else {
-        Level::ltr()
-    };
-    let bidi = BidiInfo::new(line, Some(base));
+    let shaped = arabic_reshaper::arabic_reshape(line);
+    let bidi = BidiInfo::new(&shaped, Some(base));
     let Some(paragraph) = bidi.paragraphs.first() else {
-        return line.to_string();
+        return shaped;
     };
     bidi.reorder_line(paragraph, paragraph.range.clone())
         .into_owned()
@@ -80,5 +92,19 @@ mod tests {
     #[test]
     fn lines_stay_separate() {
         assert_eq!(for_display("a\nb"), "a\nb");
+    }
+
+    #[test]
+    fn ui_labels_keep_paths_in_order() {
+        let out = for_ui("D:\\فیلم\\sample.mkv");
+        assert!(out.starts_with("D:\\"));
+        assert!(out.ends_with("sample.mkv"));
+        assert!(out.chars().any(|c| ('\u{FE70}'..='\u{FEFF}').contains(&c)));
+    }
+
+    #[test]
+    fn subtitles_and_labels_pick_different_base_directions() {
+        // A label keeps its Latin run first; an RTL paragraph puts it last.
+        assert_ne!(for_ui("abc سلام"), for_display("abc سلام"));
     }
 }

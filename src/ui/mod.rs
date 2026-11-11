@@ -626,7 +626,10 @@ impl App {
                         } else {
                             ui.menu_button("Recent", |ui| {
                                 for path in recent.iter().rev().take(10) {
-                                    if ui.button(file_name(path)).clicked() {
+                                    if ui
+                                        .button(crate::utils::text::for_ui(&file_name(path)))
+                                        .clicked()
+                                    {
                                         ui.close_menu();
                                         self.open_path(path.clone());
                                     }
@@ -753,7 +756,7 @@ impl App {
                             None => "no subtitle file".to_string(),
                         };
                         ui.label(
-                            egui::RichText::new(label)
+                            egui::RichText::new(crate::utils::text::for_ui(&label))
                                 .color(Color::MUTED.to_egui())
                                 .small(),
                         );
@@ -867,6 +870,9 @@ impl App {
                         .as_ref()
                         .map(|i| file_name(std::path::Path::new(&i.path)))
                         .unwrap_or_default();
+                    // The bar draws left to right, so a Persian file name needs
+                    // the shaping and bidi pass to read correctly.
+                    let name = crate::utils::text::for_ui(&name);
                     let state = ControlState {
                         position: snapshot.position,
                         duration: snapshot.duration,
@@ -904,7 +910,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(&self.status)
+                        egui::RichText::new(crate::utils::text::for_ui(&self.status))
                             .color(Color::MUTED.to_egui())
                             .small(),
                     );
@@ -1032,7 +1038,7 @@ impl App {
                             };
                             for (k, v) in rows {
                                 ui.label(egui::RichText::new(k).color(Color::MUTED.to_egui()));
-                                ui.label(v);
+                                ui.label(crate::utils::text::for_ui(&v));
                                 ui.end_row();
                             }
                         });

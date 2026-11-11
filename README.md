@@ -128,7 +128,10 @@ src/
   wrong characters, so convert it to UTF-8 first.
 - Subtitles are shaped for Arabic script (contextual letter forms plus a
   right-to-left pass over each line). That covers Persian well, but a full bidi
-  engine would be needed for bidirectional multi-script paragraphs.
+  engine would be needed for bidirectional multi-script paragraphs. File names
+  shown in the UI go through the same shaping with a left-to-right base
+  (`for_ui`), so a Persian file name reads correctly without flipping the rest
+  of the path.
 - `player.log` records the frame number and pts (`frame 123 pts 5.125s`) at every
   seek, frame step, stop, loop and end of file, and for every saved frame. The
   frame number is derived from the picture's own pts, so it stays correct after a
