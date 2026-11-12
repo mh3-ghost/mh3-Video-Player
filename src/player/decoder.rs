@@ -822,10 +822,19 @@ fn subtitle_text(payload: &[u8], kind: SubKind) -> Option<String> {
         .trim();
     let body = match kind {
         SubKind::Plain => raw,
-        // Nine comma-separated fields, then the text, which may contain commas.
-        SubKind::Ass => raw.splitn(9, ',').nth(8).unwrap_or(""),
+        // Standard ASS/SSA Dialogue events carry 9 comma-separated fields before
+        // the text; the text itself may contain commas.
+        SubKind::Ass => {
+            let fields = raw.matches(',').count();
+            if fields >= 9 {
+                raw.splitn(10, ',').nth(9).unwrap_or(raw)
+            } else {
+                raw.splitn(9, ',').nth(8).unwrap_or(raw)
+            }
+        }
     };
-    let text = crate::utils::subtitle::clean_markup(&body.replace("\\N", "\n"));
+    let text =
+        crate::utils::subtitle::clean_markup(&body.replace("\\N", "\n").replace("\\n", "\n"));
     (!text.is_empty()).then_some(text)
 }
 
@@ -973,10 +982,20 @@ mod tests {
 
     #[test]
     fn ass_packets_use_the_last_field_and_drop_overrides() {
-        let payload = b"12,0,Default,,0,0,0,,{\\an8}Hello, world\\Nsecond";
+        let payload = b"0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an8}Hello, world\\Nsecond";
         assert_eq!(
             subtitle_text(payload, SubKind::Ass).as_deref(),
             Some("Hello, world\nsecond")
+        );
+    }
+
+    #[test]
+    fn ass_and_ssa_dialogue_text_after_nine_commas() {
+        // Standard Dialogue event: 9 commas before the text field.
+        let payload = b"0,0:00:05.00,0:00:10.00,Default,,0,0,0,,Hello, SSA world\\Nsecond";
+        assert_eq!(
+            subtitle_text(payload, SubKind::Ass).as_deref(),
+            Some("Hello, SSA world\nsecond")
         );
     }
 
