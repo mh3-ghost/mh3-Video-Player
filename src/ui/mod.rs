@@ -114,6 +114,8 @@ pub struct App {
     /// Height of the bars drawn over the bottom of the picture, so subtitles
     /// can sit above them instead of behind them.
     bottom_inset: f32,
+    /// Extra lift for subtitles, as a fraction of the video height.
+    subtitle_offset: f32,
     texture: VideoTexture,
     control_bar: ControlBar,
     status: String,
@@ -130,11 +132,12 @@ impl App {
     pub fn new(files: Vec<String>, window: Arc<Window>) -> anyhow::Result<Self> {
         let gfx = Gfx::new(&window)?;
         let settings = Settings::load();
-        let (volume, muted, speed, looping) = (
+        let (volume, muted, speed, looping, subtitle_offset) = (
             settings.volume,
             settings.muted,
             settings.speed,
             settings.looping,
+            settings.subtitle_offset,
         );
         let recent = settings.recent.clone();
         let window_size = settings.window;
@@ -164,6 +167,7 @@ impl App {
             advanced_from: None,
             sub_source: None,
             bottom_inset: 0.0,
+            subtitle_offset,
             texture: VideoTexture::new(),
             control_bar: ControlBar::new(),
             status: "Open a video file, or drop one onto the window".to_string(),
@@ -282,12 +286,20 @@ impl App {
             KeyCode::ArrowRight => self.player.seek_relative(5.0),
             KeyCode::ArrowLeft => self.player.seek_relative(-5.0),
             KeyCode::ArrowUp => {
-                let v = (self.player.volume() + 0.05).clamp(0.0, 1.0);
-                self.player.set_volume(v);
+                if self.egui_ctx.input(|i| i.modifiers.ctrl) {
+                    self.set_subtitle_offset(self.subtitle_offset + 0.03);
+                } else {
+                    let v = (self.player.volume() + 0.05).clamp(0.0, 1.0);
+                    self.player.set_volume(v);
+                }
             }
             KeyCode::ArrowDown => {
-                let v = (self.player.volume() - 0.05).clamp(0.0, 1.0);
-                self.player.set_volume(v);
+                if self.egui_ctx.input(|i| i.modifiers.ctrl) {
+                    self.set_subtitle_offset(self.subtitle_offset - 0.03);
+                } else {
+                    let v = (self.player.volume() - 0.05).clamp(0.0, 1.0);
+                    self.player.set_volume(v);
+                }
             }
             KeyCode::KeyM => self.player.toggle_mute(),
             KeyCode::KeyL => self.toggle_loop(),
@@ -472,6 +484,14 @@ impl App {
         } else {
             "Subtitles off".to_string()
         };
+    }
+
+    /// Move subtitles up or down (0.0 = default, higher lifts them up).
+    fn set_subtitle_offset(&mut self, offset: f32) {
+        self.subtitle_offset = offset.clamp(0.0, 0.7);
+        self.settings.subtitle_offset = self.subtitle_offset;
+        self.settings.save();
+        self.status = format!("Subtitle position: {:.0}%", self.subtitle_offset * 100.0);
     }
 
     // -------------------------------------------------------------- playlist
@@ -779,6 +799,27 @@ impl App {
                             self.subtitles.enabled = enabled;
                         }
                         ui.separator();
+                        ui.label("Position");
+                        ui.horizontal(|ui| {
+                            if ui.button("Lower").clicked() {
+                                self.set_subtitle_offset(self.subtitle_offset - 0.03);
+                            }
+                            if ui.button("Higher").clicked() {
+                                self.set_subtitle_offset(self.subtitle_offset + 0.03);
+                            }
+                            if ui.button("Reset").clicked() {
+                                self.set_subtitle_offset(0.0);
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Offset: {:.0}%  (Ctrl+↑ / Ctrl+↓)",
+                                self.subtitle_offset * 100.0
+                            ))
+                            .color(Color::MUTED.to_egui())
+                            .small(),
+                        );
+                        ui.separator();
                         if let Some(info) = info.as_ref() {
                             if !info.subtitle_tracks.is_empty() {
                                 ui.menu_button("Internal tracks", |ui| {
@@ -896,7 +937,13 @@ impl App {
 
                 // Subtitles sit on the picture itself, not on the letterbox.
                 if let (Some(video), Some(line)) = (picture_rect, subtitle_line.as_deref()) {
-                    controls::subtitle_overlay(ui.painter(), video, self.bottom_inset, line);
+                    controls::subtitle_overlay(
+                        ui.painter(),
+                        video,
+                        self.bottom_inset,
+                        self.subtitle_offset,
+                        line,
+                    );
                 }
 
                 // Click on the picture toggles play/pause (single click).
@@ -1130,6 +1177,7 @@ impl App {
                         ("L", "Loop"),
                         ("P", "Save frame as image"),
                         ("V", "Subtitles on / off"),
+                        ("Ctrl+↑ / Ctrl+↓", "Move subtitles up / down"),
                         ("PageUp / PageDown", "Previous / next file"),
                         ("S", "Statistics"),
                         ("Double click", "Fullscreen"),

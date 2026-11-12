@@ -16,6 +16,9 @@ pub struct Settings {
     pub muted: bool,
     pub speed: f32,
     pub looping: bool,
+    /// Extra lift for subtitles, as a fraction of the video height above the
+    /// default position (0.0 = bottom, higher moves the line up).
+    pub subtitle_offset: f32,
     /// Last window size in physical pixels.
     pub window: Option<(u32, u32)>,
     /// Folder the open dialog starts in.
@@ -31,6 +34,7 @@ impl Default for Settings {
             muted: false,
             speed: 1.0,
             looping: false,
+            subtitle_offset: 0.0,
             window: None,
             last_dir: None,
             recent: Vec::new(),
@@ -68,6 +72,9 @@ impl Settings {
                 "muted" => settings.muted = value.eq_ignore_ascii_case("true"),
                 "speed" => settings.speed = parse_f32(value, settings.speed, 0.25, 4.0),
                 "looping" => settings.looping = value.eq_ignore_ascii_case("true"),
+                "subtitle_offset" => {
+                    settings.subtitle_offset = parse_f32(value, settings.subtitle_offset, 0.0, 0.7)
+                }
                 "window" => settings.window = parse_size(value),
                 "last_dir" => settings.last_dir = Some(PathBuf::from(value)),
                 "recent" => {
@@ -103,6 +110,7 @@ impl Settings {
         out.push_str(&format!("muted={}\n", self.muted));
         out.push_str(&format!("speed={:.2}\n", self.speed));
         out.push_str(&format!("looping={}\n", self.looping));
+        out.push_str(&format!("subtitle_offset={:.3}\n", self.subtitle_offset));
         if let Some((w, h)) = self.window {
             out.push_str(&format!("window={w}x{h}\n"));
         }
