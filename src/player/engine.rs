@@ -415,6 +415,32 @@ fn decode_loop(
         .unwrap_or(Duration::from_millis(42));
     let mut step_pending: i32 = 0;
     let fps = 1.0 / frame_dur.as_secs_f64();
+    let mut active_sub: Option<usize> = None;
+
+    let spawn_backfill =
+        |subs: &Sender<SubtitleEvent>, info: &SharedInfo, ordinal: usize, target: Duration| {
+            let path = info
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|entry| entry.path.clone()));
+            if let Some(path) = path {
+                let from = target.saturating_sub(Duration::from_secs(20));
+                let to = target + Duration::from_secs(10);
+                let tx = subs.clone();
+                std::thread::spawn(
+                    move || match read_subtitle_window(&path, ordinal, from, to) {
+                        Ok(cues) => {
+                            for cue in cues {
+                                if tx.send(cue).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => crate::utils::logger::warn(&format!("subtitle backfill: {e}")),
+                    },
+                );
+            }
+        };
 
     loop {
         // ---- commands ----
@@ -448,6 +474,9 @@ fn decode_loop(
                     sync.set_ended(false);
                     audio_eof = !has_audio;
                     video_eof = false;
+                    if let Some(ord) = active_sub {
+                        spawn_backfill(&subs, &info, ord, Duration::ZERO);
+                    }
                 }
                 Ok(Command::Seek(target)) => {
                     let target = clamp(target, sync.duration());
@@ -464,6 +493,9 @@ fn decode_loop(
                     audio_eof = !has_audio;
                     video_eof = false;
                     wall_anchor = Instant::now();
+                    if let Some(ord) = active_sub {
+                        spawn_backfill(&subs, &info, ord, target);
+                    }
                 }
                 Ok(Command::SeekRelative(delta)) => {
                     let pos = sync.position();
@@ -486,6 +518,9 @@ fn decode_loop(
                     audio_eof = !has_audio;
                     video_eof = false;
                     wall_anchor = Instant::now();
+                    if let Some(ord) = active_sub {
+                        spawn_backfill(&subs, &info, ord, target);
+                    }
                 }
                 Ok(Command::SetSpeed(speed)) => {
                     // Rebuild the resampler so the audio itself is retimed, not
@@ -520,6 +555,9 @@ fn decode_loop(
                         ended.store(false, Ordering::Relaxed);
                         audio_eof = !has_audio;
                         video_eof = false;
+                        if let Some(ord) = active_sub {
+                            spawn_backfill(&subs, &info, ord, target);
+                        }
                     }
                 }
                 Ok(Command::SetAudioTrack(ordinal)) => {
@@ -554,6 +592,9 @@ fn decode_loop(
                             ended.store(false, Ordering::Relaxed);
                             audio_eof = !media.has_audio();
                             video_eof = false;
+                            if let Some(ord) = active_sub {
+                                spawn_backfill(&subs, &info, ord, pos);
+                            }
                         }
                         Err(e) => {
                             crate::utils::logger::warn(&format!("audio track {ordinal}: {e}"))
@@ -564,34 +605,12 @@ fn decode_loop(
                     if let Err(e) = media.set_subtitle_track(ordinal) {
                         crate::utils::logger::warn(&format!("subtitle track: {e}"));
                     }
+                    active_sub = ordinal;
                     // The demuxer only carries what is still ahead, so the lines
                     // around the playhead are read from a second demuxer on its
                     // own thread; playback keeps running meanwhile.
                     if let Some(ordinal) = ordinal {
-                        let path = info
-                            .lock()
-                            .ok()
-                            .and_then(|guard| guard.as_ref().map(|entry| entry.path.clone()));
-                        if let Some(path) = path {
-                            let pos = sync.position();
-                            let from = pos.saturating_sub(Duration::from_secs(20));
-                            let to = pos + Duration::from_secs(10);
-                            let tx = subs.clone();
-                            std::thread::spawn(move || {
-                                match read_subtitle_window(&path, ordinal, from, to) {
-                                    Ok(cues) => {
-                                        for cue in cues {
-                                            if tx.send(cue).is_err() {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    Err(e) => crate::utils::logger::warn(&format!(
-                                        "subtitle backfill: {e}"
-                                    )),
-                                }
-                            });
-                        }
+                        spawn_backfill(&subs, &info, ordinal, sync.position());
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -697,6 +716,9 @@ fn decode_loop(
                 video_eof = false;
                 pending_video = None;
                 hide_before = None;
+                if let Some(ord) = active_sub {
+                    spawn_backfill(&subs, &info, ord, Duration::ZERO);
+                }
                 continue;
             }
             crate::utils::logger::info(&format!(

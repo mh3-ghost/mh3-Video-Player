@@ -77,6 +77,14 @@ impl Subtitles {
             return;
         }
         let at = self.cues.partition_point(|cue| cue.start <= start);
+        // A seek or a backfill can deliver a cue we already have.
+        let dup = self.cues[at.saturating_sub(4)..at.min(self.cues.len())]
+            .iter()
+            .chain(self.cues[at..].iter().take(4))
+            .any(|cue| cue.start == start && cue.end == end && cue.text == text);
+        if dup {
+            return;
+        }
         self.cues.insert(at, Cue { start, end, text });
     }
 
