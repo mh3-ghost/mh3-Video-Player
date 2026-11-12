@@ -36,6 +36,8 @@ pub struct Sync {
     looping: AtomicBool,
     /// Timestamp of the picture on screen (µs); `u64::MAX` means "unknown".
     frame_pts_us: AtomicU64,
+    /// Audio delay in microseconds (positive = audio later relative to video).
+    audio_delay_us: AtomicU64,
     ended: AtomicBool,
 }
 
@@ -50,8 +52,19 @@ impl Sync {
             speed: AtomicU64::new(1000),
             looping: AtomicBool::new(false),
             frame_pts_us: AtomicU64::new(u64::MAX),
+            audio_delay_us: AtomicU64::new(0),
             ended: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_audio_delay(&self, delay_ms: i32) {
+        // Store as i64 in u64 bits (two's complement) for simplicity.
+        self.audio_delay_us
+            .store((delay_ms as i64 * 1000) as u64, Ordering::Relaxed);
+    }
+
+    pub fn audio_delay_us(&self) -> i64 {
+        self.audio_delay_us.load(Ordering::Relaxed) as i64
     }
 
     pub fn set_sample_rate(&self, rate: u32) {
@@ -107,7 +120,12 @@ impl Sync {
         } else {
             elapsed_us
         };
-        let pos = anchor.saturating_add(elapsed_us);
+        let delay = self.audio_delay_us();
+        let pos = if delay >= 0 {
+            anchor.saturating_add(elapsed_us).saturating_sub(delay as u64)
+        } else {
+            anchor.saturating_add(elapsed_us).saturating_add((-delay) as u64)
+        };
         let duration = self.duration_us.load(Ordering::Relaxed);
         if duration > 0 && pos > duration {
             Duration::from_micros(duration)

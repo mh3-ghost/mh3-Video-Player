@@ -9,7 +9,7 @@ use std::time::Duration;
 use winit::event::{ElementState, Event, WindowEvent};
 use winit::event_loop::ControlFlow;
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Fullscreen, Window};
+use winit::window::{Fullscreen, Window, WindowLevel};
 
 use crate::player::engine::Player;
 use crate::player::video::VideoTexture;
@@ -122,12 +122,34 @@ pub struct App {
     subtitle_scale: f32,
     /// How the picture fits the window.
     video_fit: VideoFit,
+    /// Keep window above others.
+    always_on_top: bool,
+    /// Audio timing offset in milliseconds (positive = audio later).
+    audio_delay_ms: i32,
+    /// Picture adjustments.
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+    rotation: u16,
+    flip_h: bool,
+    flip_v: bool,
+    zoom: f32,
+    /// A-B loop points.
+    ab_a: Option<std::time::Duration>,
+    ab_b: Option<std::time::Duration>,
+    /// Bookmarks for the current file.
+    bookmarks: Vec<std::time::Duration>,
+    /// URL input dialog.
+    show_open_url: bool,
+    open_url_text: String,
     texture: VideoTexture,
     control_bar: ControlBar,
     status: String,
     show_about: bool,
     show_stats: bool,
     show_shortcuts: bool,
+    show_bookmarks: bool,
+    show_media_info: bool,
     exit_requested: bool,
     interaction: Interaction,
     last_repaint: std::time::Instant,
@@ -147,6 +169,15 @@ impl App {
             subtitle_delay_ms,
             subtitle_scale,
             video_fit,
+            always_on_top,
+            audio_delay_ms,
+            brightness,
+            contrast,
+            saturation,
+            rotation,
+            flip_h,
+            flip_v,
+            zoom,
         ) = (
             settings.volume,
             settings.muted,
@@ -156,6 +187,15 @@ impl App {
             settings.subtitle_delay_ms,
             settings.subtitle_scale,
             settings.video_fit,
+            settings.always_on_top,
+            settings.audio_delay_ms,
+            settings.brightness,
+            settings.contrast,
+            settings.saturation,
+            settings.rotation,
+            settings.flip_h,
+            settings.flip_v,
+            settings.zoom,
         );
         let recent = settings.recent.clone();
         let window_size = settings.window;
@@ -172,7 +212,7 @@ impl App {
         );
 
         let mut app = Self {
-            window: Some(window),
+            window: Some(window.clone()),
             gfx: Some(gfx),
             egui_ctx,
             egui_state: Some(egui_state),
@@ -189,12 +229,28 @@ impl App {
             subtitle_delay_ms,
             subtitle_scale,
             video_fit,
+            always_on_top,
+            audio_delay_ms,
+            brightness,
+            contrast,
+            saturation,
+            rotation,
+            flip_h,
+            flip_v,
+            zoom,
+            ab_a: None,
+            ab_b: None,
+            bookmarks: Vec::new(),
+            show_open_url: false,
+            open_url_text: String::new(),
             texture: VideoTexture::new(),
             control_bar: ControlBar::new(),
             status: "Open a video file, or drop one onto the window".to_string(),
             show_about: false,
             show_stats: false,
             show_shortcuts: false,
+            show_bookmarks: false,
+            show_media_info: false,
             exit_requested: false,
             interaction: Interaction::default(),
             last_repaint: std::time::Instant::now(),
@@ -206,9 +262,17 @@ impl App {
         app.player.set_muted(muted);
         app.player.set_speed(speed);
         app.player.sync().set_looping(looping);
+        app.player.sync().set_audio_delay(audio_delay_ms);
         app.player.set_recent(recent);
-        if let (Some((w, h)), Some(window)) = (window_size, app.window.as_ref()) {
-            let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+        if let Some(window) = app.window.as_ref() {
+            window.set_window_level(if always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+            if let Some((w, h)) = window_size {
+                let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
+            }
         }
 
         // Each argument is a playlist entry; the first one starts playing.
@@ -259,7 +323,7 @@ impl App {
                         }
                     }
                     WindowEvent::RedrawRequested => self.render(),
-                    WindowEvent::DroppedFile(path) => self.open_path(path),
+                    WindowEvent::DroppedFile(path) => self.open_dropped(path),
                     WindowEvent::KeyboardInput { event, .. } => {
                         if event.state == ElementState::Pressed {
                             if let PhysicalKey::Code(code) = event.physical_key {
@@ -273,7 +337,7 @@ impl App {
                             winit::event::MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
                         };
                         if dy.abs() > 0.01 && self.egui_ctx.input(|i| i.modifiers.ctrl) {
-                            let v = (self.player.volume() + dy as f32 * 0.05).clamp(0.0, 1.0);
+                            let v = (self.player.volume() + dy as f32 * 0.05).clamp(0.0, 3.0);
                             self.player.set_volume(v);
                         }
                     }
@@ -313,7 +377,7 @@ impl App {
                 if self.egui_ctx.input(|i| i.modifiers.ctrl) {
                     self.set_subtitle_offset(self.subtitle_offset + 0.03);
                 } else {
-                    let v = (self.player.volume() + 0.05).clamp(0.0, 1.0);
+                    let v = (self.player.volume() + 0.05).clamp(0.0, 3.0);
                     self.player.set_volume(v);
                 }
             }
@@ -321,7 +385,7 @@ impl App {
                 if self.egui_ctx.input(|i| i.modifiers.ctrl) {
                     self.set_subtitle_offset(self.subtitle_offset - 0.03);
                 } else {
-                    let v = (self.player.volume() - 0.05).clamp(0.0, 1.0);
+                    let v = (self.player.volume() - 0.05).clamp(0.0, 3.0);
                     self.player.set_volume(v);
                 }
             }
@@ -554,6 +618,83 @@ impl App {
         );
     }
 
+    fn set_always_on_top(&mut self, on: bool) {
+        self.always_on_top = on;
+        self.settings.always_on_top = on;
+        self.settings.save();
+        if let Some(w) = &self.window {
+            w.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+        }
+        self.status = if on { "Always on top: on".into() } else { "Always on top: off".into() };
+    }
+
+    fn set_audio_delay(&mut self, delay_ms: i32) {
+        self.audio_delay_ms = delay_ms.clamp(-20_000, 20_000);
+        self.settings.audio_delay_ms = self.audio_delay_ms;
+        self.settings.save();
+        self.player.sync().set_audio_delay(self.audio_delay_ms);
+        let sign = if self.audio_delay_ms >= 0 { "+" } else { "" };
+        self.status = format!("Audio delay: {sign}{} ms", self.audio_delay_ms);
+    }
+
+    fn set_ab_a(&mut self) {
+        self.ab_a = Some(self.player.sync().position());
+        self.status = "A-B: point A set".into();
+    }
+    fn set_ab_b(&mut self) {
+        self.ab_b = Some(self.player.sync().position());
+        self.status = "A-B: point B set".into();
+    }
+    fn clear_ab(&mut self) {
+        self.ab_a = None;
+        self.ab_b = None;
+        self.status = "A-B loop cleared".into();
+    }
+
+    fn add_bookmark(&mut self) {
+        let pos = self.player.sync().position();
+        self.bookmarks.push(pos);
+        self.bookmarks.sort();
+        self.status = format!("Bookmark added at {}", format_time(pos));
+    }
+
+    fn open_url_dialog(&mut self) {
+        self.show_open_url = true;
+    }
+
+    fn open_url(&mut self) {
+        let url = self.open_url_text.trim().to_string();
+        if url.is_empty() { return; }
+        self.show_open_url = false;
+        self.open_path(PathBuf::from(url));
+    }
+
+    fn save_playlist(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Playlist", &["m3u"]).save_file() {
+            if let Ok(mut f) = std::fs::File::create(&path) {
+                use std::io::Write;
+                for p in &self.queue {
+                    let _ = writeln!(f, "{}", p.display());
+                }
+                self.status = format!("Playlist saved: {}", file_name(&path));
+            }
+        }
+    }
+
+    fn load_playlist(&mut self) {
+        if let Some(path) = rfd::FileDialog::new().add_filter("Playlist", &["m3u", "m3u8"]).pick_file() {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let files: Vec<PathBuf> = content.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).map(PathBuf::from).filter(|p| p.exists()).collect();
+                if !files.is_empty() {
+                    self.queue = files;
+                    self.queue_index = 0;
+                    if let Some(first) = self.queue.first().cloned() { self.load_path(first); }
+                    self.status = format!("Playlist: {} file(s)", self.queue.len());
+                }
+            }
+        }
+    }
+
     // -------------------------------------------------------------- playlist
 
     fn add_files(&mut self) {
@@ -598,6 +739,39 @@ impl App {
         self.queue_index -= 1;
         let path = self.queue[self.queue_index].clone();
         self.load_path(path);
+    }
+
+    /// Open a file or folder dropped onto the window.
+    fn open_dropped(&mut self, path: PathBuf) {
+        if path.is_dir() {
+            let mut files = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_file()
+                        && p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| VIDEO_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+                            .unwrap_or(false)
+                    {
+                        files.push(p);
+                    }
+                }
+            }
+            files.sort();
+            if files.is_empty() {
+                self.status = format!("No video files in {}", path.display());
+                return;
+            }
+            self.queue = files;
+            self.queue_index = 0;
+            if let Some(first) = self.queue.first().cloned() {
+                self.load_path(first);
+            }
+            self.status = format!("Playlist: {} file(s)", self.queue.len());
+            return;
+        }
+        self.open_path(path);
     }
 
     /// Open a file picked or dropped by hand: it becomes the playlist.
@@ -667,6 +841,16 @@ impl App {
                         self.status = format!("Subtitles: track {}", track.ordinal + 1);
                     }
                 }
+                // Resume from last position for this file.
+                self.ab_a = None;
+                self.ab_b = None;
+                self.bookmarks.clear();
+                if self.settings.resume_path.as_ref() == Some(&path) && self.settings.resume_secs > 1.0
+                {
+                    let pos = std::time::Duration::from_secs_f64(self.settings.resume_secs);
+                    self.player.seek(pos);
+                    self.status = format!("{} (resumed)", self.status);
+                }
             }
             Err(e) => {
                 logger::error(&format!("open failed: {e}"));
@@ -686,6 +870,12 @@ impl App {
         self.bottom_inset = 0.0;
         let sync = self.player.sync();
         let snapshot = sync.snapshot();
+        // A-B loop.
+        if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
+            if b > a && snapshot.position >= b {
+                self.player.seek(a);
+            }
+        }
         let info = self.player.info();
         let has_file = info.is_some();
         let playing = snapshot.playing;
@@ -725,9 +915,21 @@ impl App {
                             ui.close_menu();
                             self.pick_file();
                         }
+                        if ui.button("Open URL...").clicked() {
+                            ui.close_menu();
+                            self.open_url_dialog();
+                        }
                         if ui.button("Add files to playlist...").clicked() {
                             ui.close_menu();
                             self.add_files();
+                        }
+                        if ui.button("Save playlist...").clicked() {
+                            ui.close_menu();
+                            self.save_playlist();
+                        }
+                        if ui.button("Load playlist...").clicked() {
+                            ui.close_menu();
+                            self.load_playlist();
                         }
                         ui.separator();
                         let recent: Vec<PathBuf> = self.player.playlist().to_vec();
@@ -791,6 +993,37 @@ impl App {
                         if ui.checkbox(&mut looping, "Loop   L").changed() {
                             self.player.sync().set_looping(looping);
                             self.settings.looping = looping;
+                        }
+                        ui.separator();
+                        ui.menu_button("A-B loop", |ui| {
+                            if ui.button("Set point A").clicked() { self.set_ab_a(); ui.close_menu(); }
+                            if ui.button("Set point B").clicked() { self.set_ab_b(); ui.close_menu(); }
+                            if ui.button("Clear").clicked() { self.clear_ab(); ui.close_menu(); }
+                            if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
+                                ui.label(format!("A {}  B {}", format_time(a), format_time(b)));
+                            }
+                        });
+                        ui.menu_button("Audio delay", |ui| {
+                            if ui.button("-100 ms").clicked() { self.set_audio_delay(self.audio_delay_ms - 100); }
+                            if ui.button("+100 ms").clicked() { self.set_audio_delay(self.audio_delay_ms + 100); }
+                            if ui.button("Reset").clicked() { self.set_audio_delay(0); }
+                            let sign = if self.audio_delay_ms >= 0 { "+" } else { "" };
+                            ui.label(format!("{sign}{} ms", self.audio_delay_ms));
+                        });
+                        if ui.button("Add bookmark").clicked() { self.add_bookmark(); ui.close_menu(); }
+                        ui.checkbox(&mut self.show_bookmarks, "Bookmarks window");
+                        if let Some(info) = info.as_ref() {
+                            if !info.chapters.is_empty() {
+                                ui.menu_button("Chapters", |ui| {
+                                    for (i, ch) in info.chapters.iter().enumerate() {
+                                        let t = if ch.title.is_empty() { format!("Chapter {}", i+1) } else { ch.title.clone() };
+                                        if ui.button(format!("{} - {}", format_time(ch.start), t)).clicked() {
+                                            self.player.seek(ch.start);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
                         }
                         if let Some(info) = info.as_ref() {
                             if info.audio_tracks.len() > 1 {
@@ -976,6 +1209,10 @@ impl App {
                             self.toggle_fullscreen();
                             ui.close_menu();
                         }
+                        let mut aot = self.always_on_top;
+                        if ui.checkbox(&mut aot, "Always on top").changed() {
+                            self.set_always_on_top(aot);
+                        }
                         ui.separator();
                         ui.menu_button("Video fit", |ui| {
                             for (label, fit) in [
@@ -989,8 +1226,26 @@ impl App {
                                 }
                             }
                         });
+                        ui.menu_button("Rotation / Flip", |ui| {
+                            if ui.button("Rotate 90°").clicked() { self.rotation = (self.rotation + 90) % 360; self.settings.rotation = self.rotation; self.settings.save(); }
+                            if ui.button("Rotate 180°").clicked() { self.rotation = (self.rotation + 180) % 360; self.settings.rotation = self.rotation; self.settings.save(); }
+                            if ui.button("Rotate 270°").clicked() { self.rotation = (self.rotation + 270) % 360; self.settings.rotation = self.rotation; self.settings.save(); }
+                            ui.separator();
+                            if ui.checkbox(&mut self.flip_h, "Flip horizontal").changed() { self.settings.flip_h = self.flip_h; self.settings.save(); }
+                            if ui.checkbox(&mut self.flip_v, "Flip vertical").changed() { self.settings.flip_v = self.flip_v; self.settings.save(); }
+                            if ui.button("Reset").clicked() { self.rotation = 0; self.flip_h = false; self.flip_v = false; self.settings.rotation=0; self.settings.flip_h=false; self.settings.flip_v=false; self.settings.save(); }
+                        });
+                        ui.menu_button("Adjustments", |ui| {
+                            ui.add(egui::Slider::new(&mut self.brightness, -0.5..=0.5).text("Brightness"));
+                            ui.add(egui::Slider::new(&mut self.contrast, 0.5..=2.0).text("Contrast"));
+                            ui.add(egui::Slider::new(&mut self.saturation, 0.0..=2.0).text("Saturation"));
+                            ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom"));
+                            if ui.button("Reset").clicked() { self.brightness=0.0; self.contrast=1.0; self.saturation=1.0; self.zoom=1.0; }
+                            self.settings.brightness=self.brightness; self.settings.contrast=self.contrast; self.settings.saturation=self.saturation; self.settings.zoom=self.zoom;
+                        });
                         ui.separator();
                         ui.checkbox(&mut self.show_stats, "Playback statistics   S");
+                        ui.checkbox(&mut self.show_media_info, "Media information");
                     });
 
                     ui.menu_button("Help", |ui| {
@@ -1017,15 +1272,20 @@ impl App {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let mut picture_rect: Option<egui::Rect> = None;
-                if let Some(tex) = self.texture.id() {
+                                if let Some(tex) = self.texture.id() {
                     let (vw, vh) = self.texture.size();
                     if vw > 0 && vh > 0 {
                         let avail = rect.size();
-                        let (image_rect, uv) = match self.video_fit {
+                        let rotated = self.rotation == 90 || self.rotation == 270;
+                        let (cw, ch) = if rotated {
+                            (vh as f32, vw as f32)
+                        } else {
+                            (vw as f32, vh as f32)
+                        };
+                        let (image_rect, mut uv) = match self.video_fit {
                             VideoFit::Fit => {
-                                let scale =
-                                    (avail.x / vw as f32).min(avail.y / vh as f32).max(0.0001);
-                                let size = egui::vec2(vw as f32 * scale, vh as f32 * scale);
+                                let scale = (avail.x / cw).min(avail.y / ch).max(0.0001);
+                                let size = egui::vec2(cw * scale, ch * scale);
                                 (
                                     egui::Rect::from_center_size(rect.center(), size),
                                     egui::Rect::from_min_max(
@@ -1042,9 +1302,8 @@ impl App {
                                 ),
                             ),
                             VideoFit::Fill => {
-                                let scale =
-                                    (avail.x / vw as f32).max(avail.y / vh as f32).max(0.0001);
-                                let draw = egui::vec2(vw as f32 * scale, vh as f32 * scale);
+                                let scale = (avail.x / cw).max(avail.y / ch).max(0.0001);
+                                let draw = egui::vec2(cw * scale, ch * scale);
                                 let uv_w = (avail.x / draw.x).clamp(0.0, 1.0);
                                 let uv_h = (avail.y / draw.y).clamp(0.0, 1.0);
                                 (
@@ -1056,10 +1315,25 @@ impl App {
                                 )
                             }
                         };
+                        // Zoom: show a smaller UV window.
+                        let z = self.zoom.clamp(0.25, 8.0);
+                        if (z - 1.0).abs() > 0.001 {
+                            uv = egui::Rect::from_center_size(
+                                uv.center(),
+                                egui::vec2(uv.width() / z, uv.height() / z),
+                            );
+                        }
                         // Subtitles follow the visible picture area.
                         picture_rect = Some(image_rect);
-                        ui.painter()
-                            .image(tex, image_rect, uv, egui::Color32::WHITE);
+                        draw_video_textured(
+                            ui.painter(),
+                            tex,
+                            image_rect,
+                            uv,
+                            self.rotation,
+                            self.flip_h,
+                            self.flip_v,
+                        );
                     }
                 } else if has_file {
                     controls::empty_state(ui, "Loading...", "Decoding the first frame");
@@ -1363,6 +1637,87 @@ impl App {
                     );
                 });
         }
+
+        if self.show_open_url {
+            let mut open = self.show_open_url;
+            let mut do_open = false;
+            let mut do_cancel = false;
+            egui::Window::new("Open URL")
+                .open(&mut open)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    ui.label("Media URL:");
+                    ui.text_edit_singleline(&mut self.open_url_text);
+                    ui.horizontal(|ui| {
+                        if ui.button("Open").clicked() { do_open = true; }
+                        if ui.button("Cancel").clicked() { do_cancel = true; }
+                    });
+                });
+            self.show_open_url = open;
+            if do_open { self.open_url(); }
+            if do_cancel { self.show_open_url = false; self.open_url_text.clear(); }
+        }
+
+        if self.show_bookmarks {
+            let mut open = self.show_bookmarks;
+            let mut add = false;
+            let mut seek_to: Option<std::time::Duration> = None;
+            let marks = self.bookmarks.clone();
+            egui::Window::new("Bookmarks")
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    if ui.button("Add bookmark (current position)").clicked() {
+                        add = true;
+                    }
+                    ui.separator();
+                    if marks.is_empty() {
+                        ui.label("No bookmarks for this file.");
+                    } else {
+                        for b in &marks {
+                            if ui.button(format_time(*b)).clicked() {
+                                seek_to = Some(*b);
+                            }
+                        }
+                    }
+                });
+            self.show_bookmarks = open;
+            if add {
+                self.add_bookmark();
+            }
+            if let Some(b) = seek_to {
+                self.player.seek(b);
+            }
+        }
+
+        if self.show_media_info {
+            egui::Window::new("Media information")
+                .open(&mut self.show_media_info)
+                .default_width(420.0)
+                .show(ctx, |ui| {
+                    if let Some(info) = self.player.info() {
+                        egui::Grid::new("media_info_grid").num_columns(2).striped(true).show(ui, |ui| {
+                            let rows = vec![
+                                ("Path", info.path.clone()),
+                                ("Resolution", format!("{}x{}", info.width, info.height)),
+                                ("Duration", format_time(info.duration)),
+                                ("FPS", format!("{:.3}", info.frame_rate)),
+                                ("Video codec", info.video_codec.clone()),
+                                ("Audio codec", if info.audio_codec.is_empty() { "-".into() } else { info.audio_codec }),
+                                ("Audio tracks", info.audio_tracks.len().to_string()),
+                                ("Subtitle tracks", info.subtitle_tracks.len().to_string()),
+                                ("Chapters", info.chapters.len().to_string()),
+                            ];
+                            for (k, v) in rows {
+                                ui.label(k);
+                                ui.label(crate::utils::text::for_ui(&v));
+                                ui.end_row();
+                            }
+                        });
+                    } else {
+                        ui.label("No file open.");
+                    }
+                });
+        }
     }
 
     // --------------------------------------------------------------- render
@@ -1407,7 +1762,13 @@ impl App {
             // Collect the newest decoded frame and push it to the texture
             // *during* the egui frame so egui tracks it in textures_delta.
             self.player.poll();
-            if let Some(frame) = self.player.take_frame_owned() {
+            if let Some(mut frame) = self.player.take_frame_owned() {
+                adjust_frame_rgba(
+                    &mut frame.data,
+                    self.brightness,
+                    self.contrast,
+                    self.saturation,
+                );
                 self.texture
                     .upload(ctx, frame.width, frame.height, &frame.data);
                 // Kept for "save frame" until the next picture replaces it.
@@ -1594,6 +1955,19 @@ impl Drop for App {
         self.settings.muted = self.player.muted();
         self.settings.speed = self.player.sync().speed();
         self.settings.looping = self.player.sync().is_looping();
+        self.settings.always_on_top = self.always_on_top;
+        self.settings.audio_delay_ms = self.audio_delay_ms;
+        self.settings.brightness = self.brightness;
+        self.settings.contrast = self.contrast;
+        self.settings.saturation = self.saturation;
+        self.settings.rotation = self.rotation;
+        self.settings.flip_h = self.flip_h;
+        self.settings.flip_v = self.flip_v;
+        self.settings.zoom = self.zoom;
+        if let Some(path) = self.player.info().map(|i| PathBuf::from(i.path)) {
+            self.settings.resume_path = Some(path);
+            self.settings.resume_secs = self.player.sync().position().as_secs_f64();
+        }
         if !self.interaction.fullscreen {
             if let Some(window) = &self.window {
                 let size = window.inner_size();
@@ -1604,5 +1978,75 @@ impl Drop for App {
         }
         self.settings.recent = self.player.playlist().to_vec();
         self.settings.save();
+    }
+}
+
+fn draw_video_textured(
+    painter: &egui::Painter,
+    tex: egui::TextureId,
+    rect: egui::Rect,
+    uv: egui::Rect,
+    rotation: u16,
+    flip_h: bool,
+    flip_v: bool,
+) {
+    if rotation == 0 && !flip_h && !flip_v {
+        painter.image(tex, rect, uv, egui::Color32::WHITE);
+        return;
+    }
+    let mut uvs = [
+        uv.left_top(),
+        uv.right_top(),
+        uv.right_bottom(),
+        uv.left_bottom(),
+    ];
+    if flip_h {
+        uvs.swap(0, 1);
+        uvs.swap(2, 3);
+    }
+    if flip_v {
+        uvs.swap(0, 3);
+        uvs.swap(1, 2);
+    }
+    let steps = ((rotation / 90) % 4) as usize;
+    uvs.rotate_left(steps);
+    let mut mesh = egui::Mesh::with_texture(tex);
+    let idx = mesh.vertices.len() as u32;
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    for (p, uvp) in corners.into_iter().zip(uvs.into_iter()) {
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: p,
+            uv: uvp,
+            color: egui::Color32::WHITE,
+        });
+    }
+    mesh.indices
+        .extend_from_slice(&[idx, idx + 1, idx + 2, idx, idx + 2, idx + 3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn adjust_frame_rgba(data: &mut [u8], brightness: f32, contrast: f32, saturation: f32) {
+    if brightness.abs() < 0.001 && (contrast - 1.0).abs() < 0.001 && (saturation - 1.0).abs() < 0.001 {
+        return;
+    }
+    for px in data.chunks_exact_mut(4) {
+        let mut r = px[0] as f32 / 255.0;
+        let mut g = px[1] as f32 / 255.0;
+        let mut b = px[2] as f32 / 255.0;
+        r = (r - 0.5) * contrast + 0.5 + brightness;
+        g = (g - 0.5) * contrast + 0.5 + brightness;
+        b = (b - 0.5) * contrast + 0.5 + brightness;
+        let gray = 0.299 * r + 0.587 * g + 0.114 * b;
+        r = gray + (r - gray) * saturation;
+        g = gray + (g - gray) * saturation;
+        b = gray + (b - gray) * saturation;
+        px[0] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        px[2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
     }
 }

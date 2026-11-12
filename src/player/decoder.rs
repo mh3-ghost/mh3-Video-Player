@@ -74,6 +74,14 @@ pub struct SubtitleEvent {
     pub text: String,
 }
 
+/// One chapter marker from the container.
+#[derive(Clone, Debug)]
+pub struct Chapter {
+    pub title: String,
+    pub start: Duration,
+    pub end: Duration,
+}
+
 #[derive(Clone)]
 pub struct MediaInfo {
     pub path: String,
@@ -90,6 +98,8 @@ pub struct MediaInfo {
     pub audio_track: usize,
     /// Every subtitle stream, in container order.
     pub subtitle_tracks: Vec<SubtitleTrack>,
+    /// Chapters, in container order.
+    pub chapters: Vec<Chapter>,
 }
 
 pub struct Media {
@@ -267,6 +277,24 @@ impl Media {
         // ---- subtitles ----
         let subtitle_tracks = subtitle_track_list(&input);
 
+        // ---- chapters ----
+        let chapters = input
+            .chapters()
+            .map(|ch| {
+                let tb = ch.time_base();
+                let title = ch
+                    .metadata()
+                    .get("title")
+                    .unwrap_or_default()
+                    .to_string();
+                Chapter {
+                    title,
+                    start: ts_to_duration(ch.start(), tb),
+                    end: ts_to_duration(ch.end(), tb),
+                }
+            })
+            .collect::<Vec<_>>();
+
         if video.is_none() && audio.is_none() {
             return Err(anyhow!("no decodable stream in {path}"));
         }
@@ -283,6 +311,7 @@ impl Media {
             audio_tracks,
             audio_track,
             subtitle_tracks,
+            chapters,
         };
 
         Ok((

@@ -118,7 +118,7 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, v: f32) {
-        self.volume = v.clamp(0.0, 1.0);
+        self.volume = v.clamp(0.0, 3.0);
         if let Some(a) = self.audio.as_ref() {
             a.buffer.set_volume(self.volume);
         }

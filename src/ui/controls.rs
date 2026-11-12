@@ -258,7 +258,7 @@ impl ControlBar {
             }
             let mut volume = state.volume;
             let vol = ui.add(
-                egui::Slider::new(&mut volume, 0.0..=1.0)
+                egui::Slider::new(&mut volume, 0.0..=3.0)
                     .show_value(false)
                     .trailing_fill(true),
             );

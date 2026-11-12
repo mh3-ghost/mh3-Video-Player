@@ -72,7 +72,7 @@ impl AudioBuffer {
 
     pub fn set_volume(&self, volume: f32) {
         self.volume
-            .store((volume.clamp(0.0, 1.0) * 1000.0) as u32, Ordering::Relaxed);
+            .store((volume.clamp(0.0, 3.0) * 1000.0) as u32, Ordering::Relaxed);
     }
 
     pub fn volume(&self) -> f32 {

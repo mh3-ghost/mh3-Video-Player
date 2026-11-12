@@ -51,6 +51,23 @@ pub struct Settings {
     pub subtitle_scale: f32,
     /// How the picture fits the window.
     pub video_fit: VideoFit,
+    /// Keep the window above others.
+    pub always_on_top: bool,
+    /// Audio timing offset in milliseconds (positive = audio later).
+    pub audio_delay_ms: i32,
+    /// Picture adjustments.
+    pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    /// Rotation in degrees (0, 90, 180, 270) and flips.
+    pub rotation: u16,
+    pub flip_h: bool,
+    pub flip_v: bool,
+    /// Zoom factor (1.0 = normal).
+    pub zoom: f32,
+    /// Last playback position to resume for `resume_path`.
+    pub resume_path: Option<PathBuf>,
+    pub resume_secs: f64,
     /// Last window size in physical pixels.
     pub window: Option<(u32, u32)>,
     /// Folder the open dialog starts in.
@@ -70,6 +87,17 @@ impl Default for Settings {
             subtitle_delay_ms: 0,
             subtitle_scale: 1.0,
             video_fit: VideoFit::Fit,
+            always_on_top: false,
+            audio_delay_ms: 0,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            rotation: 0,
+            flip_h: false,
+            flip_v: false,
+            zoom: 1.0,
+            resume_path: None,
+            resume_secs: 0.0,
             window: None,
             last_dir: None,
             recent: Vec::new(),
@@ -103,7 +131,7 @@ impl Settings {
             };
             let value = value.trim();
             match key.trim() {
-                "volume" => settings.volume = parse_f32(value, settings.volume, 0.0, 1.0),
+                "volume" => settings.volume = parse_f32(value, settings.volume, 0.0, 3.0),
                 "muted" => settings.muted = value.eq_ignore_ascii_case("true"),
                 "speed" => settings.speed = parse_f32(value, settings.speed, 0.25, 4.0),
                 "looping" => settings.looping = value.eq_ignore_ascii_case("true"),
@@ -124,6 +152,39 @@ impl Settings {
                     if let Some(fit) = VideoFit::parse(value) {
                         settings.video_fit = fit;
                     }
+                }
+                "always_on_top" => settings.always_on_top = value == "true",
+                "audio_delay_ms" => {
+                    settings.audio_delay_ms = value
+                        .parse::<i32>()
+                        .ok()
+                        .unwrap_or(settings.audio_delay_ms)
+                        .clamp(-20_000, 20_000)
+                }
+                "brightness" => {
+                    settings.brightness = parse_f32(value, settings.brightness, -1.0, 1.0)
+                }
+                "contrast" => settings.contrast = parse_f32(value, settings.contrast, 0.0, 3.0),
+                "saturation" => {
+                    settings.saturation = parse_f32(value, settings.saturation, 0.0, 3.0)
+                }
+                "rotation" => {
+                    let r = value.parse::<u16>().unwrap_or(0);
+                    settings.rotation = match r {
+                        90 | 180 | 270 => r,
+                        _ => 0,
+                    };
+                }
+                "flip_h" => settings.flip_h = value == "true",
+                "flip_v" => settings.flip_v = value == "true",
+                "zoom" => settings.zoom = parse_f32(value, settings.zoom, 0.25, 8.0),
+                "resume_path" => {
+                    if !value.is_empty() {
+                        settings.resume_path = Some(PathBuf::from(value));
+                    }
+                }
+                "resume_secs" => {
+                    settings.resume_secs = value.parse::<f64>().unwrap_or(0.0).max(0.0)
                 }
                 "window" => settings.window = parse_size(value),
                 "last_dir" => settings.last_dir = Some(PathBuf::from(value)),
@@ -164,6 +225,19 @@ impl Settings {
         out.push_str(&format!("subtitle_delay_ms={}\n", self.subtitle_delay_ms));
         out.push_str(&format!("subtitle_scale={:.3}\n", self.subtitle_scale));
         out.push_str(&format!("video_fit={}\n", self.video_fit.as_str()));
+        out.push_str(&format!("always_on_top={}\n", self.always_on_top));
+        out.push_str(&format!("audio_delay_ms={}\n", self.audio_delay_ms));
+        out.push_str(&format!("brightness={:.3}\n", self.brightness));
+        out.push_str(&format!("contrast={:.3}\n", self.contrast));
+        out.push_str(&format!("saturation={:.3}\n", self.saturation));
+        out.push_str(&format!("rotation={}\n", self.rotation));
+        out.push_str(&format!("flip_h={}\n", self.flip_h));
+        out.push_str(&format!("flip_v={}\n", self.flip_v));
+        out.push_str(&format!("zoom={:.3}\n", self.zoom));
+        if let Some(path) = &self.resume_path {
+            out.push_str(&format!("resume_path={}\n", path.display()));
+        }
+        out.push_str(&format!("resume_secs={:.3}\n", self.resume_secs));
         if let Some((w, h)) = self.window {
             out.push_str(&format!("window={w}x{h}\n"));
         }
