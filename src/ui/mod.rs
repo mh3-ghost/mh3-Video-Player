@@ -645,7 +645,7 @@ impl App {
                     self.status = format!("Opened: {}", path.display());
                 }
                 if let Some(window) = &self.window {
-                    window.set_title(&format!("{} - Video Player", file_name(&path)));
+                    window.set_title(&format!("{} - MH3 Video Player", file_name(&path)));
                 }
                 self.settings.push_recent(&path);
                 self.settings.save();
@@ -1003,7 +1003,7 @@ impl App {
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
-                            egui::RichText::new("Video Player")
+                            egui::RichText::new("MH3 Video Player")
                                 .color(Color::MUTED.to_egui())
                                 .small(),
                         );
@@ -1351,7 +1351,7 @@ impl App {
             egui::Window::new("About")
                 .open(&mut self.show_about)
                 .show(ctx, |ui| {
-                    ui.heading("Video Player");
+                    ui.heading("MH3 Video Player");
                     ui.label("A Rust video player: winit + wgpu + egui + ffmpeg-next + cpal");
                     ui.add_space(6.0);
                     ui.label(

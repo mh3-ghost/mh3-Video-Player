@@ -1,4 +1,4 @@
-# Video Player
+# MH3 Video Player
 
 A desktop video player for Windows, written in Rust.
 

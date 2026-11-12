@@ -21,7 +21,7 @@ fn main() -> anyhow::Result<()> {
     let event_loop = EventLoop::new()?;
     let window = Arc::new(
         WindowBuilder::new()
-            .with_title("Video Player")
+            .with_title("MH3 Video Player")
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 780.0))
             .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 400.0))
             .build(&event_loop)?,
