@@ -111,6 +111,9 @@ pub struct App {
     advanced_from: Option<String>,
     /// Ordinal of the internal subtitle track being read, if any.
     sub_source: Option<usize>,
+    /// Height of the bars drawn over the bottom of the picture, so subtitles
+    /// can sit above them instead of behind them.
+    bottom_inset: f32,
     texture: VideoTexture,
     control_bar: ControlBar,
     status: String,
@@ -160,6 +163,7 @@ impl App {
             queue_index: 0,
             advanced_from: None,
             sub_source: None,
+            bottom_inset: 0.0,
             texture: VideoTexture::new(),
             control_bar: ControlBar::new(),
             status: "Open a video file, or drop one onto the window".to_string(),
@@ -598,6 +602,8 @@ impl App {
         for event in self.player.drain_subtitles() {
             self.subtitles.push_cue(event.start, event.end, event.text);
         }
+        // Rebuilt below from the bars that are actually drawn this frame.
+        self.bottom_inset = 0.0;
         let sync = self.player.sync();
         let snapshot = sync.snapshot();
         let info = self.player.info();
@@ -890,7 +896,7 @@ impl App {
 
                 // Subtitles sit on the picture itself, not on the letterbox.
                 if let (Some(video), Some(line)) = (picture_rect, subtitle_line.as_deref()) {
-                    controls::subtitle_overlay(ui.painter(), video, line);
+                    controls::subtitle_overlay(ui.painter(), video, self.bottom_inset, line);
                 }
 
                 // Click on the picture toggles play/pause (single click).
@@ -918,7 +924,7 @@ impl App {
             || ctx.input(|i| i.pointer.has_pointer());
 
         if controls_visible {
-            egui::TopBottomPanel::bottom("controls")
+            let panel = egui::TopBottomPanel::bottom("controls")
                 .frame(
                     egui::Frame::none()
                         .fill(Color::PANEL.to_egui())
@@ -957,10 +963,11 @@ impl App {
                         }
                     }
                 });
+            self.bottom_inset += panel.response.rect.height();
         }
 
         // ---- status bar ----
-        egui::TopBottomPanel::bottom("status")
+        let status_panel = egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::none()
                     .fill(Color::ROOT.to_egui())
@@ -1009,6 +1016,7 @@ impl App {
                     });
                 });
             });
+        self.bottom_inset += status_panel.response.rect.height();
 
         // ---- stats window ----
         if self.show_stats {

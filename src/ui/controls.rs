@@ -366,8 +366,10 @@ pub fn overlay_badge(painter: &egui::Painter, rect: egui::Rect, text: &str) {
     painter.galley(center - galley.size() * 0.5, galley, Color32::WHITE);
 }
 
-/// One subtitle line, wrapped, sitting just above the bottom of the picture.
-pub fn subtitle_overlay(painter: &egui::Painter, video: egui::Rect, text: &str) {
+/// One subtitle line, wrapped, sitting on the picture above `bottom_inset` —
+/// the height of the bars drawn over the bottom of the video — so the line is
+/// never hidden behind them.
+pub fn subtitle_overlay(painter: &egui::Painter, video: egui::Rect, bottom_inset: f32, text: &str) {
     if text.is_empty() {
         return;
     }
@@ -381,10 +383,10 @@ pub fn subtitle_overlay(painter: &egui::Painter, video: egui::Rect, text: &str) 
         video.width() * 0.86,
     );
     let pad = Vec2::new(12.0, 7.0);
-    let center = egui::pos2(
-        video.center().x,
-        video.bottom() - video.height() * 0.06 - galley.size().y * 0.5,
-    );
+    let half = galley.size().y * 0.5;
+    // Clear the bars first, then sit a little above the new bottom edge.
+    let lifted = video.bottom() - bottom_inset - half - video.height() * 0.02;
+    let center = egui::pos2(video.center().x, lifted.max(video.top() + half));
     let bg = egui::Rect::from_center_size(center, galley.size() + pad * 2.0);
     painter.rect_filled(
         bg,
