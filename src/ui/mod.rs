@@ -233,6 +233,9 @@ impl App {
                         if let Some(gfx) = &mut self.gfx {
                             gfx.resize(size.width, size.height);
                         }
+                        if let Some(window) = &self.window {
+                            window.request_redraw();
+                        }
                     }
                     WindowEvent::RedrawRequested => self.render(),
                     WindowEvent::DroppedFile(path) => self.open_path(path),
@@ -1290,11 +1293,29 @@ impl App {
             self.egui_state = Some(egui_state);
             return;
         };
+        if gfx.size.0 == 0 || gfx.size.1 == 0 {
+            self.egui_state = Some(egui_state);
+            return;
+        }
 
         let frame = match gfx.surface.get_current_texture() {
             Ok(f) => f,
-            Err(_) => {
-                gfx.resize(gfx.size.0, gfx.size.1);
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                // The window size can change while the surface is out of date
+                // (e.g. maximize/restore), so reconfigure from the actual size.
+                let size = window.inner_size();
+                gfx.resize(size.width, size.height);
+                window.request_redraw();
+                self.egui_state = Some(egui_state);
+                return;
+            }
+            Err(wgpu::SurfaceError::Timeout) => {
+                window.request_redraw();
+                self.egui_state = Some(egui_state);
+                return;
+            }
+            Err(wgpu::SurfaceError::OutOfMemory) => {
+                logger::error("wgpu: surface out of memory");
                 self.egui_state = Some(egui_state);
                 return;
             }
