@@ -369,18 +369,21 @@ pub fn overlay_badge(painter: &egui::Painter, rect: egui::Rect, text: &str) {
 /// One subtitle line, wrapped, sitting on the picture above `bottom_inset` —
 /// the height of the bars drawn over the bottom of the video — so the line is
 /// never hidden behind them. `lift` is an extra offset as a fraction of the
-/// picture height: 0.0 keeps the default position, higher moves it up.
+/// picture height (0.0 default, higher moves it up). `scale` resizes the text.
 pub fn subtitle_overlay(
     painter: &egui::Painter,
     video: egui::Rect,
     bottom_inset: f32,
     lift: f32,
+    scale: f32,
     text: &str,
 ) {
     if text.is_empty() {
         return;
     }
-    let font = egui::FontId::proportional((video.width() * 0.026).clamp(14.0, 30.0));
+    let font = egui::FontId::proportional(
+        (video.width() * 0.026).clamp(14.0, 30.0) * scale.clamp(0.5, 2.5),
+    );
     // EGUI has no shaping or bidi pass, so Arabic script is handed over already
     // joined and in visual order.
     let galley = painter.layout(

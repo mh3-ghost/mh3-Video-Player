@@ -17,7 +17,7 @@ use crate::utils::color::{self, Color};
 use crate::utils::format::{file_name, format_bytes, format_size, format_time};
 use crate::utils::logger;
 use crate::utils::screenshot;
-use crate::utils::settings::Settings;
+use crate::utils::settings::{Settings, VideoFit};
 use crate::utils::subtitle::Subtitles;
 use controls::{ControlAction, ControlBar, ControlState};
 
@@ -116,6 +116,12 @@ pub struct App {
     bottom_inset: f32,
     /// Extra lift for subtitles, as a fraction of the video height.
     subtitle_offset: f32,
+    /// Subtitle timing offset in milliseconds (positive = show later).
+    subtitle_delay_ms: i32,
+    /// Subtitle text scale relative to the default size.
+    subtitle_scale: f32,
+    /// How the picture fits the window.
+    video_fit: VideoFit,
     texture: VideoTexture,
     control_bar: ControlBar,
     status: String,
@@ -132,12 +138,24 @@ impl App {
     pub fn new(files: Vec<String>, window: Arc<Window>) -> anyhow::Result<Self> {
         let gfx = Gfx::new(&window)?;
         let settings = Settings::load();
-        let (volume, muted, speed, looping, subtitle_offset) = (
+        let (
+            volume,
+            muted,
+            speed,
+            looping,
+            subtitle_offset,
+            subtitle_delay_ms,
+            subtitle_scale,
+            video_fit,
+        ) = (
             settings.volume,
             settings.muted,
             settings.speed,
             settings.looping,
             settings.subtitle_offset,
+            settings.subtitle_delay_ms,
+            settings.subtitle_scale,
+            settings.video_fit,
         );
         let recent = settings.recent.clone();
         let window_size = settings.window;
@@ -168,6 +186,9 @@ impl App {
             sub_source: None,
             bottom_inset: 0.0,
             subtitle_offset,
+            subtitle_delay_ms,
+            subtitle_scale,
+            video_fit,
             texture: VideoTexture::new(),
             control_bar: ControlBar::new(),
             status: "Open a video file, or drop one onto the window".to_string(),
@@ -308,6 +329,10 @@ impl App {
             KeyCode::KeyL => self.toggle_loop(),
             KeyCode::KeyP => self.save_frame(),
             KeyCode::KeyV => self.toggle_subtitles(),
+            KeyCode::KeyG => self.set_subtitle_delay(self.subtitle_delay_ms - 100),
+            KeyCode::KeyH => self.set_subtitle_delay(self.subtitle_delay_ms + 100),
+            KeyCode::KeyZ => self.set_subtitle_scale(self.subtitle_scale - 0.1),
+            KeyCode::KeyX => self.set_subtitle_scale(self.subtitle_scale + 0.1),
             KeyCode::PageDown => self.next_file(),
             KeyCode::PageUp => self.previous_file(),
             KeyCode::BracketLeft => self.change_speed(-1),
@@ -497,6 +522,38 @@ impl App {
         self.status = format!("Subtitle position: {:.0}%", self.subtitle_offset * 100.0);
     }
 
+    /// Shift subtitle timing (positive = show later).
+    fn set_subtitle_delay(&mut self, delay_ms: i32) {
+        self.subtitle_delay_ms = delay_ms.clamp(-20_000, 20_000);
+        self.settings.subtitle_delay_ms = self.subtitle_delay_ms;
+        self.settings.save();
+        let sign = if self.subtitle_delay_ms >= 0 { "+" } else { "" };
+        self.status = format!("Subtitle delay: {sign}{} ms", self.subtitle_delay_ms);
+    }
+
+    /// Scale subtitle text relative to the default size.
+    fn set_subtitle_scale(&mut self, scale: f32) {
+        self.subtitle_scale = scale.clamp(0.5, 2.5);
+        self.settings.subtitle_scale = self.subtitle_scale;
+        self.settings.save();
+        self.status = format!("Subtitle size: {:.0}%", self.subtitle_scale * 100.0);
+    }
+
+    /// How the picture fits inside the window.
+    fn set_video_fit(&mut self, fit: VideoFit) {
+        self.video_fit = fit;
+        self.settings.video_fit = fit;
+        self.settings.save();
+        self.status = format!(
+            "Video: {}",
+            match fit {
+                VideoFit::Fit => "Fit",
+                VideoFit::Stretch => "Stretch",
+                VideoFit::Fill => "Fill",
+            }
+        );
+    }
+
     // -------------------------------------------------------------- playlist
 
     fn add_files(&mut self) {
@@ -637,7 +694,7 @@ impl App {
         // borrow `self` mutably.
         let subtitle_line = self
             .subtitles
-            .text_at(snapshot.position)
+            .text_at(snapshot.position, self.subtitle_delay_ms)
             .map(|line| line.to_string());
 
         // Walk the playlist when a file ends. Looping one file is the decode
@@ -823,6 +880,49 @@ impl App {
                             .small(),
                         );
                         ui.separator();
+                        ui.label("Timing");
+                        ui.horizontal(|ui| {
+                            if ui.button("−100 ms").clicked() {
+                                self.set_subtitle_delay(self.subtitle_delay_ms - 100);
+                            }
+                            if ui.button("+100 ms").clicked() {
+                                self.set_subtitle_delay(self.subtitle_delay_ms + 100);
+                            }
+                            if ui.button("Reset").clicked() {
+                                self.set_subtitle_delay(0);
+                            }
+                        });
+                        let sign = if self.subtitle_delay_ms >= 0 { "+" } else { "" };
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Delay: {sign}{} ms  (G / H)",
+                                self.subtitle_delay_ms
+                            ))
+                            .color(Color::MUTED.to_egui())
+                            .small(),
+                        );
+                        ui.separator();
+                        ui.label("Size");
+                        ui.horizontal(|ui| {
+                            if ui.button("Smaller").clicked() {
+                                self.set_subtitle_scale(self.subtitle_scale - 0.1);
+                            }
+                            if ui.button("Larger").clicked() {
+                                self.set_subtitle_scale(self.subtitle_scale + 0.1);
+                            }
+                            if ui.button("Reset").clicked() {
+                                self.set_subtitle_scale(1.0);
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Scale: {:.0}%  (Z / X)",
+                                self.subtitle_scale * 100.0
+                            ))
+                            .color(Color::MUTED.to_egui())
+                            .small(),
+                        );
+                        ui.separator();
                         if let Some(info) = info.as_ref() {
                             if !info.subtitle_tracks.is_empty() {
                                 ui.menu_button("Internal tracks", |ui| {
@@ -877,6 +977,19 @@ impl App {
                             ui.close_menu();
                         }
                         ui.separator();
+                        ui.menu_button("Video fit", |ui| {
+                            for (label, fit) in [
+                                ("Fit (keep aspect)", VideoFit::Fit),
+                                ("Stretch", VideoFit::Stretch),
+                                ("Fill (crop)", VideoFit::Fill),
+                            ] {
+                                if ui.selectable_label(self.video_fit == fit, label).clicked() {
+                                    self.set_video_fit(fit);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.separator();
                         ui.checkbox(&mut self.show_stats, "Playback statistics   S");
                     });
 
@@ -908,16 +1021,45 @@ impl App {
                     let (vw, vh) = self.texture.size();
                     if vw > 0 && vh > 0 {
                         let avail = rect.size();
-                        let scale = (avail.x / vw as f32).min(avail.y / vh as f32).max(0.0001);
-                        let size = egui::vec2(vw as f32 * scale, vh as f32 * scale);
-                        let image_rect = egui::Rect::from_center_size(rect.center(), size);
+                        let (image_rect, uv) = match self.video_fit {
+                            VideoFit::Fit => {
+                                let scale =
+                                    (avail.x / vw as f32).min(avail.y / vh as f32).max(0.0001);
+                                let size = egui::vec2(vw as f32 * scale, vh as f32 * scale);
+                                (
+                                    egui::Rect::from_center_size(rect.center(), size),
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                )
+                            }
+                            VideoFit::Stretch => (
+                                rect,
+                                egui::Rect::from_min_max(
+                                    egui::pos2(0.0, 0.0),
+                                    egui::pos2(1.0, 1.0),
+                                ),
+                            ),
+                            VideoFit::Fill => {
+                                let scale =
+                                    (avail.x / vw as f32).max(avail.y / vh as f32).max(0.0001);
+                                let draw = egui::vec2(vw as f32 * scale, vh as f32 * scale);
+                                let uv_w = (avail.x / draw.x).clamp(0.0, 1.0);
+                                let uv_h = (avail.y / draw.y).clamp(0.0, 1.0);
+                                (
+                                    rect,
+                                    egui::Rect::from_center_size(
+                                        egui::pos2(0.5, 0.5),
+                                        egui::vec2(uv_w, uv_h),
+                                    ),
+                                )
+                            }
+                        };
+                        // Subtitles follow the visible picture area.
                         picture_rect = Some(image_rect);
-                        ui.painter().image(
-                            tex,
-                            image_rect,
-                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                            egui::Color32::WHITE,
-                        );
+                        ui.painter()
+                            .image(tex, image_rect, uv, egui::Color32::WHITE);
                     }
                 } else if has_file {
                     controls::empty_state(ui, "Loading...", "Decoding the first frame");
@@ -945,6 +1087,7 @@ impl App {
                         video,
                         self.bottom_inset,
                         self.subtitle_offset,
+                        self.subtitle_scale,
                         line,
                     );
                 }
@@ -1181,6 +1324,8 @@ impl App {
                         ("P", "Save frame as image"),
                         ("V", "Subtitles on / off"),
                         ("Ctrl+↑ / Ctrl+↓", "Move subtitles up / down"),
+                        ("G / H", "Subtitle delay − / +"),
+                        ("Z / X", "Subtitle size − / +"),
                         ("PageUp / PageDown", "Previous / next file"),
                         ("S", "Statistics"),
                         ("Double click", "Fullscreen"),

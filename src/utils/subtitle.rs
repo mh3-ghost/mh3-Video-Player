@@ -92,14 +92,20 @@ impl Subtitles {
         self.cues.len()
     }
 
-    /// The text that belongs at `pos`, if a cue covers it.
-    pub fn text_at(&self, pos: Duration) -> Option<&str> {
+    /// The text that belongs at `pos`, if a cue covers it. `delay_ms` shifts
+    /// timing: positive shows subtitles later, negative earlier.
+    pub fn text_at(&self, pos: Duration, delay_ms: i32) -> Option<&str> {
         if !self.enabled || self.cues.is_empty() {
             return None;
         }
+        let adjusted = if delay_ms >= 0 {
+            pos.saturating_sub(Duration::from_millis(delay_ms as u64))
+        } else {
+            pos.saturating_add(Duration::from_millis((-delay_ms) as u64))
+        };
         // Cues are sorted by start time, so the candidate is the last one that
-        // started at or before `pos`; a short backward walk covers overlaps.
-        let index = match self.cues.binary_search_by(|cue| cue.start.cmp(&pos)) {
+        // started at or before `adjusted`; a short backward walk covers overlaps.
+        let index = match self.cues.binary_search_by(|cue| cue.start.cmp(&adjusted)) {
             Ok(i) => i,
             Err(0) => return None,
             Err(i) => i - 1,
@@ -108,7 +114,7 @@ impl Subtitles {
             .iter()
             .rev()
             .take(8)
-            .find(|cue| pos < cue.end)
+            .find(|cue| adjusted < cue.end)
             .map(|cue| cue.text.as_str())
     }
 }
@@ -220,21 +226,33 @@ mod tests {
     fn lookup_respects_the_cue_window() {
         let subtitles = track();
         assert_eq!(
-            subtitles.text_at(Duration::from_secs(5)),
+            subtitles.text_at(Duration::from_secs(5), 0),
             Some("first line\nsecond line")
         );
-        assert_eq!(subtitles.text_at(Duration::from_millis(30_200)), None);
+        assert_eq!(subtitles.text_at(Duration::from_millis(30_200), 0), None);
         assert_eq!(
-            subtitles.text_at(Duration::from_millis(30_700)),
+            subtitles.text_at(Duration::from_millis(30_700), 0),
             Some("cue two")
         );
-        assert_eq!(subtitles.text_at(Duration::from_secs(40)), None);
+        assert_eq!(subtitles.text_at(Duration::from_secs(40), 0), None);
     }
 
     #[test]
     fn nothing_is_shown_while_disabled() {
         let mut subtitles = track();
         subtitles.enabled = false;
-        assert_eq!(subtitles.text_at(Duration::from_secs(5)), None);
+        assert_eq!(subtitles.text_at(Duration::from_secs(5), 0), None);
+    }
+
+    #[test]
+    fn subtitle_delay_shifts_lookup() {
+        let subtitles = track();
+        // Positive delay: at 30.7s show what was at 30.2s (the gap) instead of cue two.
+        assert_eq!(subtitles.text_at(Duration::from_millis(30_700), 500), None);
+        // Negative delay: at 29.7s show cue two, which starts at 30.5s.
+        assert_eq!(
+            subtitles.text_at(Duration::from_millis(29_700), -800),
+            Some("cue two")
+        );
     }
 }

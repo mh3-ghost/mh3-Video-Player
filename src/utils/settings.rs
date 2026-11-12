@@ -10,6 +10,32 @@ use std::path::{Path, PathBuf};
 /// How many recent files are remembered.
 const MAX_RECENT: usize = 12;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoFit {
+    Fit,
+    Stretch,
+    Fill,
+}
+
+impl VideoFit {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fit" => Some(Self::Fit),
+            "stretch" => Some(Self::Stretch),
+            "fill" => Some(Self::Fill),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Fit => "fit",
+            Self::Stretch => "stretch",
+            Self::Fill => "fill",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub volume: f32,
@@ -19,6 +45,12 @@ pub struct Settings {
     /// Extra lift for subtitles, as a fraction of the video height above the
     /// default position (0.0 = bottom, higher moves the line up).
     pub subtitle_offset: f32,
+    /// Subtitle timing offset in milliseconds (positive = show later).
+    pub subtitle_delay_ms: i32,
+    /// Subtitle text scale relative to the default size.
+    pub subtitle_scale: f32,
+    /// How the picture fits the window.
+    pub video_fit: VideoFit,
     /// Last window size in physical pixels.
     pub window: Option<(u32, u32)>,
     /// Folder the open dialog starts in.
@@ -35,6 +67,9 @@ impl Default for Settings {
             speed: 1.0,
             looping: false,
             subtitle_offset: 0.0,
+            subtitle_delay_ms: 0,
+            subtitle_scale: 1.0,
+            video_fit: VideoFit::Fit,
             window: None,
             last_dir: None,
             recent: Vec::new(),
@@ -75,6 +110,21 @@ impl Settings {
                 "subtitle_offset" => {
                     settings.subtitle_offset = parse_f32(value, settings.subtitle_offset, 0.0, 0.7)
                 }
+                "subtitle_delay_ms" => {
+                    settings.subtitle_delay_ms = value
+                        .parse::<i32>()
+                        .ok()
+                        .unwrap_or(settings.subtitle_delay_ms)
+                        .clamp(-20_000, 20_000)
+                }
+                "subtitle_scale" => {
+                    settings.subtitle_scale = parse_f32(value, settings.subtitle_scale, 0.5, 2.5)
+                }
+                "video_fit" => {
+                    if let Some(fit) = VideoFit::parse(value) {
+                        settings.video_fit = fit;
+                    }
+                }
                 "window" => settings.window = parse_size(value),
                 "last_dir" => settings.last_dir = Some(PathBuf::from(value)),
                 "recent" => {
@@ -111,6 +161,9 @@ impl Settings {
         out.push_str(&format!("speed={:.2}\n", self.speed));
         out.push_str(&format!("looping={}\n", self.looping));
         out.push_str(&format!("subtitle_offset={:.3}\n", self.subtitle_offset));
+        out.push_str(&format!("subtitle_delay_ms={}\n", self.subtitle_delay_ms));
+        out.push_str(&format!("subtitle_scale={:.3}\n", self.subtitle_scale));
+        out.push_str(&format!("video_fit={}\n", self.video_fit.as_str()));
         if let Some((w, h)) = self.window {
             out.push_str(&format!("window={w}x{h}\n"));
         }

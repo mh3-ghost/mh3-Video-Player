@@ -83,6 +83,8 @@ cargo run --release -- "C:\path\to\video.mp4"
 | `P` | Save the current frame as an image |
 | `V` | Subtitles on / off |
 | `Ctrl+↑` / `Ctrl+↓` | Move subtitles up / down |
+| `G` / `H` | Subtitle delay −100 ms / +100 ms |
+| `Z` / `X` | Subtitle size smaller / larger |
 | `PageUp` / `PageDown` | Previous / next file in the playlist |
 | `Ctrl+O` | Open file |
 | `S` | Playback statistics |
@@ -138,8 +140,10 @@ src/
   *Internal tracks*; the first supported track is picked when the file has no
   matching `.srt` next to it. Bitmap tracks (PGS, DVD) are listed as unsupported,
   since drawing them would need image decoding.
-- Subtitle position can be moved up or down (Ctrl+↑/↓ or the Subtitles menu) and
-  is remembered between runs.
+- Subtitle position can be moved up or down (Ctrl+↑/↓ or the Subtitles menu),
+  timing can be shifted (G/H), and text size can be changed (Z/X); these are
+  remembered between runs.
+- The picture can be shown as Fit, Stretch, or Fill (crop) from the View menu.
 - `player.log` records the frame number and pts (`frame 123 pts 5.125s`) at every
   seek, frame step, stop, loop and end of file, and for every saved frame. The
   frame number is derived from the picture's own pts, so it stays correct after a
