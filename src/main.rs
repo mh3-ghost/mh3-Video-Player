@@ -10,7 +10,7 @@ use winit::event_loop::EventLoop;
 use winit::window::WindowBuilder;
 
 fn main() -> anyhow::Result<()> {
-    utils::logger::init_file("player.log");
+    utils::logger::init_file(utils::settings::Settings::log_path());
     utils::logger::info(&format!(
         "video-player {} starting",
         env!("CARGO_PKG_VERSION")

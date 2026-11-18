@@ -2,12 +2,17 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
 static LOG_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 
 /// Start writing log lines to `path` as well as stderr.
-pub fn init_file(path: &str) {
+pub fn init_file(path: impl AsRef<Path>) {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     let file = OpenOptions::new().create(true).append(true).open(path).ok();
     let _ = LOG_FILE.set(Mutex::new(file));
 }

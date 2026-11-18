@@ -11,9 +11,9 @@ deflate stream inside saved PNGs)
 - **Video** — MP4, MKV, AVI, MOV, WebM, M4V, WMV, FLV, TS, MPEG, 3GP and anything
   else FFmpeg can open, scaled to fit the window with correct aspect ratio.
 - **Audio** — decoded with FFmpeg, resampled to the output device's rate (48 kHz
-  preferred) as stereo `f32`, played through a lock-free SPSC ring buffer. The
-  audio callback never takes a mutex, so a decode stall cannot glitch the
-  sound card.
+  preferred) and channel layout as packed `f32`, played through a lock-free SPSC ring buffer. The
+  realtime callback never waits on a mutex or allocates; if clock accounting is
+  being updated, it outputs silence for that callback instead of blocking.
 - **Audio tracks** — every audio stream in the file is listed by language, title
   and codec; switching one re-seeks to the same position and rebuilds the
   resampler at the current speed.
@@ -45,7 +45,8 @@ deflate stream inside saved PNGs)
   list and the next file starts by itself when one ends (unless looping is on).
 - **Remembers the session** — volume, mute, rate, looping, window size, the
   folder the open dialog starts in and the recent-file list are restored on the
-  next start (`%APPDATA%\video-player\settings.txt`).
+  next start (`%APPDATA%\mh3-video-player\settings.txt`). Existing settings from
+  the former `video-player` directory are migrated automatically.
 - **UI** — dark theme, auto-hiding control bar, loop toggle, inline volume,
   speed menu, status bar with resolution, fps, the frame on screen (number and
   pts) and codec, playback statistics window,
@@ -58,15 +59,26 @@ deflate stream inside saved PNGs)
 FFmpeg is installed through **vcpkg** at `C:/vcpkg`. `.cargo/config.toml` already
 exports `VCPKG_ROOT` for the build script, so:
 
+- Install Rust stable with Cargo.
+- Install vcpkg and the FFmpeg dependency listed in `vcpkg.json`.
+- On Windows, keep the FFmpeg DLLs beside the EXE when distributing it.
+
 ```
 cargo build --release
 ```
+
+Run the automated checks locally with `cargo fmt --all -- --check`,
+`cargo clippy --all-targets -- -D warnings`, and `cargo test --locked`.
 
 The output is `target/release/mh3-video-player.exe`. The FFmpeg DLLs
 (`avcodec-*.dll`, `avformat-*.dll`, `avutil-*.dll`, `swresample-*.dll`,
 `swscale-*.dll`, `avfilter-*.dll`, `avdevice-*.dll`) are copied into
 `target/release/` by the `ffmpeg-sys-next` build script; keep them next to the exe
 if you move it.
+
+For a distributable Windows package, use the `Release` GitHub Actions workflow
+by pushing a tag such as `v0.1.0`. It creates a ZIP containing the EXE, FFmpeg
+DLLs, README, MIT license and FFmpeg's LGPL notice.
 
 Run with a file:
 
@@ -129,7 +141,7 @@ src/
   it — `ffmpeg-next` does not mark it `Send`.
 - When the file has no audio track (or no output device is available), the clock
   falls back to wall time scaled by the playback speed.
-- `player.log` next to the executable records what was opened and any failures.
+- `%APPDATA%\mh3-video-player\player.log` records what was opened and any failures.
 - Frame stepping pauses first: a forward step decodes the next picture, a
   backward step re-seeks half a frame before the previous one, because a
   decoder cannot walk backwards.

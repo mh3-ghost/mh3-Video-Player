@@ -1,11 +1,11 @@
 //! Audio output through `cpal`, fed by a lock-free ring of interleaved stereo
 //! `f32`.
 //!
-//! The callback runs on the sound card's realtime thread, so it must never take
+//! The callback runs on the sound card's realtime thread, so it never waits on
 //! a lock: `Ring` is a single-producer/single-consumer buffer built on atomics.
-//! Everything shared with the decoder (volume, mute, played count) is atomic
-//! too. The only `Mutex` left is the `Arc<Sync>` holder, which is written once
-//! per file and read lock-free on the hot path via a clone-free fast path.
+//! Volume, mute and the read cursor are atomic. A short `try_lock` guards clock
+//! accounting and rate/seek queue updates; if it is busy, the callback emits
+//! silence rather than waiting on a control operation.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};

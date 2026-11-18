@@ -1,0 +1,52 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Install FFmpeg through vcpkg
+        uses: lukka/run-vcpkg@v11
+        with:
+          vcpkgDirectory: ${{ github.workspace }}/vcpkg
+          runVcpkgInstall: true
+      - name: Verify
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Package application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Join-Path $env:RUNNER_TEMP 'mh3-video-player'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          Copy-Item 'target/release/mh3-video-player.exe' $package
+          Copy-Item 'target/release/*.dll' $package
+          Copy-Item 'README.md', 'LICENSE' $package
+          Copy-Item (Join-Path $env:VCPKG_ROOT 'installed/x64-windows/share/ffmpeg/copyright') (Join-Path $package 'FFMPEG-LICENSES.txt')
+          $archive = "mh3-video-player-$env:GITHUB_REF_NAME-windows-x64.zip"
+          Compress-Archive -Path (Join-Path $package '*') -DestinationPath $archive
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: mh3-video-player-${{ github.ref_name }}-windows-x64.zip

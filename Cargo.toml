@@ -2,7 +2,7 @@
 name = "mh3-video-player"
 version = "0.1.0"
 edition = "2021"
-description = "MH3 Video Player - professional Windows video player built with Rust (winit + wgpu + ffmpeg-next)"
+description = "MH3 Video Player - Windows video player built with Rust, winit, wgpu, and FFmpeg"
 license = "MIT"
 
 [[bin]]
@@ -36,5 +36,3 @@ cpal = "0.18"
 miniz_oxide = "0.9.1"
 arabic_reshaper = "0.4.2"
 unicode-bidi = "0.3.18"
-
-[dev-dependencies]

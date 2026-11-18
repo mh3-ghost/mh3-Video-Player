@@ -106,9 +106,23 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// `%APPDATA%\video-player\settings.txt`, or the current directory when
-    /// roaming app data is unavailable.
+    /// `%APPDATA%\mh3-video-player\settings.txt`, or the current directory
+    /// when roaming app data is unavailable.
+    pub fn data_dir() -> PathBuf {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default()
+            .join("mh3-video-player")
+    }
+
     pub fn path() -> PathBuf {
+        Self::data_dir().join("settings.txt")
+    }
+
+    /// Previous releases stored settings under `video-player`; keep reading
+    /// that file so an upgrade does not discard the user's preferences.
+    fn legacy_path() -> PathBuf {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
@@ -116,11 +130,18 @@ impl Settings {
         base.join("video-player").join("settings.txt")
     }
 
+    pub fn log_path() -> PathBuf {
+        Self::data_dir().join("player.log")
+    }
+
     pub fn load() -> Self {
+        let text = std::fs::read_to_string(Self::path())
+            .or_else(|_| std::fs::read_to_string(Self::legacy_path()));
+        Self::parse(&text.unwrap_or_default())
+    }
+
+    fn parse(text: &str) -> Self {
         let mut settings = Settings::default();
-        let Ok(text) = std::fs::read_to_string(Self::path()) else {
-            return settings;
-        };
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -216,7 +237,7 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut out = String::from("# video-player settings\n");
+        let mut out = String::from("# mh3-video-player settings\n");
         out.push_str(&format!("volume={:.3}\n", self.volume));
         out.push_str(&format!("muted={}\n", self.muted));
         out.push_str(&format!("speed={:.2}\n", self.speed));
@@ -267,4 +288,19 @@ fn parse_size(value: &str) -> Option<(u32, u32)> {
     let (w, h) = (w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?);
     // Anything smaller than a usable window is a corrupt or stale value.
     (w >= 200 && h >= 150 && w <= 16_000 && h <= 16_000).then_some((w, h))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn old_settings_format_is_still_read_during_directory_migration() {
+        let settings = Settings::parse("volume=1.25\nspeed=1.50\nrecent=C:\\Videos\\sample.mkv\n");
+        assert_eq!(settings.volume, 1.25);
+        assert_eq!(settings.speed, 1.5);
+        assert_eq!(settings.recent.len(), 1);
+        assert!(Settings::path().ends_with("mh3-video-player/settings.txt"));
+        assert!(Settings::legacy_path().ends_with("video-player/settings.txt"));
+    }
 }

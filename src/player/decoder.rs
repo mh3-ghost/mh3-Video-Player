@@ -829,7 +829,14 @@ fn build_audio_stream(
         .audio()
         .map_err(|e| anyhow!("no audio decoder: {e}"))?;
     let src_format = decoder.format();
-    let src_layout = decoder.channel_layout();
+    let src_layout = {
+        let layout = decoder.channel_layout();
+        if layout.is_empty() {
+            ChannelLayout::default(decoder.channels() as i32)
+        } else {
+            layout
+        }
+    };
     let src_rate = decoder.rate();
     let out_rate = resample_rate(device_rate, speed);
     let resampler = ResampleContext::get(
@@ -1116,6 +1123,9 @@ fn decode_audio_block(a: &mut AudioStream) -> Option<DecodedAudio> {
     if a.decoder.receive_frame(&mut raw).is_err() {
         return None;
     }
+    if raw.channel_layout().is_empty() {
+        raw.set_channel_layout(a.src_layout);
+    }
     // Taken before resampling: the timestamp belongs to the source frame.
     let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), a.time_base));
     let mut out = AudioFrame::empty();
@@ -1167,6 +1177,62 @@ fn audio_frame_to_f32(frame: &AudioFrame) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_test_wav(path: &Path) {
+        let sample_rate = 48_000u32;
+        let channels = 2u16;
+        let frames = 4_800u32;
+        let data_size = frames * channels as u32 * 2;
+        let mut wav = Vec::with_capacity(44 + data_size as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_size).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * channels as u32 * 2).to_le_bytes());
+        wav.extend_from_slice(&(channels * 2).to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_size.to_le_bytes());
+        for frame in 0..frames {
+            let sample = ((frame as f32 / sample_rate as f32 * 440.0 * std::f32::consts::TAU).sin()
+                * i16::MAX as f32) as i16;
+            wav.extend_from_slice(&sample.to_le_bytes());
+            wav.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(path, wav).expect("write WAV fixture");
+    }
+
+    #[test]
+    fn opens_and_decodes_small_pcm_wav_smoke() {
+        fn exercise(path: &Path) -> Result<()> {
+            let (mut media, info) =
+                Media::open_with_audio(path.to_string_lossy().as_ref(), 48_000, 2)?;
+            assert!(info.has_audio);
+            assert!(info.duration > Duration::ZERO);
+            let block = media
+                .next_audio_block()
+                .ok_or_else(|| anyhow!("decode WAV audio block"))?;
+            assert!(!block.samples.is_empty());
+            assert_eq!(block.samples.len() % 2, 0);
+            Ok(())
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "mh3-video-player-smoke-{}-{}.wav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        write_test_wav(&path);
+        let result = exercise(&path);
+        let _ = std::fs::remove_file(&path);
+        result.expect("PCM WAV decode smoke test");
+    }
 
     #[test]
     fn plain_packets_are_the_text_itself() {

@@ -30,6 +30,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
       - name: Cache vcpkg
         uses: actions/cache@v4
         with:
@@ -42,5 +44,7 @@ jobs:
           runVcpkgInstall: true
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
       - name: Build
-        run: cargo build --all-targets
+        run: cargo build --all-targets --locked
