@@ -1,16 +1,14 @@
 //! Playback state shared with the audio callback and the UI.
 //!
-//! The wall clock is derived from what the *audio device* has actually played,
-//! which is the only clock a video player should trust: video frames are then
-//! scheduled against it, so picture and sound cannot drift apart.
+//! The audio device normally drives the media clock. A temporary wall-clock
+//! fallback uses the same atomic position, so only one source can advance it.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use std::time::Duration;
 
-/// Output channels the audio clock counts in. Kept in sync with the device by
-/// `set_channels`; every other place that converts samples to frames uses this.
-pub static CLOCK_CHANNELS: AtomicU64 = AtomicU64::new(2);
+const AUDIO_CLOCK: u64 = 1 << 63;
+const CLOCK_TIME_MASK: u64 = AUDIO_CLOCK - 1;
 
 /// Snapshot of the player state, cheap to copy into the UI each frame.
 #[derive(Debug, Clone, Copy, Default)]
@@ -24,11 +22,12 @@ pub struct SyncState {
 /// Atomic playback/sync state.
 pub struct Sync {
     playing: AtomicBool,
-    /// Position the current playback run started from (µs).
-    anchor_us: AtomicU64,
-    /// Samples the device consumed since the last reset.
+    /// Media time in nanoseconds, with the high bit selecting the audio clock.
+    clock_ns: AtomicU64,
+    /// Monotonic callback activity, including samples during wall-clock fallback.
     played_samples: AtomicU64,
     sample_rate: AtomicU64,
+    channels: AtomicU64,
     duration_us: AtomicU64,
     /// Playback rate in thousandths (1000 = normal speed).
     speed: AtomicU64,
@@ -45,9 +44,10 @@ impl Sync {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             playing: AtomicBool::new(false),
-            anchor_us: AtomicU64::new(0),
+            clock_ns: AtomicU64::new(AUDIO_CLOCK),
             played_samples: AtomicU64::new(0),
             sample_rate: AtomicU64::new(sample_rate as u64),
+            channels: AtomicU64::new(2),
             duration_us: AtomicU64::new(0),
             speed: AtomicU64::new(1000),
             looping: AtomicBool::new(false),
@@ -71,15 +71,14 @@ impl Sync {
         self.sample_rate.store(rate as u64, Ordering::Relaxed);
     }
 
-    /// Channel count of the output stream. `position()` divides the played
-    /// sample count by this to get whole frames; assuming stereo on a mono or
-    /// 5.1 device made the clock run at the wrong rate.
+    /// Channel count used to convert interleaved samples into media time.
     pub fn set_channels(&self, channels: u16) {
-        CLOCK_CHANNELS.store(channels.max(1) as u64, Ordering::Relaxed);
+        self.channels
+            .store(channels.max(1) as u64, Ordering::Relaxed);
     }
 
     pub fn channels(&self) -> u64 {
-        CLOCK_CHANNELS.load(Ordering::Relaxed).max(1)
+        self.channels.load(Ordering::Relaxed).max(1)
     }
 
     pub fn set_duration(&self, d: Duration) {
@@ -93,58 +92,89 @@ impl Sync {
 
     /// Restart the clock at `position` (used after opening a file or seeking).
     pub fn reset_clock(&self, position: Duration) {
-        self.anchor_us
-            .store(position.as_micros() as u64, Ordering::Relaxed);
-        self.played_samples.store(0, Ordering::Relaxed);
+        let time = position.as_nanos().min(CLOCK_TIME_MASK as u128) as u64;
+        let _ = self
+            .clock_ns
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |clock| {
+                Some((clock & AUDIO_CLOCK) | time)
+            });
+    }
+
+    pub fn set_audio_clock_driven(&self, enabled: bool) {
+        if enabled {
+            self.clock_ns.fetch_or(AUDIO_CLOCK, Ordering::AcqRel);
+        } else {
+            self.clock_ns.fetch_and(CLOCK_TIME_MASK, Ordering::AcqRel);
+        }
+    }
+
+    pub fn is_audio_clock_driven(&self) -> bool {
+        self.clock_ns.load(Ordering::Acquire) & AUDIO_CLOCK != 0
+    }
+
+    pub fn played_samples(&self) -> u64 {
+        self.played_samples.load(Ordering::Acquire)
     }
 
     pub fn add_played_samples(&self, n: u64) {
-        self.played_samples.fetch_add(n, Ordering::Relaxed);
+        if n == 0 {
+            return;
+        }
+        let rate = self.sample_rate.load(Ordering::Relaxed).max(1) as u128;
+        let speed = self.speed.load(Ordering::Relaxed) as u128;
+        let delta = (n as u128 * 1_000_000_000 * speed / (rate * self.channels() as u128 * 1000))
+            .min(CLOCK_TIME_MASK as u128) as u64;
+        // Scale only newly consumed samples. Historical playback time must not
+        // be multiplied again when the user changes the rate.
+        let _ = self
+            .clock_ns
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |clock| {
+                if clock & AUDIO_CLOCK == 0 {
+                    return None;
+                }
+                Some(
+                    AUDIO_CLOCK
+                        | (clock & CLOCK_TIME_MASK)
+                            .saturating_add(delta)
+                            .min(CLOCK_TIME_MASK),
+                )
+            });
+        self.played_samples.fetch_add(n, Ordering::Release);
+    }
+
+    /// Source position, before applying the user-selected audio delay.
+    pub fn media_position(&self) -> Duration {
+        Duration::from_nanos(self.clock_ns.load(Ordering::Acquire) & CLOCK_TIME_MASK)
     }
 
     /// Current playback position.
     pub fn position(&self) -> Duration {
-        let anchor = self.anchor_us.load(Ordering::Relaxed);
-        let samples = self.played_samples.load(Ordering::Relaxed);
-        let rate = self.sample_rate.load(Ordering::Relaxed).max(1);
-        let channels = self.channels();
-        let frames = samples / channels;
-        let elapsed_us = frames.saturating_mul(1_000_000) / rate;
-        // The device consumes one second of samples per wall-clock second, but
-        // at 2x that second of audio covers two seconds of media. Audio is
-        // retimed by resampling (see `Media::set_speed`), so the media clock
-        // must be scaled here as well.
-        let speed = self.speed();
-        let elapsed_us = if (speed - 1.0).abs() > f32::EPSILON {
-            (elapsed_us as f64 * speed as f64) as u64
-        } else {
-            elapsed_us
-        };
+        let time = self.media_position();
         let delay = self.audio_delay_us();
         let pos = if delay >= 0 {
-            anchor.saturating_add(elapsed_us).saturating_sub(delay as u64)
+            time.saturating_sub(Duration::from_micros(delay as u64))
         } else {
-            anchor.saturating_add(elapsed_us).saturating_add((-delay) as u64)
+            time.saturating_add(Duration::from_micros(delay.unsigned_abs()))
         };
-        let duration = self.duration_us.load(Ordering::Relaxed);
-        if duration > 0 && pos > duration {
-            Duration::from_micros(duration)
+        let duration = self.duration();
+        if duration > Duration::ZERO {
+            pos.min(duration)
         } else {
-            Duration::from_micros(pos)
+            pos
         }
     }
 
-    /// Advance the clock by wall time (used when the file has no audio track).
+    /// Advance by speed-scaled wall time, only while the audio clock is inactive.
     pub fn advance(&self, delta: Duration) {
-        let anchor = self.anchor_us.load(Ordering::Relaxed);
-        let next = anchor.saturating_add(delta.as_micros() as u64);
-        let duration = self.duration_us.load(Ordering::Relaxed);
-        let next = if duration > 0 {
-            next.min(duration)
-        } else {
-            next
-        };
-        self.anchor_us.store(next, Ordering::Relaxed);
+        let delta = delta.as_nanos().min(CLOCK_TIME_MASK as u128) as u64;
+        let _ = self
+            .clock_ns
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |clock| {
+                if clock & AUDIO_CLOCK != 0 {
+                    return None;
+                }
+                Some(clock.saturating_add(delta).min(CLOCK_TIME_MASK))
+            });
     }
 
     pub fn set_playing(&self, playing: bool) {
@@ -204,3 +234,78 @@ impl Sync {
 }
 
 pub type SharedSync = std::sync::Arc<Sync>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn changing_speed_preserves_position_and_scales_only_future_samples() {
+        let sync = Sync::new(48_000);
+        sync.add_played_samples(30 * 48_000 * 2);
+        assert_eq!(sync.position(), Duration::from_secs(30));
+        sync.set_speed(2.0);
+        assert_eq!(sync.position(), Duration::from_secs(30));
+        sync.add_played_samples(48_000 * 2);
+        assert_eq!(sync.position(), Duration::from_secs(32));
+        sync.set_speed(0.5);
+        assert_eq!(sync.position(), Duration::from_secs(32));
+        sync.add_played_samples(48_000 * 2);
+        assert_eq!(sync.position(), Duration::from_millis(32_500));
+    }
+
+    #[test]
+    fn audio_recovery_and_wall_time_never_advance_the_clock_together() {
+        let sync = Sync::new(48_000);
+        sync.add_played_samples(48_000 * 2);
+        sync.set_audio_clock_driven(false);
+        sync.advance(Duration::from_millis(100));
+        sync.add_played_samples(4_800 * 2);
+        assert_eq!(sync.played_samples(), 105_600);
+        assert_eq!(sync.position(), Duration::from_millis(1_100));
+        sync.set_audio_clock_driven(true);
+        sync.advance(Duration::from_millis(100));
+        sync.add_played_samples(4_800 * 2);
+        assert_eq!(sync.position(), Duration::from_millis(1_200));
+    }
+
+    #[test]
+    fn source_switches_and_speed_changes_preserve_audio_delay() {
+        let sync = Sync::new(48_000);
+        sync.reset_clock(Duration::from_secs(30));
+        sync.set_audio_delay(250);
+        sync.set_speed(2.0);
+        sync.set_audio_clock_driven(false);
+        assert_eq!(sync.position(), Duration::from_millis(29_750));
+        sync.set_audio_clock_driven(true);
+        sync.add_played_samples(4_800 * 2);
+        assert_eq!(sync.position(), Duration::from_millis(29_950));
+        sync.set_audio_delay(-250);
+        assert_eq!(sync.position(), Duration::from_millis(30_450));
+    }
+
+    #[test]
+    fn output_channel_counts_are_independent_between_clocks() {
+        for channels in [1, 2, 6] {
+            let sync = Sync::new(48_000);
+            sync.set_channels(channels);
+            let other = Sync::new(44_100);
+            other.set_channels(8);
+            sync.add_played_samples(48_000 * channels as u64);
+            assert_eq!(sync.position(), Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn seek_keeps_the_selected_source_and_caps_the_visible_position() {
+        let sync = Sync::new(48_000);
+        sync.set_duration(Duration::from_secs(10));
+        sync.set_audio_clock_driven(false);
+        sync.reset_clock(Duration::from_secs(9));
+        sync.advance(Duration::from_secs(2));
+        assert!(!sync.is_audio_clock_driven());
+        assert_eq!(sync.position(), Duration::from_secs(10));
+        sync.reset_clock(Duration::from_secs(2));
+        assert_eq!(sync.position(), Duration::from_secs(2));
+    }
+}

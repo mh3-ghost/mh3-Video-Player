@@ -7,7 +7,7 @@
 //! too. The only `Mutex` left is the `Arc<Sync>` holder, which is written once
 //! per file and read lock-free on the hot path via a clone-free fast path.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -20,13 +20,17 @@ use crate::player::sync::Sync;
 /// Shared buffer between the decoder thread and the audio callback.
 pub struct AudioBuffer {
     ring: Ring,
-    /// Set while the decoder is feeding the ring; a short queue means starve.
+    /// Set once the decoder has fed everything it has.
     eof: AtomicBool,
+    /// Set while playback is paused. The callback emits silence and leaves the
+    /// ring alone, so resuming is instant instead of waiting for a refill.
+    paused: AtomicBool,
     /// Volume in thousandths (0..=1000) so it can live in an atomic.
     volume: AtomicU32,
     muted: AtomicBool,
-    /// Playback clock: samples actually consumed by the device.
-    played_samples: AtomicU64,
+    /// Output format, needed to turn a byte budget into a sample count.
+    sample_rate: u32,
+    channels: u16,
     /// Sync clock to update with played samples (for A/V sync).
     sync: Mutex<Option<Arc<Sync>>>,
 }
@@ -37,11 +41,13 @@ impl AudioBuffer {
     pub fn with_rate(rate: u32, channels: u16) -> Arc<Self> {
         let capacity = rate as usize * channels.max(1) as usize * 2;
         Arc::new(Self {
-            ring: Ring::new(capacity),
+            ring: Ring::new_aligned(capacity, channels.max(1) as usize),
             eof: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             volume: AtomicU32::new(800),
             muted: AtomicBool::new(false),
-            played_samples: AtomicU64::new(0),
+            sample_rate: rate,
+            channels: channels.max(1),
             sync: Mutex::new(None),
         })
     }
@@ -50,13 +56,26 @@ impl AudioBuffer {
         *self.sync.lock().unwrap() = Some(sync);
     }
 
+    /// Exclude a device read while replacing queued audio and its clock epoch.
+    pub fn with_clock_update<T>(&self, update: impl FnOnce() -> T) -> T {
+        let _guard = self.sync.lock().unwrap();
+        update()
+    }
+
+    /// Called by the decoder under `with_clock_update`, never by the callback.
+    pub fn take_pending(&self) -> Vec<f32> {
+        let mut samples = vec![0.0; self.buffered()];
+        let copied = self.ring.pop_into(&mut samples);
+        samples.truncate(copied);
+        samples
+    }
+
     pub fn push(&self, samples: &[f32]) {
         self.ring.push(samples);
     }
 
     pub fn clear(&self) {
         self.ring.clear();
-        self.played_samples.store(0, Ordering::Relaxed);
         self.eof.store(false, Ordering::Relaxed);
     }
 
@@ -64,10 +83,35 @@ impl AudioBuffer {
         self.eof.store(value, Ordering::Relaxed);
     }
 
+    /// True once the decoder has run out of audio for this file. The UI uses
+    /// it to show "buffering" instead of "silent file" when the ring runs dry
+    /// before EOF.
+    #[allow(dead_code)]
+    pub fn at_eof(&self) -> bool {
+        self.eof.load(Ordering::Relaxed)
+    }
+
+    /// Stop (or resume) feeding the sound card without throwing the queued
+    /// samples away.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
+    }
+
     /// Samples waiting in the ring (interleaved, so divide by channels for
     /// frames).
     pub fn buffered(&self) -> usize {
         self.ring.len()
+    }
+
+    /// How many interleaved samples are worth keeping queued: 300 ms, which is
+    /// long enough to ride out a decode hiccup and short enough that a seek
+    /// does not replay stale audio.
+    pub fn target_samples(&self) -> usize {
+        self.sample_rate as usize * self.channels as usize * 300 / 1000
     }
 
     pub fn set_volume(&self, volume: f32) {
@@ -87,10 +131,22 @@ impl AudioBuffer {
         self.muted.load(Ordering::Relaxed)
     }
 
-    /// Fill `out` from the ring. Silence when empty.
+    /// Fill `out` from the ring. Silence when empty or paused.
     ///
     /// Runs on the realtime audio thread: no locks, no allocation.
     fn fill(&self, out: &mut [f32]) {
+        // A rate change replaces the queue and clock together. Never consume
+        // old samples and then account for them using the new playback rate.
+        let Ok(guard) = self.sync.try_lock() else {
+            out.fill(0.0);
+            return;
+        };
+        // Paused: emit silence *without* consuming the ring, so the picture and
+        // the sound stop together and resuming picks the queue up where it was.
+        if self.is_paused() {
+            out.fill(0.0);
+            return;
+        }
         let gain = if self.is_muted() { 0.0 } else { self.volume() };
         let written = self.ring.pop_into(out);
         if gain != 1.0 {
@@ -98,15 +154,8 @@ impl AudioBuffer {
                 *slot *= gain;
             }
         }
-        self.played_samples
-            .fetch_add(written as u64, Ordering::Relaxed);
-        // Update the sync clock with played samples for A/V sync. `try_lock`
-        // keeps a seek (which holds the lock briefly) from ever blocking the
-        // audio thread; a missed update is picked up on the next callback.
-        if let Ok(guard) = self.sync.try_lock() {
-            if let Some(sync) = guard.as_ref() {
-                sync.add_played_samples(written as u64);
-            }
+        if let Some(sync) = guard.as_ref() {
+            sync.add_played_samples(written as u64);
         }
     }
 }
@@ -207,5 +256,42 @@ impl AudioOutput {
             sample_rate,
             channels,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn clock_update_does_not_consume_samples_or_block_the_callback() {
+        let buffer = AudioBuffer::with_rate(48_000, 2);
+        let sync = Arc::new(Sync::new(48_000));
+        buffer.set_sync(sync.clone());
+        buffer.set_volume(1.0);
+        buffer.push(&[0.25; 960]);
+        let mut out = [1.0; 960];
+        buffer.with_clock_update(|| buffer.fill(&mut out));
+        assert_eq!(out, [0.0; 960]);
+        assert_eq!(buffer.buffered(), 960);
+        assert_eq!(sync.position(), Duration::ZERO);
+        buffer.fill(&mut out);
+        assert_eq!(out, [0.25; 960]);
+        assert_eq!(sync.position(), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn paused_callback_preserves_samples_and_position() {
+        let buffer = AudioBuffer::with_rate(48_000, 2);
+        let sync = Arc::new(Sync::new(48_000));
+        buffer.set_sync(sync.clone());
+        buffer.push(&[0.25; 960]);
+        buffer.set_paused(true);
+        let mut out = [1.0; 960];
+        buffer.fill(&mut out);
+        assert_eq!(out, [0.0; 960]);
+        assert_eq!(buffer.buffered(), 960);
+        assert_eq!(sync.position(), Duration::ZERO);
     }
 }

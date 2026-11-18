@@ -98,6 +98,8 @@ pub struct ControlState<'a> {
     pub looping: bool,
     pub file_name: Option<&'a str>,
     pub audio: bool,
+    /// A-B loop window to shade on the timeline, when set.
+    pub ab_loop: Option<(std::time::Duration, std::time::Duration)>,
 }
 
 /// The bottom control bar: timeline + transport buttons.
@@ -105,6 +107,8 @@ pub struct ControlBar {
     hover_fraction: Option<f32>,
     /// Pointer position while scrubbing.
     scrub_fraction: Option<f32>,
+    /// Whether a timeline or volume interaction is currently held.
+    interacting: bool,
     /// When the last live scrub seek was issued; only used while paused.
     last_scrub_seek: Option<std::time::Instant>,
 }
@@ -119,8 +123,13 @@ impl ControlBar {
         Self {
             hover_fraction: None,
             scrub_fraction: None,
+            interacting: false,
             last_scrub_seek: None,
         }
+    }
+
+    pub fn is_interacting(&self) -> bool {
+        self.interacting
     }
 
     pub fn show(&mut self, ui: &mut Ui, state: &ControlState<'_>) -> Vec<ControlAction> {
@@ -140,6 +149,7 @@ impl ControlBar {
         // While the pointer is held down the bar follows the pointer: the
         // decoder is not touched until the drag is released.
         let dragging = response.dragged();
+        self.interacting = response.is_pointer_button_down_on();
         let pointer_frac = response
             .interact_pointer_pos()
             .map(|p| ((p.x - bar.min.x) / width).clamp(0.0, 1.0));
@@ -154,6 +164,33 @@ impl ControlBar {
 
         let painter = ui.painter();
         painter.rect_filled(bar, rounding, Color::ELEVATED.to_egui());
+        // A-B loop window: shade the repeated segment and mark its bounds, so
+        // the user can see what the loop covers at a glance.
+        if let Some((a, b)) = state.ab_loop {
+            let a_frac = (a.as_secs_f32() / duration_s).clamp(0.0, 1.0);
+            let b_frac = (b.as_secs_f32() / duration_s).clamp(0.0, 1.0);
+            let x0 = bar.min.x + width * a_frac;
+            let x1 = bar.min.x + width * b_frac;
+            if x1 > x0 {
+                let seg =
+                    egui::Rect::from_min_max(egui::pos2(x0, bar.min.y), egui::pos2(x1, bar.max.y));
+                painter.rect_filled(
+                    seg,
+                    egui::Rounding::same(0.0),
+                    egui::Color32::from_rgba_unmultiplied(88, 152, 255, 70),
+                );
+                // Tick marks at A and B.
+                for x in [x0, x1] {
+                    painter.line_segment(
+                        [
+                            egui::pos2(x, bar.min.y - 2.0),
+                            egui::pos2(x, bar.max.y + 2.0),
+                        ],
+                        egui::Stroke::new(1.5_f32, Color::ACCENT.to_egui()),
+                    );
+                }
+            }
+        }
         painter.rect_filled(
             egui::Rect::from_min_size(bar.min, Vec2::new(width * current, height)),
             rounding,
@@ -262,6 +299,7 @@ impl ControlBar {
                     .show_value(false)
                     .trailing_fill(true),
             );
+            self.interacting |= vol.is_pointer_button_down_on();
             if vol.changed() {
                 actions.push(ControlAction::Volume(volume));
             }
@@ -406,4 +444,35 @@ pub fn subtitle_overlay(
         Color32::from_rgba_unmultiplied(0, 0, 0, 165),
     );
     painter.galley(bg.center() - galley.size() * 0.5, galley, Color32::WHITE);
+}
+
+/// A short status message drawn in the top-left corner of the picture and
+/// faded out over `alpha` — instant feedback for volume, speed, subtitle and
+/// seek changes without moving the eyes to the status bar. `alpha` is 0..1;
+/// the caller drives it from a timer and simply skips drawing at 0.
+pub fn osd_overlay(painter: &egui::Painter, video: egui::Rect, text: &str, alpha: f32) {
+    if text.is_empty() || alpha <= 0.0 {
+        return;
+    }
+    let font = egui::FontId::proportional((video.height() * 0.028).clamp(14.0, 24.0));
+    let galley = painter.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE);
+    let pad = Vec2::new(12.0, 7.0);
+    let gap = 16.0;
+    let size = galley.size() + pad * 2.0;
+    let center = egui::pos2(
+        video.left() + gap + size.x * 0.5,
+        video.top() + gap + size.y * 0.5,
+    );
+    let bg = egui::Rect::from_center_size(center, size);
+    let a = alpha.clamp(0.0, 1.0);
+    painter.rect_filled(
+        bg,
+        egui::Rounding::same(6.0),
+        Color32::from_rgba_unmultiplied(10, 10, 14, (190.0 * a) as u8),
+    );
+    painter.galley(
+        bg.center() - galley.size() * 0.5,
+        galley,
+        Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * a) as u8),
+    );
 }

@@ -23,7 +23,11 @@ use ffmpeg_next::util::format::{Pixel, Sample};
 use ffmpeg_next::util::frame::{Audio as AudioFrame, Video as RawVideoFrame};
 use ffmpeg_next::{Packet, Rational};
 
-/// Target sample format handed to the audio device.
+/// Target sample format handed to the audio device when the device does not
+/// announce its own rate. `AUDIO_CHANNELS` is only the stereo fallback: the
+/// resampler is built for whatever channel count the device actually opened
+/// with, because feeding two channels into a mono or 5.1 stream plays at the
+/// wrong speed and scattered across the wrong speakers.
 pub const AUDIO_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u16 = 2;
 
@@ -79,6 +83,9 @@ pub struct SubtitleEvent {
 pub struct Chapter {
     pub title: String,
     pub start: Duration,
+    /// Kept for the chapters menu tooltip; the seek itself always jumps to
+    /// `start`, which is what every other player does.
+    #[allow(dead_code)]
     pub end: Duration,
 }
 
@@ -124,6 +131,15 @@ pub struct Media {
     sub_events: VecDeque<SubtitleEvent>,
     /// Rate the output device runs at; audio is resampled to this.
     audio_rate: u32,
+    /// Channel count the output device was opened with; the resampler produces
+    /// exactly this many channels so the ring's interleaved layout matches what
+    /// the callback reads.
+    audio_channels: u16,
+    /// Drop audio decoded from the keyframe before a successful seek target.
+    audio_discard_before: Option<Duration>,
+    /// During a paused video refresh retain only the first usable audio block.
+    audio_suppressed: bool,
+    held_audio: Option<DecodedAudio>,
     /// Playback rate, kept so a track switch rebuilds the resampler correctly.
     speed: f32,
 }
@@ -192,11 +208,16 @@ impl std::ops::DerefMut for Scaler {
 }
 
 impl Media {
-    /// Open `path`, resampling audio to `audio_rate` instead of the default
-    /// `AUDIO_RATE`. The output device dictates this: feeding 48 kHz samples
-    /// into a 44.1 kHz stream plays them too slowly and the picture drifts
-    /// with the clock.
-    pub fn open_with_audio(path: &str, audio_rate: u32) -> Result<(Self, MediaInfo)> {
+    /// Open `path`, resampling audio to `audio_rate` / `audio_channels` instead
+    /// of the defaults. The output device dictates both: feeding 48 kHz samples
+    /// into a 44.1 kHz stream plays them too slowly, and feeding two channels
+    /// into a mono or 5.1 device scatters them across the wrong speakers at the
+    /// wrong speed.
+    pub fn open_with_audio(
+        path: &str,
+        audio_rate: u32,
+        audio_channels: u16,
+    ) -> Result<(Self, MediaInfo)> {
         ffmpeg_next::init().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
 
         let input = ffmpeg_next::format::input(&Path::new(path))
@@ -268,7 +289,7 @@ impl Media {
         let audio_tracks = audio_track_list(&input);
         // The first track is the usual default; the UI offers the rest.
         let audio_track = 0usize;
-        let audio = build_audio_stream(&input, audio_track, audio_rate, 1.0)?;
+        let audio = build_audio_stream(&input, audio_track, audio_rate, audio_channels, 1.0)?;
         let audio_codec = audio
             .as_ref()
             .map(|stream| stream.codec.clone())
@@ -282,11 +303,7 @@ impl Media {
             .chapters()
             .map(|ch| {
                 let tb = ch.time_base();
-                let title = ch
-                    .metadata()
-                    .get("title")
-                    .unwrap_or_default()
-                    .to_string();
+                let title = ch.metadata().get("title").unwrap_or_default().to_string();
                 Chapter {
                     title,
                     start: ts_to_duration(ch.start(), tb),
@@ -326,6 +343,10 @@ impl Media {
                 subtitle: None,
                 sub_events: VecDeque::new(),
                 audio_rate,
+                audio_channels,
+                audio_discard_before: None,
+                audio_suppressed: false,
+                held_audio: None,
                 speed: 1.0,
             },
             info,
@@ -336,35 +357,60 @@ impl Media {
     /// scheduled against `Sync`); audio is retimed here by resampling to
     /// `out_rate / speed`, which changes both pitch and duration exactly the
     /// way a tape-speed change does.
-    pub fn set_speed(&mut self, speed: f32) -> Result<()> {
-        self.speed = speed.clamp(0.1, 4.0);
+    pub fn set_speed(&mut self, speed: f32, queued: &[f32]) -> Result<()> {
+        let speed = speed.clamp(0.1, 4.0);
         // Always derived from the device rate, so changing the speed twice does
         // not compound the resampling rate.
-        let target = resample_rate(self.audio_rate, self.speed);
+        let target = resample_rate(self.audio_rate, speed);
         let Some(a) = self.audio.as_mut() else {
+            self.speed = speed;
             return Ok(());
         };
-        if target == a.out_rate {
-            return Ok(());
+        if target != a.out_rate {
+            let resampler = ResampleContext::get(
+                a.src_format,
+                a.src_layout,
+                a.src_rate,
+                Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
+                out_layout(self.audio_channels),
+                target,
+            )
+            .map_err(|e| anyhow!("resampler (speed {speed}): {e}"))?;
+            a.resampler = resampler;
+            a.out_rate = target;
         }
-        a.resampler = ResampleContext::get(
-            a.src_format,
-            a.src_layout,
-            a.src_rate,
-            Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
-            ChannelLayout::STEREO,
-            target,
-        )
-        .map_err(|e| anyhow!("resampler (speed {speed}): {e}"))?;
-        a.out_rate = target;
-        // Anything already queued was resampled at the old rate.
+        let ratio = self.speed as f64 / speed as f64;
+        let channels = self.audio_channels.max(1) as usize;
+        for block in &mut self.ready_audio {
+            block.samples = retime_samples(&block.samples, channels, ratio);
+        }
+        // Device samples precede decoder lookahead. Split the retimed prefix
+        // into bounded short blocks so a very slow rate cannot multiply memory.
+        let max_frames = self.audio_rate as usize * 2;
+        let source_frames =
+            ((max_frames as f64 / ratio).floor() as usize).min(queued.len() / channels);
+        let pending = retime_samples(&queued[..source_frames * channels], channels, ratio);
+        let block_samples = 1024 * channels;
+        for samples in pending.chunks(block_samples).rev() {
+            self.ready_audio.push_front(DecodedAudio {
+                pts: None,
+                samples: samples.to_vec(),
+            });
+        }
+        self.speed = speed;
         Ok(())
     }
 
     /// Switch to the audio stream at `ordinal` (0-based among audio streams).
     /// Returns the new codec name, or `None` when the file has no audio.
     pub fn set_audio_track(&mut self, ordinal: usize) -> Result<Option<String>> {
-        self.audio = build_audio_stream(&self.input, ordinal, self.audio_rate, self.speed)?;
+        self.audio = build_audio_stream(
+            &self.input,
+            ordinal,
+            self.audio_rate,
+            self.audio_channels,
+            self.speed,
+        )?;
         if let Some(audio) = self.audio.as_mut() {
             audio.decoder.flush();
         }
@@ -375,6 +421,23 @@ impl Media {
     /// True when an audio stream is open.
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    pub fn set_audio_suppressed(&mut self, suppressed: bool) {
+        if suppressed && !self.audio_suppressed {
+            self.ready_audio.clear();
+            self.held_audio = None;
+        }
+        self.audio_suppressed = suppressed;
+    }
+
+    /// During paused video refresh, discard seek preroll and retain at most
+    /// the first usable block so interleaved audio cannot stall the video GOP.
+    pub fn discard_audio_before_video_refresh(&mut self, target: Duration) {
+        self.ready_audio.clear();
+        self.held_audio = None;
+        self.audio_discard_before = Some(target);
+        self.audio_suppressed = true;
     }
 
     /// Read cues from the subtitle stream at `ordinal`, or stop with `None`.
@@ -412,6 +475,7 @@ impl Media {
         }
         self.flush();
         self.eof = false;
+        self.audio_discard_before = Some(target);
         target
     }
 
@@ -426,6 +490,7 @@ impl Media {
         // Whatever we had already pulled out belongs to the old position.
         self.ready_video.clear();
         self.ready_audio.clear();
+        self.pending = None;
     }
 
     /// Read the next packet and push it into the matching decoder.
@@ -516,20 +581,29 @@ impl Media {
 
     /// Same for audio: keep the block queued and retry the packet later.
     fn push_audio_packet(&mut self, packet: &Packet) -> bool {
-        let Some(audio) = self.audio.as_mut() else {
+        if self.audio.is_none() {
             return false;
-        };
-        if audio.decoder.send_packet(packet).is_ok() {
+        }
+        if self
+            .audio
+            .as_mut()
+            .is_some_and(|audio| audio.decoder.send_packet(packet).is_ok())
+        {
             return true;
         }
         let mut attempts = 0;
         while self.ready_audio.len() < MAX_READY_AUDIO && attempts < MAX_MAKE_ROOM {
-            let Some(block) = decode_audio_block(audio) else {
+            let block = self.audio.as_mut().and_then(decode_audio_block);
+            let Some(block) = block else {
                 break;
             };
-            self.ready_audio.push_back(block);
+            self.queue_audio_block(block);
             attempts += 1;
-            if audio.decoder.send_packet(packet).is_ok() {
+            if self
+                .audio
+                .as_mut()
+                .is_some_and(|audio| audio.decoder.send_packet(packet).is_ok())
+            {
                 return true;
             }
         }
@@ -583,13 +657,22 @@ impl Media {
     /// Next block of decoded, resampled stereo `f32` samples.
     pub fn next_audio_block(&mut self) -> Option<DecodedAudio> {
         loop {
+            if !self.audio_suppressed {
+                if let Some(block) = self.held_audio.take() {
+                    return Some(block);
+                }
+            }
             if let Some(block) = self.ready_audio.pop_front() {
-                return Some(block);
+                return self.filter_audio_block(block);
             }
             // Without an audio stream there is nothing this can ever return.
             let block = decode_audio_block(self.audio.as_mut()?);
             if let Some(block) = block {
-                return Some(block);
+                if self.audio_suppressed {
+                    self.queue_audio_block(block);
+                    continue;
+                }
+                return self.filter_audio_block(block);
             }
 
             if self.eof {
@@ -606,6 +689,34 @@ impl Media {
             }
         }
     }
+
+    fn filter_audio_block(&mut self, block: DecodedAudio) -> Option<DecodedAudio> {
+        let block = keep_audio_after(&mut self.audio_discard_before, block)?;
+        if self.audio_suppressed {
+            if self.held_audio.is_none() {
+                self.held_audio = Some(block);
+            }
+            None
+        } else {
+            Some(block)
+        }
+    }
+
+    fn queue_audio_block(&mut self, block: DecodedAudio) {
+        if let Some(block) = self.filter_audio_block(block) {
+            self.ready_audio.push_back(block);
+        }
+    }
+}
+
+fn keep_audio_after(cutoff: &mut Option<Duration>, block: DecodedAudio) -> Option<DecodedAudio> {
+    if let Some(target) = *cutoff {
+        if block.pts.is_some_and(|pts| pts < target) {
+            return None;
+        }
+        *cutoff = None;
+    }
+    Some(block)
 }
 
 /// Audio streams in container order, with the metadata the UI shows.
@@ -640,11 +751,66 @@ fn resample_rate(device_rate: u32, speed: f32) -> u32 {
     ((device_rate as f64 / speed as f64).round() as u32).clamp(1000, 192_000)
 }
 
+fn retime_samples(samples: &[f32], channels: usize, ratio: f64) -> Vec<f32> {
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        return Vec::new();
+    }
+    let output_frames = ((frames as f64 * ratio).round() as usize).max(1);
+    let mut output = Vec::with_capacity(output_frames * channels);
+    for frame in 0..output_frames {
+        let source = (frame as f64 / ratio).min((frames - 1) as f64);
+        let first = source as usize;
+        let next = (first + 1).min(frames - 1);
+        let fraction = (source - first as f64) as f32;
+        for channel in 0..channels {
+            let a = samples[first * channels + channel];
+            let b = samples[next * channels + channel];
+            output.push(a + (b - a) * fraction);
+        }
+    }
+    output
+}
+
+#[cfg(test)]
+mod retiming_tests {
+    use super::retime_samples;
+
+    #[test]
+    fn retiming_preserves_channel_order_and_scales_duration() {
+        let samples = [0.0, 10.0, 1.0, 11.0, 2.0, 12.0, 3.0, 13.0];
+        assert_eq!(retime_samples(&samples, 2, 0.5), [0.0, 10.0, 2.0, 12.0]);
+        let doubled = retime_samples(&samples, 2, 2.0);
+        assert_eq!(doubled.len(), samples.len() * 2);
+        assert_eq!(&doubled[..4], &[0.0, 10.0, 0.5, 10.5]);
+        assert_eq!(&doubled[12..], &[3.0, 13.0, 3.0, 13.0]);
+    }
+
+    #[test]
+    fn retiming_empty_or_incomplete_interleaved_data_is_safe() {
+        assert!(retime_samples(&[], 2, 1.0).is_empty());
+        assert!(retime_samples(&[1.0], 2, 1.0).is_empty());
+    }
+}
+
+/// Channel layout for the resampler output: the device's channel count, not a
+/// hardcoded stereo. `ChannelLayout::default(n)` builds the standard layout for
+/// n channels; a device that refused to name its channels gets stereo.
+fn out_layout(channels: u16) -> ChannelLayout {
+    match channels {
+        1 => ChannelLayout::MONO,
+        2 => ChannelLayout::STEREO,
+        n if (3..=8).contains(&n) => ChannelLayout::default(n as i32),
+        _ => ChannelLayout::STEREO,
+    }
+}
+
 /// Build the decoder and resampler for one audio stream.
 fn build_audio_stream(
     input: &Input,
     ordinal: usize,
     device_rate: u32,
+    device_channels: u16,
     speed: f32,
 ) -> Result<Option<AudioStream>> {
     let mut streams = input
@@ -671,7 +837,7 @@ fn build_audio_stream(
         src_layout,
         src_rate,
         Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
-        ChannelLayout::STEREO,
+        out_layout(device_channels),
         out_rate,
     )
     .map_err(|e| anyhow!("resampler: {e}"))?;
@@ -979,10 +1145,11 @@ fn audio_frame_to_f32(frame: &AudioFrame) -> Vec<f32> {
     if samples == 0 {
         return Vec::new();
     }
-    // The resampler is configured for packed f32 stereo, so plane 0 holds
-    // interleaved samples.
+    // The resampler is configured for packed f32 in the device's channel
+    // count, so plane 0 holds interleaved samples.
+    let channels = frame.channels().max(1) as usize;
     let bytes = frame.data(0);
-    let usable = (samples * AUDIO_CHANNELS as usize * 4).min(bytes.len());
+    let usable = (samples * channels * 4).min(bytes.len());
     let mut out = Vec::with_capacity(usable / 4);
     let mut i = 0;
     while i + 4 <= usable {

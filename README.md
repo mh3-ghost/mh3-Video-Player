@@ -25,6 +25,13 @@ deflate stream inside saved PNGs)
   issued on release), ±5 s / ±10 s jumps, Home/End, frame-by-frame stepping,
   speed 0.25×–3× (video is retimed by the clock, audio by resampling), volume
   slider, mute, and single-file looping that restarts at the end.
+- **A-B loop** — set two points from the Playback menu (or the `A` / `B` keys)
+  and the segment between them repeats. The loop window is shaded on the timeline
+  and the repeat is driven by the decode thread, so it holds even while the UI is
+  busy. This is the tool for learning a passage or comparing two takes.
+- **On-screen display** — volume, mute, speed, seek, subtitle timing and picture
+  changes flash briefly in the top-left corner of the picture, so feedback is
+  visible without looking down at the status bar.
 - **Frame capture** — `P` writes the picture on screen next to the video as
   `<name>_frame_001.png`: a real PNG with per-row filtered scanlines, deflated
   through `miniz_oxide`. The container, CRC and filters are written in
@@ -80,6 +87,7 @@ cargo run --release -- "C:\path\to\video.mp4"
 | `[` / `]` | Slower / faster |
 | `.` / `,` | Next / previous frame (pauses) |
 | `L` | Loop the file |
+| `A` / `B` | Set the A-B loop start / end point |
 | `P` | Save the current frame as an image |
 | `V` | Subtitles on / off |
 | `Ctrl+↑` / `Ctrl+↓` | Move subtitles up / down |

@@ -114,6 +114,11 @@ pub struct App {
     /// Height of the bars drawn over the bottom of the picture, so subtitles
     /// can sit above them instead of behind them.
     bottom_inset: f32,
+    /// Same as `bottom_inset` but measured during the *previous* frame: the
+    /// bars are laid out after the video panel is drawn, so the picture and
+    /// the subtitle overlay read the height one frame behind. Converges on
+    /// the first repaint after any bar size change.
+    last_bottom_inset: f32,
     /// Extra lift for subtitles, as a fraction of the video height.
     subtitle_offset: f32,
     /// Subtitle timing offset in milliseconds (positive = show later).
@@ -154,6 +159,9 @@ pub struct App {
     interaction: Interaction,
     last_repaint: std::time::Instant,
     started: std::time::Instant,
+    /// Text for the on-screen display (volume, speed, ...) and when it was set.
+    osd_text: String,
+    osd_until: std::time::Instant,
 }
 
 impl App {
@@ -225,6 +233,7 @@ impl App {
             advanced_from: None,
             sub_source: None,
             bottom_inset: 0.0,
+            last_bottom_inset: 0.0,
             subtitle_offset,
             subtitle_delay_ms,
             subtitle_scale,
@@ -255,6 +264,8 @@ impl App {
             interaction: Interaction::default(),
             last_repaint: std::time::Instant::now(),
             started: std::time::Instant::now(),
+            osd_text: String::new(),
+            osd_until: std::time::Instant::now(),
         };
 
         // Restore the session: level, rate, looping, recents, window size.
@@ -326,6 +337,12 @@ impl App {
                     WindowEvent::DroppedFile(path) => self.open_dropped(path),
                     WindowEvent::KeyboardInput { event, .. } => {
                         if event.state == ElementState::Pressed {
+                            // While a text field (Open URL dialog) or the egui
+                            // UI owns the keyboard, shortcuts must not fire:
+                            // typing a path containing "p" would save a frame.
+                            if self.egui_ctx.wants_keyboard_input() {
+                                return;
+                            }
                             if let PhysicalKey::Code(code) = event.physical_key {
                                 self.on_key(code);
                             }
@@ -371,14 +388,23 @@ impl App {
         let sync = self.player.sync();
         match code {
             KeyCode::Space => self.player.toggle_play(),
-            KeyCode::ArrowRight => self.player.seek_relative(5.0),
-            KeyCode::ArrowLeft => self.player.seek_relative(-5.0),
+            KeyCode::ArrowRight => {
+                self.player.seek_relative(5.0);
+                let pos = self.player.sync().position();
+                self.flash(format!("Seek {}", format_time(pos)));
+            }
+            KeyCode::ArrowLeft => {
+                self.player.seek_relative(-5.0);
+                let pos = self.player.sync().position();
+                self.flash(format!("Seek {}", format_time(pos)));
+            }
             KeyCode::ArrowUp => {
                 if self.egui_ctx.input(|i| i.modifiers.ctrl) {
                     self.set_subtitle_offset(self.subtitle_offset + 0.03);
                 } else {
                     let v = (self.player.volume() + 0.05).clamp(0.0, 3.0);
                     self.player.set_volume(v);
+                    self.flash(volume_label(self.player.muted(), v));
                 }
             }
             KeyCode::ArrowDown => {
@@ -387,10 +413,16 @@ impl App {
                 } else {
                     let v = (self.player.volume() - 0.05).clamp(0.0, 3.0);
                     self.player.set_volume(v);
+                    self.flash(volume_label(self.player.muted(), v));
                 }
             }
-            KeyCode::KeyM => self.player.toggle_mute(),
+            KeyCode::KeyM => {
+                self.player.toggle_mute();
+                self.flash(volume_label(self.player.muted(), self.player.volume()));
+            }
             KeyCode::KeyL => self.toggle_loop(),
+            KeyCode::KeyA => self.set_ab_a(),
+            KeyCode::KeyB => self.set_ab_b(),
             KeyCode::KeyP => self.save_frame(),
             KeyCode::KeyV => self.toggle_subtitles(),
             KeyCode::KeyG => self.set_subtitle_delay(self.subtitle_delay_ms - 100),
@@ -409,10 +441,14 @@ impl App {
                     self.toggle_fullscreen();
                 }
             }
-            KeyCode::Home => self.player.seek(Duration::ZERO),
+            KeyCode::Home => {
+                self.player.seek(Duration::ZERO);
+                self.flash("Seek 00:00");
+            }
             KeyCode::End => {
                 let d = sync.duration();
                 self.player.seek(d);
+                self.flash(format!("Seek {}", format_time(d)));
             }
             KeyCode::KeyO if self.egui_ctx.input(|i| i.modifiers.ctrl) => self.pick_file(),
             KeyCode::KeyS => self.show_stats = !self.show_stats,
@@ -421,14 +457,22 @@ impl App {
         }
     }
 
+    /// Show a short on-screen message (volume, speed, ...) for a moment.
+    fn flash(&mut self, text: impl Into<String>) {
+        self.osd_text = text.into();
+        self.osd_until = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+    }
+
     fn toggle_fullscreen(&mut self) {
         let Some(window) = &self.window else { return };
         if self.interaction.fullscreen {
             window.set_fullscreen(None);
             self.interaction.fullscreen = false;
+            self.flash("Fullscreen off");
         } else {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
             self.interaction.fullscreen = true;
+            self.flash("Fullscreen");
         }
     }
 
@@ -442,8 +486,10 @@ impl App {
             .unwrap_or(3);
         let next = (index as i32 + direction).clamp(0, SPEEDS.len() as i32 - 1) as usize;
         if next != index {
-            self.player.set_speed(SPEEDS[next]);
-            self.settings.speed = SPEEDS[next];
+            let speed = SPEEDS[next];
+            self.player.set_speed(speed);
+            self.settings.speed = speed;
+            self.flash(format!("Speed {:.2}x", speed));
         }
     }
 
@@ -453,6 +499,14 @@ impl App {
             self.player.toggle_play();
         }
         self.player.step(frames);
+        self.flash(format!(
+            "Step {} frame(s)",
+            if frames > 0 {
+                format!("+{frames}")
+            } else {
+                format!("{frames}")
+            }
+        ));
     }
 
     fn toggle_loop(&mut self) {
@@ -465,6 +519,7 @@ impl App {
         } else {
             "Loop off".to_string()
         };
+        self.flash(if looping { "Loop on" } else { "Loop off" });
     }
 
     /// Save the picture currently on screen next to the video.
@@ -568,6 +623,7 @@ impl App {
     fn toggle_subtitles(&mut self) {
         if self.subtitles.is_empty() {
             self.status = "No subtitles loaded".to_string();
+            self.flash("No subtitles loaded");
             return;
         }
         self.subtitles.enabled = !self.subtitles.enabled;
@@ -576,6 +632,8 @@ impl App {
         } else {
             "Subtitles off".to_string()
         };
+        let message = self.status.clone();
+        self.flash(message);
     }
 
     /// Move subtitles up or down (0.0 = default, higher lifts them up).
@@ -584,6 +642,8 @@ impl App {
         self.settings.subtitle_offset = self.subtitle_offset;
         self.settings.save();
         self.status = format!("Subtitle position: {:.0}%", self.subtitle_offset * 100.0);
+        let message = self.status.clone();
+        self.flash(message);
     }
 
     /// Shift subtitle timing (positive = show later).
@@ -593,6 +653,8 @@ impl App {
         self.settings.save();
         let sign = if self.subtitle_delay_ms >= 0 { "+" } else { "" };
         self.status = format!("Subtitle delay: {sign}{} ms", self.subtitle_delay_ms);
+        let message = self.status.clone();
+        self.flash(message);
     }
 
     /// Scale subtitle text relative to the default size.
@@ -601,6 +663,8 @@ impl App {
         self.settings.subtitle_scale = self.subtitle_scale;
         self.settings.save();
         self.status = format!("Subtitle size: {:.0}%", self.subtitle_scale * 100.0);
+        let message = self.status.clone();
+        self.flash(message);
     }
 
     /// How the picture fits inside the window.
@@ -616,6 +680,7 @@ impl App {
                 VideoFit::Fill => "Fill",
             }
         );
+        self.flash(self.status.clone());
     }
 
     fn set_always_on_top(&mut self, on: bool) {
@@ -623,9 +688,17 @@ impl App {
         self.settings.always_on_top = on;
         self.settings.save();
         if let Some(w) = &self.window {
-            w.set_window_level(if on { WindowLevel::AlwaysOnTop } else { WindowLevel::Normal });
+            w.set_window_level(if on {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
         }
-        self.status = if on { "Always on top: on".into() } else { "Always on top: off".into() };
+        self.status = if on {
+            "Always on top: on".into()
+        } else {
+            "Always on top: off".into()
+        };
     }
 
     fn set_audio_delay(&mut self, delay_ms: i32) {
@@ -638,17 +711,30 @@ impl App {
     }
 
     fn set_ab_a(&mut self) {
-        self.ab_a = Some(self.player.sync().position());
-        self.status = "A-B: point A set".into();
+        let pos = self.player.sync().position();
+        self.ab_a = Some(pos);
+        // Keep the decode thread's window in sync the moment both points exist.
+        if let Some(b) = self.ab_b {
+            self.player.set_ab_loop(Some((pos.min(b), pos.max(b))));
+        }
+        self.status = format!("A-B: point A set ({})", format_time(pos));
+        self.flash(self.status.clone());
     }
     fn set_ab_b(&mut self) {
-        self.ab_b = Some(self.player.sync().position());
-        self.status = "A-B: point B set".into();
+        let pos = self.player.sync().position();
+        self.ab_b = Some(pos);
+        if let Some(a) = self.ab_a {
+            self.player.set_ab_loop(Some((a.min(pos), a.max(pos))));
+        }
+        self.status = format!("A-B: point B set ({})", format_time(pos));
+        self.flash(self.status.clone());
     }
     fn clear_ab(&mut self) {
         self.ab_a = None;
         self.ab_b = None;
+        self.player.set_ab_loop(None);
         self.status = "A-B loop cleared".into();
+        self.flash(self.status.clone());
     }
 
     fn add_bookmark(&mut self) {
@@ -664,13 +750,18 @@ impl App {
 
     fn open_url(&mut self) {
         let url = self.open_url_text.trim().to_string();
-        if url.is_empty() { return; }
+        if url.is_empty() {
+            return;
+        }
         self.show_open_url = false;
         self.open_path(PathBuf::from(url));
     }
 
     fn save_playlist(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Playlist", &["m3u"]).save_file() {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Playlist", &["m3u"])
+            .save_file()
+        {
             if let Ok(mut f) = std::fs::File::create(&path) {
                 use std::io::Write;
                 for p in &self.queue {
@@ -682,13 +773,24 @@ impl App {
     }
 
     fn load_playlist(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().add_filter("Playlist", &["m3u", "m3u8"]).pick_file() {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Playlist", &["m3u", "m3u8"])
+            .pick_file()
+        {
             if let Ok(content) = std::fs::read_to_string(&path) {
-                let files: Vec<PathBuf> = content.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !l.starts_with('#')).map(PathBuf::from).filter(|p| p.exists()).collect();
+                let files: Vec<PathBuf> = content
+                    .lines()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+                    .collect();
                 if !files.is_empty() {
                     self.queue = files;
                     self.queue_index = 0;
-                    if let Some(first) = self.queue.first().cloned() { self.load_path(first); }
+                    if let Some(first) = self.queue.first().cloned() {
+                        self.load_path(first);
+                    }
                     self.status = format!("Playlist: {} file(s)", self.queue.len());
                 }
             }
@@ -844,8 +946,10 @@ impl App {
                 // Resume from last position for this file.
                 self.ab_a = None;
                 self.ab_b = None;
+                self.player.set_ab_loop(None);
                 self.bookmarks.clear();
-                if self.settings.resume_path.as_ref() == Some(&path) && self.settings.resume_secs > 1.0
+                if self.settings.resume_path.as_ref() == Some(&path)
+                    && self.settings.resume_secs > 1.0
                 {
                     let pos = std::time::Duration::from_secs_f64(self.settings.resume_secs);
                     self.player.seek(pos);
@@ -866,16 +970,12 @@ impl App {
         for event in self.player.drain_subtitles() {
             self.subtitles.push_cue(event.start, event.end, event.text);
         }
-        // Rebuilt below from the bars that are actually drawn this frame.
-        self.bottom_inset = 0.0;
+        // Rebuilt below from the bars that are actually drawn this frame; the
+        // subtitle overlay uses `last_bottom_inset` (measured on the previous
+        // frame) because the bars have not been laid out yet at this point.
+        self.last_bottom_inset = std::mem::replace(&mut self.bottom_inset, 0.0);
         let sync = self.player.sync();
         let snapshot = sync.snapshot();
-        // A-B loop.
-        if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
-            if b > a && snapshot.position >= b {
-                self.player.seek(a);
-            }
-        }
         let info = self.player.info();
         let has_file = info.is_some();
         let playing = snapshot.playing;
@@ -996,28 +1096,53 @@ impl App {
                         }
                         ui.separator();
                         ui.menu_button("A-B loop", |ui| {
-                            if ui.button("Set point A").clicked() { self.set_ab_a(); ui.close_menu(); }
-                            if ui.button("Set point B").clicked() { self.set_ab_b(); ui.close_menu(); }
-                            if ui.button("Clear").clicked() { self.clear_ab(); ui.close_menu(); }
+                            if ui.button("Set point A").clicked() {
+                                self.set_ab_a();
+                                ui.close_menu();
+                            }
+                            if ui.button("Set point B").clicked() {
+                                self.set_ab_b();
+                                ui.close_menu();
+                            }
+                            if ui.button("Clear").clicked() {
+                                self.clear_ab();
+                                ui.close_menu();
+                            }
                             if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
                                 ui.label(format!("A {}  B {}", format_time(a), format_time(b)));
                             }
                         });
                         ui.menu_button("Audio delay", |ui| {
-                            if ui.button("-100 ms").clicked() { self.set_audio_delay(self.audio_delay_ms - 100); }
-                            if ui.button("+100 ms").clicked() { self.set_audio_delay(self.audio_delay_ms + 100); }
-                            if ui.button("Reset").clicked() { self.set_audio_delay(0); }
+                            if ui.button("-100 ms").clicked() {
+                                self.set_audio_delay(self.audio_delay_ms - 100);
+                            }
+                            if ui.button("+100 ms").clicked() {
+                                self.set_audio_delay(self.audio_delay_ms + 100);
+                            }
+                            if ui.button("Reset").clicked() {
+                                self.set_audio_delay(0);
+                            }
                             let sign = if self.audio_delay_ms >= 0 { "+" } else { "" };
                             ui.label(format!("{sign}{} ms", self.audio_delay_ms));
                         });
-                        if ui.button("Add bookmark").clicked() { self.add_bookmark(); ui.close_menu(); }
+                        if ui.button("Add bookmark").clicked() {
+                            self.add_bookmark();
+                            ui.close_menu();
+                        }
                         ui.checkbox(&mut self.show_bookmarks, "Bookmarks window");
                         if let Some(info) = info.as_ref() {
                             if !info.chapters.is_empty() {
                                 ui.menu_button("Chapters", |ui| {
                                     for (i, ch) in info.chapters.iter().enumerate() {
-                                        let t = if ch.title.is_empty() { format!("Chapter {}", i+1) } else { ch.title.clone() };
-                                        if ui.button(format!("{} - {}", format_time(ch.start), t)).clicked() {
+                                        let t = if ch.title.is_empty() {
+                                            format!("Chapter {}", i + 1)
+                                        } else {
+                                            ch.title.clone()
+                                        };
+                                        if ui
+                                            .button(format!("{} - {}", format_time(ch.start), t))
+                                            .clicked()
+                                        {
                                             self.player.seek(ch.start);
                                             ui.close_menu();
                                         }
@@ -1048,7 +1173,10 @@ impl App {
                             self.save_frame();
                         }
                         ui.separator();
-                        for (label, delta) in [("Back 10s   ?", -10.0), ("Forward 10s   ?", 10.0)] {
+                        for (label, delta) in [
+                            ("Back 10s   \u{2190}", -10.0),
+                            ("Forward 10s   \u{2192}", 10.0),
+                        ] {
                             if ui.button(label).clicked() {
                                 self.player.seek_relative(delta);
                                 ui.close_menu();
@@ -1227,21 +1355,86 @@ impl App {
                             }
                         });
                         ui.menu_button("Rotation / Flip", |ui| {
-                            if ui.button("Rotate 90°").clicked() { self.rotation = (self.rotation + 90) % 360; self.settings.rotation = self.rotation; self.settings.save(); }
-                            if ui.button("Rotate 180°").clicked() { self.rotation = (self.rotation + 180) % 360; self.settings.rotation = self.rotation; self.settings.save(); }
-                            if ui.button("Rotate 270°").clicked() { self.rotation = (self.rotation + 270) % 360; self.settings.rotation = self.rotation; self.settings.save(); }
+                            if ui.button("Rotate 90°").clicked() {
+                                self.rotation = (self.rotation + 90) % 360;
+                                self.settings.rotation = self.rotation;
+                                self.settings.save();
+                                self.flash(format!("Rotation {}°", self.rotation));
+                            }
+                            if ui.button("Rotate 180°").clicked() {
+                                self.rotation = (self.rotation + 180) % 360;
+                                self.settings.rotation = self.rotation;
+                                self.settings.save();
+                                self.flash(format!("Rotation {}°", self.rotation));
+                            }
+                            if ui.button("Rotate 270°").clicked() {
+                                self.rotation = (self.rotation + 270) % 360;
+                                self.settings.rotation = self.rotation;
+                                self.settings.save();
+                                self.flash(format!("Rotation {}°", self.rotation));
+                            }
                             ui.separator();
-                            if ui.checkbox(&mut self.flip_h, "Flip horizontal").changed() { self.settings.flip_h = self.flip_h; self.settings.save(); }
-                            if ui.checkbox(&mut self.flip_v, "Flip vertical").changed() { self.settings.flip_v = self.flip_v; self.settings.save(); }
-                            if ui.button("Reset").clicked() { self.rotation = 0; self.flip_h = false; self.flip_v = false; self.settings.rotation=0; self.settings.flip_h=false; self.settings.flip_v=false; self.settings.save(); }
+                            if ui.checkbox(&mut self.flip_h, "Flip horizontal").changed() {
+                                self.settings.flip_h = self.flip_h;
+                                self.settings.save();
+                                self.flash(if self.flip_h {
+                                    "Flip horizontal on"
+                                } else {
+                                    "Flip horizontal off"
+                                });
+                            }
+                            if ui.checkbox(&mut self.flip_v, "Flip vertical").changed() {
+                                self.settings.flip_v = self.flip_v;
+                                self.settings.save();
+                                self.flash(if self.flip_v {
+                                    "Flip vertical on"
+                                } else {
+                                    "Flip vertical off"
+                                });
+                            }
+                            if ui.button("Reset").clicked() {
+                                self.rotation = 0;
+                                self.flip_h = false;
+                                self.flip_v = false;
+                                self.settings.rotation = 0;
+                                self.settings.flip_h = false;
+                                self.settings.flip_v = false;
+                                self.settings.save();
+                                self.flash("Picture orientation reset");
+                            }
                         });
                         ui.menu_button("Adjustments", |ui| {
-                            ui.add(egui::Slider::new(&mut self.brightness, -0.5..=0.5).text("Brightness"));
-                            ui.add(egui::Slider::new(&mut self.contrast, 0.5..=2.0).text("Contrast"));
-                            ui.add(egui::Slider::new(&mut self.saturation, 0.0..=2.0).text("Saturation"));
-                            ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom"));
-                            if ui.button("Reset").clicked() { self.brightness=0.0; self.contrast=1.0; self.saturation=1.0; self.zoom=1.0; }
-                            self.settings.brightness=self.brightness; self.settings.contrast=self.contrast; self.settings.saturation=self.saturation; self.settings.zoom=self.zoom;
+                            let brightness = ui.add(
+                                egui::Slider::new(&mut self.brightness, -0.5..=0.5)
+                                    .text("Brightness"),
+                            );
+                            let contrast = ui.add(
+                                egui::Slider::new(&mut self.contrast, 0.5..=2.0).text("Contrast"),
+                            );
+                            let saturation = ui.add(
+                                egui::Slider::new(&mut self.saturation, 0.0..=2.0)
+                                    .text("Saturation"),
+                            );
+                            let zoom =
+                                ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom"));
+                            if brightness.changed()
+                                || contrast.changed()
+                                || saturation.changed()
+                                || zoom.changed()
+                            {
+                                self.flash("Picture adjustments updated");
+                            }
+                            if ui.button("Reset").clicked() {
+                                self.brightness = 0.0;
+                                self.contrast = 1.0;
+                                self.saturation = 1.0;
+                                self.zoom = 1.0;
+                                self.flash("Picture adjustments reset");
+                            }
+                            self.settings.brightness = self.brightness;
+                            self.settings.contrast = self.contrast;
+                            self.settings.saturation = self.saturation;
+                            self.settings.zoom = self.zoom;
                         });
                         ui.separator();
                         ui.checkbox(&mut self.show_stats, "Playback statistics   S");
@@ -1272,7 +1465,7 @@ impl App {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let mut picture_rect: Option<egui::Rect> = None;
-                                if let Some(tex) = self.texture.id() {
+                if let Some(tex) = self.texture.id() {
                     let (vw, vh) = self.texture.size();
                     if vw > 0 && vh > 0 {
                         let avail = rect.size();
@@ -1359,11 +1552,21 @@ impl App {
                     controls::subtitle_overlay(
                         ui.painter(),
                         video,
-                        self.bottom_inset,
+                        self.last_bottom_inset,
                         self.subtitle_offset,
                         self.subtitle_scale,
                         line,
                     );
+                }
+
+                // On-screen display (volume, speed, ...) fading out in the
+                // top-left corner over the picture.
+                if let Some(video) = picture_rect {
+                    let now = std::time::Instant::now();
+                    if now < self.osd_until && !self.osd_text.is_empty() {
+                        let left = (self.osd_until - now).as_millis() as f32 / 1200.0;
+                        controls::osd_overlay(ui.painter(), video, &self.osd_text, left);
+                    }
                 }
 
                 // Click on the picture toggles play/pause (single click).
@@ -1386,9 +1589,16 @@ impl App {
             });
 
         // ---- control bar ----
-        let controls_visible = !playing
-            || self.started.elapsed().as_secs_f64() < self.interaction.controls_until
-            || ctx.input(|i| i.pointer.has_pointer());
+        // Keep the bar present for any active control interaction. This is
+        // separate from pointer motion so a slow drag cannot hide its widget
+        // before the release frame is processed.
+        let controls_visible = controls_visible(
+            ctx,
+            playing,
+            self.started.elapsed().as_secs_f64(),
+            self.interaction.controls_until,
+            self.control_bar.is_interacting(),
+        );
 
         if controls_visible {
             let panel = egui::TopBottomPanel::bottom("controls")
@@ -1398,6 +1608,10 @@ impl App {
                         .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
                 )
                 .show(ctx, |ui| {
+                    if ui.rect_contains_pointer(ui.max_rect()) {
+                        self.interaction.controls_until =
+                            self.started.elapsed().as_secs_f64() + 2.5;
+                    }
                     let name = info
                         .as_ref()
                         .map(|i| file_name(std::path::Path::new(&i.path)))
@@ -1415,16 +1629,36 @@ impl App {
                         looping: sync.is_looping(),
                         file_name: if has_file { Some(&name) } else { None },
                         audio: info.as_ref().map(|i| i.has_audio).unwrap_or(false),
+                        ab_loop: match (self.ab_a, self.ab_b) {
+                            (Some(a), Some(b)) if a != b => Some((a.min(b), a.max(b))),
+                            _ => None,
+                        },
                     };
                     let actions = self.control_bar.show(ui, &state);
                     for action in actions {
                         match action {
                             ControlAction::Toggle => self.player.toggle_play(),
-                            ControlAction::SeekRelative(d) => self.player.seek_relative(d),
-                            ControlAction::SeekTo(t) => self.player.seek(t),
-                            ControlAction::Volume(v) => self.player.set_volume(v),
-                            ControlAction::ToggleMute => self.player.toggle_mute(),
-                            ControlAction::Speed(s) => self.player.set_speed(s),
+                            ControlAction::SeekRelative(d) => {
+                                self.player.seek_relative(d);
+                                let pos = self.player.sync().position();
+                                self.flash(format!("Seek {}", format_time(pos)));
+                            }
+                            ControlAction::SeekTo(t) => {
+                                self.player.seek(t);
+                                self.flash(format!("Seek {}", format_time(t)));
+                            }
+                            ControlAction::Volume(v) => {
+                                self.player.set_volume(v);
+                                self.flash(volume_label(self.player.muted(), v));
+                            }
+                            ControlAction::ToggleMute => {
+                                self.player.toggle_mute();
+                                self.flash(volume_label(self.player.muted(), self.player.volume()));
+                            }
+                            ControlAction::Speed(s) => {
+                                self.player.set_speed(s);
+                                self.flash(format!("Speed {:.2}x", s));
+                            }
                             ControlAction::ToggleLoop => self.toggle_loop(),
                             ControlAction::Fullscreen => self.toggle_fullscreen(),
                         }
@@ -1586,8 +1820,8 @@ impl App {
                 .show(ctx, |ui| {
                     let rows = [
                         ("Space", "Play / pause"),
-                        ("? / ?", "Seek 5 s"),
-                        ("? / ?", "Volume"),
+                        ("\u{2190} / \u{2192}", "Seek 5 s"),
+                        ("\u{2191} / \u{2193}", "Volume"),
                         ("M", "Mute"),
                         ("F11 / F", "Fullscreen"),
                         ("Home / End", "Start / end"),
@@ -1595,6 +1829,7 @@ impl App {
                         ("[ / ]", "Slower / faster"),
                         (". / ,", "Next / previous frame"),
                         ("L", "Loop"),
+                        ("A / B", "Set A-B loop start / end"),
                         ("P", "Save frame as image"),
                         ("V", "Subtitles on / off"),
                         ("Ctrl+↑ / Ctrl+↓", "Move subtitles up / down"),
@@ -1649,13 +1884,22 @@ impl App {
                     ui.label("Media URL:");
                     ui.text_edit_singleline(&mut self.open_url_text);
                     ui.horizontal(|ui| {
-                        if ui.button("Open").clicked() { do_open = true; }
-                        if ui.button("Cancel").clicked() { do_cancel = true; }
+                        if ui.button("Open").clicked() {
+                            do_open = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            do_cancel = true;
+                        }
                     });
                 });
             self.show_open_url = open;
-            if do_open { self.open_url(); }
-            if do_cancel { self.show_open_url = false; self.open_url_text.clear(); }
+            if do_open {
+                self.open_url();
+            }
+            if do_cancel {
+                self.show_open_url = false;
+                self.open_url_text.clear();
+            }
         }
 
         if self.show_bookmarks {
@@ -1695,24 +1939,34 @@ impl App {
                 .default_width(420.0)
                 .show(ctx, |ui| {
                     if let Some(info) = self.player.info() {
-                        egui::Grid::new("media_info_grid").num_columns(2).striped(true).show(ui, |ui| {
-                            let rows = vec![
-                                ("Path", info.path.clone()),
-                                ("Resolution", format!("{}x{}", info.width, info.height)),
-                                ("Duration", format_time(info.duration)),
-                                ("FPS", format!("{:.3}", info.frame_rate)),
-                                ("Video codec", info.video_codec.clone()),
-                                ("Audio codec", if info.audio_codec.is_empty() { "-".into() } else { info.audio_codec }),
-                                ("Audio tracks", info.audio_tracks.len().to_string()),
-                                ("Subtitle tracks", info.subtitle_tracks.len().to_string()),
-                                ("Chapters", info.chapters.len().to_string()),
-                            ];
-                            for (k, v) in rows {
-                                ui.label(k);
-                                ui.label(crate::utils::text::for_ui(&v));
-                                ui.end_row();
-                            }
-                        });
+                        egui::Grid::new("media_info_grid")
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                let rows = vec![
+                                    ("Path", info.path.clone()),
+                                    ("Resolution", format!("{}x{}", info.width, info.height)),
+                                    ("Duration", format_time(info.duration)),
+                                    ("FPS", format!("{:.3}", info.frame_rate)),
+                                    ("Video codec", info.video_codec.clone()),
+                                    (
+                                        "Audio codec",
+                                        if info.audio_codec.is_empty() {
+                                            "-".into()
+                                        } else {
+                                            info.audio_codec
+                                        },
+                                    ),
+                                    ("Audio tracks", info.audio_tracks.len().to_string()),
+                                    ("Subtitle tracks", info.subtitle_tracks.len().to_string()),
+                                    ("Chapters", info.chapters.len().to_string()),
+                                ];
+                                for (k, v) in rows {
+                                    ui.label(k);
+                                    ui.label(crate::utils::text::for_ui(&v));
+                                    ui.end_row();
+                                }
+                            });
                     } else {
                         ui.label("No file open.");
                     }
@@ -1874,6 +2128,31 @@ impl App {
     }
 }
 
+/// `volume_label` — what the OSD shows for the current level: "Muted" or a
+/// percentage. Volume is a 0..3 linear gain, so the display is relative to 1.0.
+fn volume_label(muted: bool, volume: f32) -> String {
+    if muted || volume <= 0.001 {
+        "Muted".to_string()
+    } else {
+        format!("Volume {:.0}%", volume * 100.0)
+    }
+}
+
+fn controls_visible(
+    ctx: &egui::Context,
+    playing: bool,
+    now: f64,
+    controls_until: f64,
+    control_interacting: bool,
+) -> bool {
+    !playing
+        || now < controls_until
+        || control_interacting
+        || ctx.dragged_id().is_some()
+        || ctx.drag_stopped_id().is_some()
+        || ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
+}
+
 /// egui's bundled fonts have no Arabic/Persian glyphs, so Persian subtitles
 /// would come out blank. Borrow an Arabic-capable font from Windows instead.
 fn install_subtitle_font(ctx: &egui::Context) {
@@ -2018,7 +2297,7 @@ fn draw_video_textured(
         rect.right_bottom(),
         rect.left_bottom(),
     ];
-    for (p, uvp) in corners.into_iter().zip(uvs.into_iter()) {
+    for (p, uvp) in std::iter::zip(corners, uvs) {
         mesh.vertices.push(egui::epaint::Vertex {
             pos: p,
             uv: uvp,
@@ -2031,13 +2310,19 @@ fn draw_video_textured(
 }
 
 fn adjust_frame_rgba(data: &mut [u8], brightness: f32, contrast: f32, saturation: f32) {
-    if brightness.abs() < 0.001 && (contrast - 1.0).abs() < 0.001 && (saturation - 1.0).abs() < 0.001 {
+    if brightness.abs() < 0.001
+        && (contrast - 1.0).abs() < 0.001
+        && (saturation - 1.0).abs() < 0.001
+    {
         return;
     }
-    for px in data.chunks_exact_mut(4) {
-        let mut r = px[0] as f32 / 255.0;
-        let mut g = px[1] as f32 / 255.0;
-        let mut b = px[2] as f32 / 255.0;
+    // `as_chunks_mut` keeps the pixel shape in the type: each iteration hands
+    // over exactly one RGBA quad, so there is no indexing by hand.
+    for px in data.as_chunks_mut::<4>().0 {
+        let [r8, g8, b8, _] = px;
+        let mut r = *r8 as f32 / 255.0;
+        let mut g = *g8 as f32 / 255.0;
+        let mut b = *b8 as f32 / 255.0;
         r = (r - 0.5) * contrast + 0.5 + brightness;
         g = (g - 0.5) * contrast + 0.5 + brightness;
         b = (b - 0.5) * contrast + 0.5 + brightness;
@@ -2045,8 +2330,129 @@ fn adjust_frame_rgba(data: &mut [u8], brightness: f32, contrast: f32, saturation
         r = gray + (r - gray) * saturation;
         g = gray + (g - gray) * saturation;
         b = gray + (b - gray) * saturation;
-        px[0] = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
-        px[1] = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
-        px[2] = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        *r8 = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        *g8 = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        *b8 = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{controls_visible, ControlAction, ControlBar, ControlState};
+
+    fn run_control_frame(
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+        controls_until: &mut f64,
+        bar: &mut ControlBar,
+        state: &ControlState<'_>,
+    ) -> (bool, Vec<ControlAction>) {
+        let mut visible = false;
+        let mut actions = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                visible = controls_visible(ctx, true, time, *controls_until, bar.is_interacting());
+                if visible {
+                    egui::TopBottomPanel::top("controls")
+                        .frame(egui::Frame::none())
+                        .show(ctx, |ui| {
+                            if ui.rect_contains_pointer(ui.max_rect()) {
+                                *controls_until = time + 2.5;
+                            }
+                            actions = bar.show(ui, state);
+                        });
+                }
+            },
+        );
+        (visible, actions)
+    }
+
+    #[test]
+    fn long_scrub_stays_visible_and_seeks_on_release() {
+        let ctx = egui::Context::default();
+        let mut bar = ControlBar::new();
+        let mut controls_until = 1.0;
+        let state = ControlState {
+            position: std::time::Duration::ZERO,
+            duration: std::time::Duration::from_secs(100),
+            playing: true,
+            volume: 1.0,
+            muted: false,
+            speed: 1.0,
+            looping: false,
+            file_name: None,
+            audio: true,
+            ab_loop: None,
+        };
+        run_control_frame(&ctx, 0.0, Vec::new(), &mut controls_until, &mut bar, &state);
+
+        let start = egui::pos2(100.0, 8.0);
+        run_control_frame(
+            &ctx,
+            0.1,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut controls_until,
+            &mut bar,
+            &state,
+        );
+        let (visible, _) = run_control_frame(
+            &ctx,
+            0.2,
+            vec![egui::Event::PointerMoved(egui::pos2(300.0, 100.0))],
+            &mut controls_until,
+            &mut bar,
+            &state,
+        );
+        assert!(visible);
+
+        let (visible, actions) = run_control_frame(
+            &ctx,
+            4.0,
+            vec![egui::Event::PointerButton {
+                pos: egui::pos2(300.0, 100.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut controls_until,
+            &mut bar,
+            &state,
+        );
+        assert!(visible);
+        assert!(ctx.drag_stopped_id().is_some());
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SeekTo(target)]
+                if *target == std::time::Duration::from_secs(75)
+        ));
+
+        let (visible, _) =
+            run_control_frame(&ctx, 4.1, Vec::new(), &mut controls_until, &mut bar, &state);
+        assert!(!visible);
+
+        let (visible, _) = run_control_frame(
+            &ctx,
+            4.2,
+            vec![egui::Event::PointerMoved(egui::pos2(301.0, 100.0))],
+            &mut controls_until,
+            &mut bar,
+            &state,
+        );
+        assert!(visible);
     }
 }
