@@ -62,7 +62,7 @@ exports `VCPKG_ROOT` for the build script, so:
 cargo build --release
 ```
 
-The output is `target/release/video-player.exe`. The FFmpeg DLLs
+The output is `target/release/mh3-video-player.exe`. The FFmpeg DLLs
 (`avcodec-*.dll`, `avformat-*.dll`, `avutil-*.dll`, `swresample-*.dll`,
 `swscale-*.dll`, `avfilter-*.dll`, `avdevice-*.dll`) are copied into
 `target/release/` by the `ffmpeg-sys-next` build script; keep them next to the exe
