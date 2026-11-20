@@ -59,9 +59,8 @@ deflate stream inside saved PNGs)
 FFmpeg is installed through **vcpkg** at `C:/vcpkg`. `.cargo/config.toml` already
 exports `VCPKG_ROOT` for the build script, so:
 
-- Install Rust stable with Cargo.
-- Install vcpkg and the FFmpeg dependency listed in `vcpkg.json`.
-- On Windows, keep the FFmpeg DLLs beside the EXE when distributing it.
+- Install Rust stable for the MSVC toolchain and LLVM (for `libclang`).
+- Install FFmpeg with `C:\vcpkg\vcpkg.exe install --classic ffmpeg:x64-windows`.
 
 ```
 cargo build --release
@@ -70,11 +69,9 @@ cargo build --release
 Run the automated checks locally with `cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, and `cargo test --locked`.
 
-The output is `target/release/mh3-video-player.exe`. The FFmpeg DLLs
-(`avcodec-*.dll`, `avformat-*.dll`, `avutil-*.dll`, `swresample-*.dll`,
-`swscale-*.dll`, `avfilter-*.dll`, `avdevice-*.dll`) are copied into
-`target/release/` by the `ffmpeg-sys-next` build script; keep them next to the exe
-if you move it.
+The output is `target/release/mh3-video-player.exe`. To launch the EXE directly
+or distribute it, place the DLLs from `C:/vcpkg/installed/x64-windows/bin`
+next to the executable. `cargo run` locates the build's DLLs automatically.
 
 For a distributable Windows package, use the `Release` GitHub Actions workflow
 by pushing a tag such as `v0.1.0`. It creates a ZIP containing the EXE, FFmpeg

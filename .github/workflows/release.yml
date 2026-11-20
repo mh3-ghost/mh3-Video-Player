@@ -11,6 +11,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+  VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg/installed
+  VCPKG_DEFAULT_TRIPLET: x64-windows
 
 jobs:
   package:
@@ -19,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install FFmpeg through vcpkg
         uses: lukka/run-vcpkg@v11
@@ -38,11 +40,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $package = Join-Path $env:RUNNER_TEMP 'mh3-video-player'
+          $native = Join-Path $env:VCPKG_INSTALLED_DIR $env:VCPKG_DEFAULT_TRIPLET
           New-Item -ItemType Directory -Path $package | Out-Null
           Copy-Item 'target/release/mh3-video-player.exe' $package
-          Copy-Item 'target/release/*.dll' $package
+          Copy-Item (Join-Path $native 'bin/*.dll') $package
           Copy-Item 'README.md', 'LICENSE' $package
-          Copy-Item (Join-Path $env:VCPKG_ROOT 'installed/x64-windows/share/ffmpeg/copyright') (Join-Path $package 'FFMPEG-LICENSES.txt')
+          Copy-Item (Join-Path $native 'share/ffmpeg/copyright') (Join-Path $package 'FFMPEG-LICENSES.txt')
           $archive = "mh3-video-player-$env:GITHUB_REF_NAME-windows-x64.zip"
           Compress-Archive -Path (Join-Path $package '*') -DestinationPath $archive
       - name: Publish GitHub release

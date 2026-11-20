@@ -142,20 +142,21 @@ impl Sync {
         self.played_samples.fetch_add(n, Ordering::Release);
     }
 
-    /// Source position, before applying the user-selected audio delay.
-    pub fn media_position(&self) -> Duration {
-        Duration::from_nanos(self.clock_ns.load(Ordering::Acquire) & CLOCK_TIME_MASK)
-    }
-
-    /// Current playback position.
-    pub fn position(&self) -> Duration {
-        let time = self.media_position();
+    /// Unclamped time for scheduling pictures, including frames past the
+    /// container's reported duration.
+    pub fn video_position(&self) -> Duration {
+        let time = Duration::from_nanos(self.clock_ns.load(Ordering::Acquire) & CLOCK_TIME_MASK);
         let delay = self.audio_delay_us();
-        let pos = if delay >= 0 {
+        if delay >= 0 {
             time.saturating_sub(Duration::from_micros(delay as u64))
         } else {
             time.saturating_add(Duration::from_micros(delay.unsigned_abs()))
-        };
+        }
+    }
+
+    /// Current playback position for the timeline and controls.
+    pub fn position(&self) -> Duration {
+        let pos = self.video_position();
         let duration = self.duration();
         if duration > Duration::ZERO {
             pos.min(duration)
@@ -304,6 +305,7 @@ mod tests {
         sync.reset_clock(Duration::from_secs(9));
         sync.advance(Duration::from_secs(2));
         assert!(!sync.is_audio_clock_driven());
+        assert_eq!(sync.video_position(), Duration::from_secs(11));
         assert_eq!(sync.position(), Duration::from_secs(10));
         sync.reset_clock(Duration::from_secs(2));
         assert_eq!(sync.position(), Duration::from_secs(2));

@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 
 use ffmpeg_next::codec::decoder::Audio as AudioDecoder;
 use ffmpeg_next::codec::decoder::Video as VideoDecoder;
-use ffmpeg_next::ffi::av_frame_get_buffer;
+use ffmpeg_next::ffi::{av_frame_get_buffer, swr_close, swr_convert_frame};
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::resampling::Context as ResampleContext;
@@ -23,13 +23,8 @@ use ffmpeg_next::util::format::{Pixel, Sample};
 use ffmpeg_next::util::frame::{Audio as AudioFrame, Video as RawVideoFrame};
 use ffmpeg_next::{Packet, Rational};
 
-/// Target sample format handed to the audio device when the device does not
-/// announce its own rate. `AUDIO_CHANNELS` is only the stereo fallback: the
-/// resampler is built for whatever channel count the device actually opened
-/// with, because feeding two channels into a mono or 5.1 stream plays at the
-/// wrong speed and scattered across the wrong speakers.
+/// Preferred output device sample rate.
 pub const AUDIO_RATE: u32 = 48_000;
-pub const AUDIO_CHANNELS: u16 = 2;
 
 /// One decoded picture, RGBA8, tightly packed (`width * height * 4` bytes).
 /// `pts` is `None` when the container gives the frame no timestamp at all,
@@ -129,12 +124,8 @@ pub struct Media {
     subtitle: Option<SubStream>,
     /// Cues pulled from that stream, waiting for the UI.
     sub_events: VecDeque<SubtitleEvent>,
-    /// Rate the output device runs at; audio is resampled to this.
-    audio_rate: u32,
-    /// Channel count the output device was opened with; the resampler produces
-    /// exactly this many channels so the ring's interleaved layout matches what
-    /// the callback reads.
-    audio_channels: u16,
+    /// Device rate and channel count. With no device the demuxer skips audio.
+    audio_output: Option<(u32, u16)>,
     /// Drop audio decoded from the keyframe before a successful seek target.
     audio_discard_before: Option<Duration>,
     /// During a paused video refresh retain only the first usable audio block.
@@ -177,13 +168,6 @@ struct AudioStream {
     decoder: AudioDecoder,
     time_base: Rational,
     resampler: ResampleContext,
-    /// Source format/rate/layout, kept so the resampler can be rebuilt when the
-    /// playback speed changes (it retimes by resampling to a different rate).
-    src_format: Sample,
-    src_layout: ChannelLayout,
-    src_rate: u32,
-    /// Rate the resampler currently outputs at.
-    out_rate: u32,
     codec: String,
 }
 
@@ -208,16 +192,8 @@ impl std::ops::DerefMut for Scaler {
 }
 
 impl Media {
-    /// Open `path`, resampling audio to `audio_rate` / `audio_channels` instead
-    /// of the defaults. The output device dictates both: feeding 48 kHz samples
-    /// into a 44.1 kHz stream plays them too slowly, and feeding two channels
-    /// into a mono or 5.1 device scatters them across the wrong speakers at the
-    /// wrong speed.
-    pub fn open_with_audio(
-        path: &str,
-        audio_rate: u32,
-        audio_channels: u16,
-    ) -> Result<(Self, MediaInfo)> {
+    /// Open `path`, optionally decoding audio for the output device's format.
+    pub fn open(path: &str, audio_output: Option<(u32, u16)>) -> Result<(Self, MediaInfo)> {
         ffmpeg_next::init().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
 
         let input = ffmpeg_next::format::input(&Path::new(path))
@@ -289,10 +265,15 @@ impl Media {
         let audio_tracks = audio_track_list(&input);
         // The first track is the usual default; the UI offers the rest.
         let audio_track = 0usize;
-        let audio = build_audio_stream(&input, audio_track, audio_rate, audio_channels, 1.0)?;
+        let audio = match audio_output {
+            Some((rate, channels)) => build_audio_stream(&input, audio_track, rate, channels, 1.0)?,
+            None => None,
+        };
+        let has_audio = !audio_tracks.is_empty();
         let audio_codec = audio
             .as_ref()
             .map(|stream| stream.codec.clone())
+            .or_else(|| audio_tracks.first().map(|track| track.codec.clone()))
             .unwrap_or_default();
 
         // ---- subtitles ----
@@ -312,7 +293,7 @@ impl Media {
             })
             .collect::<Vec<_>>();
 
-        if video.is_none() && audio.is_none() {
+        if video.is_none() && !has_audio {
             return Err(anyhow!("no decodable stream in {path}"));
         }
 
@@ -324,7 +305,7 @@ impl Media {
             frame_rate: vinfo.3,
             video_codec: vinfo.2,
             audio_codec,
-            has_audio: audio.is_some(),
+            has_audio,
             audio_tracks,
             audio_track,
             subtitle_tracks,
@@ -342,8 +323,7 @@ impl Media {
                 pending: None,
                 subtitle: None,
                 sub_events: VecDeque::new(),
-                audio_rate,
-                audio_channels,
+                audio_output,
                 audio_discard_before: None,
                 audio_suppressed: false,
                 held_audio: None,
@@ -361,32 +341,40 @@ impl Media {
         let speed = speed.clamp(0.1, 4.0);
         // Always derived from the device rate, so changing the speed twice does
         // not compound the resampling rate.
-        let target = resample_rate(self.audio_rate, speed);
-        let Some(a) = self.audio.as_mut() else {
+        let (Some(a), Some((rate, channels))) = (self.audio.as_mut(), self.audio_output) else {
             self.speed = speed;
             return Ok(());
         };
-        if target != a.out_rate {
+        let target = resample_rate(rate, speed);
+        let source = *a.resampler.input();
+        let output = *a.resampler.output();
+        if target != output.rate {
             let resampler = ResampleContext::get(
-                a.src_format,
-                a.src_layout,
-                a.src_rate,
-                Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
-                out_layout(self.audio_channels),
+                source.format,
+                source.channel_layout,
+                source.rate,
+                output.format,
+                output.channel_layout,
                 target,
             )
             .map_err(|e| anyhow!("resampler (speed {speed}): {e}"))?;
+            if !self.audio_suppressed && self.audio_discard_before.is_none() {
+                self.ready_audio
+                    .extend(resample_audio(&mut a.resampler, None, None));
+            }
             a.resampler = resampler;
-            a.out_rate = target;
         }
         let ratio = self.speed as f64 / speed as f64;
-        let channels = self.audio_channels.max(1) as usize;
+        let channels = channels.max(1) as usize;
+        if let Some(block) = self.held_audio.as_mut() {
+            block.samples = retime_samples(&block.samples, channels, ratio);
+        }
         for block in &mut self.ready_audio {
             block.samples = retime_samples(&block.samples, channels, ratio);
         }
         // Device samples precede decoder lookahead. Split the retimed prefix
         // into bounded short blocks so a very slow rate cannot multiply memory.
-        let max_frames = self.audio_rate as usize * 2;
+        let max_frames = rate as usize * 2;
         let source_frames =
             ((max_frames as f64 / ratio).floor() as usize).min(queued.len() / channels);
         let pending = retime_samples(&queued[..source_frames * channels], channels, ratio);
@@ -402,25 +390,26 @@ impl Media {
     }
 
     /// Switch to the audio stream at `ordinal` (0-based among audio streams).
-    /// Returns the new codec name, or `None` when the file has no audio.
+    /// Returns the new codec name, even when audio output is unavailable.
     pub fn set_audio_track(&mut self, ordinal: usize) -> Result<Option<String>> {
-        self.audio = build_audio_stream(
-            &self.input,
-            ordinal,
-            self.audio_rate,
-            self.audio_channels,
-            self.speed,
-        )?;
-        if let Some(audio) = self.audio.as_mut() {
-            audio.decoder.flush();
-        }
+        let Some((rate, channels)) = self.audio_output else {
+            return Ok(audio_streams(&self.input)
+                .nth(ordinal)
+                .map(|stream| stream.parameters().id().name().to_string()));
+        };
+        self.audio = build_audio_stream(&self.input, ordinal, rate, channels, self.speed)?;
         self.ready_audio.clear();
+        self.held_audio = None;
         Ok(self.audio.as_ref().map(|audio| audio.codec.clone()))
     }
 
     /// True when an audio stream is open.
     pub fn has_audio(&self) -> bool {
         self.audio.is_some()
+    }
+
+    pub fn has_video(&self) -> bool {
+        self.video.is_some()
     }
 
     pub fn set_audio_suppressed(&mut self, suppressed: bool) {
@@ -486,15 +475,18 @@ impl Media {
         }
         if let Some(a) = self.audio.as_mut() {
             a.decoder.flush();
+            // SAFETY: this resampler is exclusively owned by the decode thread.
+            // swr_convert_frame reinitializes it on the next conversion.
+            unsafe { swr_close(a.resampler.as_mut_ptr()) };
         }
         // Whatever we had already pulled out belongs to the old position.
         self.ready_video.clear();
         self.ready_audio.clear();
+        self.held_audio = None;
         self.pending = None;
     }
 
-    /// Read the next packet and push it into the matching decoder.
-    /// Returns `false` when the container is exhausted.
+    /// Read the next packet for an active decoder, or mark the container EOF.
     ///
     /// A decoder whose input queue is full answers `EAGAIN`, which is not an
     /// error: the packet is still good and must be retried, otherwise the
@@ -502,7 +494,7 @@ impl Media {
     /// until the next keyframe. To make room we take already decoded frames out
     /// of the decoder and keep them in `ready_video` / `ready_audio`; when even
     /// that is impossible the packet is parked in `pending` and retried later.
-    fn pump(&mut self) -> bool {
+    fn pump(&mut self) {
         loop {
             let packet = match self.pending.take() {
                 Some(packet) => packet,
@@ -515,7 +507,7 @@ impl Media {
                         // instead of spinning on a dead input.
                         Err(ffmpeg_next::Error::Eof) | Err(ffmpeg_next::Error::Exit) => {
                             self.eof = true;
-                            return false;
+                            return;
                         }
                         // A transient read error is not end-of-file; skipping
                         // the packet keeps playback alive where marking EOF
@@ -538,19 +530,17 @@ impl Media {
             }
 
             if self.video.as_ref().map(|v| v.index) == Some(idx) {
-                if self.push_video_packet(&packet) {
-                    return true;
+                if !self.push_video_packet(&packet) {
+                    self.pending = Some(packet);
                 }
-                self.pending = Some(packet);
-                return true;
+                return;
             }
 
             if self.audio.as_ref().map(|a| a.index) == Some(idx) {
-                if self.push_audio_packet(&packet) {
-                    return true;
+                if !self.push_audio_packet(&packet) {
+                    self.pending = Some(packet);
                 }
-                self.pending = Some(packet);
-                return true;
+                return;
             }
         }
     }
@@ -631,21 +621,18 @@ impl Media {
                 return Some(frame);
             }
             // Without a video stream there is nothing this can ever return.
-            let frame = decode_video_frame(self.video.as_mut()?);
-            if let Some(frame) = frame {
+            let video = self.video.as_mut()?;
+            if let Some(frame) = decode_video_frame(video) {
                 return Some(frame);
             }
 
             if self.eof {
-                return None;
+                // Either stream can reach demuxer EOF first. Drain this decoder
+                // regardless of which stream made that last read.
+                video.decoder.send_eof().ok()?;
+                return decode_video_frame(video);
             }
-            if !self.pump() {
-                // Container done: drain whatever the decoder still holds.
-                if let Some(v) = self.video.as_mut() {
-                    let _ = v.decoder.send_eof();
-                }
-                self.eof = true;
-            }
+            self.pump();
             // The decoder is full and there is no room to park another frame:
             // come back once the consumer has taken one.
             if self.blocked() {
@@ -654,7 +641,7 @@ impl Media {
         }
     }
 
-    /// Next block of decoded, resampled stereo `f32` samples.
+    /// Next block of decoded, packed `f32` samples.
     pub fn next_audio_block(&mut self) -> Option<DecodedAudio> {
         loop {
             if !self.audio_suppressed {
@@ -663,27 +650,32 @@ impl Media {
                 }
             }
             if let Some(block) = self.ready_audio.pop_front() {
-                return self.filter_audio_block(block);
+                if let Some(block) = self.filter_audio_block(block) {
+                    return Some(block);
+                }
+                continue;
             }
             // Without an audio stream there is nothing this can ever return.
-            let block = decode_audio_block(self.audio.as_mut()?);
-            if let Some(block) = block {
-                if self.audio_suppressed {
-                    self.queue_audio_block(block);
-                    continue;
+            let audio = self.audio.as_mut()?;
+            if let Some(block) = decode_audio_block(audio) {
+                if let Some(block) = self.filter_audio_block(block) {
+                    return Some(block);
                 }
-                return self.filter_audio_block(block);
+                continue;
             }
-
             if self.eof {
-                return None;
-            }
-            if !self.pump() {
-                if let Some(a) = self.audio.as_mut() {
-                    let _ = a.decoder.send_eof();
+                let block = if audio.decoder.send_eof().is_ok() {
+                    decode_audio_block(audio)
+                } else {
+                    None
+                };
+                let block = block.or_else(|| resample_audio(&mut audio.resampler, None, None))?;
+                if let Some(block) = self.filter_audio_block(block) {
+                    return Some(block);
                 }
-                self.eof = true;
+                continue;
             }
+            self.pump();
             if self.blocked() {
                 return None;
             }
@@ -721,20 +713,13 @@ fn keep_audio_after(cutoff: &mut Option<Duration>, block: DecodedAudio) -> Optio
 
 /// Audio streams in container order, with the metadata the UI shows.
 fn audio_track_list(input: &Input) -> Vec<AudioTrack> {
-    input
-        .streams()
-        .filter(|stream| stream.parameters().medium() == Type::Audio)
+    audio_streams(input)
         .enumerate()
         .map(|(ordinal, stream)| {
             let metadata = stream.metadata();
             let language = metadata.get("language").unwrap_or_default().to_string();
             let title = metadata.get("title").unwrap_or_default().to_string();
-            let codec = ffmpeg_next::codec::context::Context::from_parameters(stream.parameters())
-                .ok()
-                .and_then(|ctx| ctx.decoder().audio().ok())
-                .and_then(|decoder| ffmpeg_next::codec::decoder::find(decoder.id()))
-                .map(|codec| codec.name().to_string())
-                .unwrap_or_else(|| "audio".to_string());
+            let codec = stream.parameters().id().name().to_string();
             AudioTrack {
                 ordinal,
                 language,
@@ -745,10 +730,16 @@ fn audio_track_list(input: &Input) -> Vec<AudioTrack> {
         .collect()
 }
 
+fn audio_streams(input: &Input) -> impl Iterator<Item = ffmpeg_next::Stream<'_>> {
+    input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Audio)
+}
+
 /// Output rate the resampler must produce: audio is retimed by resampling, so a
-/// 2x rate means twice as many samples per media second.
+/// 2x rate means half as many samples per media second.
 fn resample_rate(device_rate: u32, speed: f32) -> u32 {
-    ((device_rate as f64 / speed as f64).round() as u32).clamp(1000, 192_000)
+    (device_rate as f64 / speed as f64).round().max(1.0) as u32
 }
 
 fn retime_samples(samples: &[f32], channels: usize, ratio: f64) -> Vec<f32> {
@@ -813,10 +804,7 @@ fn build_audio_stream(
     device_channels: u16,
     speed: f32,
 ) -> Result<Option<AudioStream>> {
-    let mut streams = input
-        .streams()
-        .filter(|stream| stream.parameters().medium() == Type::Audio);
-    let Some(stream) = streams.nth(ordinal) else {
+    let Some(stream) = audio_streams(input).nth(ordinal) else {
         return Ok(None);
     };
     let index = stream.index();
@@ -856,10 +844,6 @@ fn build_audio_stream(
         decoder,
         time_base,
         resampler,
-        src_format,
-        src_layout,
-        src_rate,
-        out_rate,
         codec,
     }))
 }
@@ -1024,11 +1008,15 @@ fn subtitle_text(payload: &[u8], kind: SubKind) -> Option<String> {
         .trim();
     let body = match kind {
         SubKind::Plain => raw,
-        // Standard ASS/SSA Dialogue events carry 9 comma-separated fields before
-        // the text; the text itself may contain commas.
         SubKind::Ass => {
-            let fields = raw.matches(',').count();
-            if fields >= 9 {
+            // Standalone Dialogue lines have a start-time field where Matroska
+            // packets have a layer number (or an empty layer for SSA).
+            if raw.starts_with("Dialogue:")
+                || raw
+                    .split(',')
+                    .nth(1)
+                    .is_some_and(|field| field.contains(':'))
+            {
                 raw.splitn(10, ',').nth(9).unwrap_or(raw)
             } else {
                 raw.splitn(9, ',').nth(8).unwrap_or(raw)
@@ -1116,20 +1104,48 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     })
 }
 
-/// Pull one decoded block out of `a`'s decoder and resample it to packed
-/// stereo `f32`. `None` means nothing is ready right now.
+/// Pull decoded audio until the resampler produces packed `f32` samples.
 fn decode_audio_block(a: &mut AudioStream) -> Option<DecodedAudio> {
     let mut raw = AudioFrame::empty();
-    if a.decoder.receive_frame(&mut raw).is_err() {
+    while a.decoder.receive_frame(&mut raw).is_ok() {
+        if raw.channel_layout().is_empty() {
+            raw.set_channel_layout(a.resampler.input().channel_layout);
+        }
+        // Taken before resampling: the timestamp belongs to the source frame.
+        let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), a.time_base));
+        if let Some(block) = resample_audio(&mut a.resampler, Some(&raw), pts) {
+            return Some(block);
+        }
+    }
+    None
+}
+
+fn resample_audio(
+    resampler: &mut ResampleContext,
+    input: Option<&AudioFrame>,
+    pts: Option<Duration>,
+) -> Option<DecodedAudio> {
+    if input.is_none() && resampler.delay().is_none() {
         return None;
     }
-    if raw.channel_layout().is_empty() {
-        raw.set_channel_layout(a.src_layout);
-    }
-    // Taken before resampling: the timestamp belongs to the source frame.
-    let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), a.time_base));
+    let output = *resampler.output();
     let mut out = AudioFrame::empty();
-    if a.resampler.run(&raw, &mut out).is_err() {
+    out.set_format(output.format);
+    out.set_channel_layout(output.channel_layout);
+    out.set_rate(output.rate);
+
+    // ffmpeg-next's run() preallocates only input.samples(). With an empty
+    // output frame, FFmpeg sizes the buffer for both the rate ratio and delay.
+    // SAFETY: the initialized layouts and frames are live throughout the call.
+    // A null input is FFmpeg's API for draining buffered samples at EOF.
+    let result = unsafe {
+        swr_convert_frame(
+            resampler.as_mut_ptr(),
+            out.as_mut_ptr(),
+            input.map_or(std::ptr::null(), |frame| frame.as_ptr()),
+        )
+    };
+    if result < 0 {
         return None;
     }
     let samples = audio_frame_to_f32(&out);
@@ -1177,11 +1193,39 @@ fn audio_frame_to_f32(frame: &AudioFrame) -> Vec<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    struct TestFile(PathBuf);
+
+    impl TestFile {
+        fn new(extension: &str) -> Self {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            Self(std::env::temp_dir().join(format!(
+                "mh3-video-player-{}-{time}.{extension}",
+                std::process::id()
+            )))
+        }
+
+        fn path_str(&self) -> &str {
+            self.0.to_str().expect("test fixture path must be UTF-8")
+        }
+    }
+
+    impl Drop for TestFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    const WAV_FRAMES: usize = 4_800;
 
     fn write_test_wav(path: &Path) {
         let sample_rate = 48_000u32;
         let channels = 2u16;
-        let frames = 4_800u32;
+        let frames = WAV_FRAMES as u32;
         let data_size = frames * channels as u32 * 2;
         let mut wav = Vec::with_capacity(44 + data_size as usize);
         wav.extend_from_slice(b"RIFF");
@@ -1206,32 +1250,110 @@ mod tests {
     }
 
     #[test]
-    fn opens_and_decodes_small_pcm_wav_smoke() {
-        fn exercise(path: &Path) -> Result<()> {
-            let (mut media, info) =
-                Media::open_with_audio(path.to_string_lossy().as_ref(), 48_000, 2)?;
+    fn resampling_keeps_all_pcm_samples_at_slow_and_fast_rates() -> Result<()> {
+        let file = TestFile::new("wav");
+        write_test_wav(&file.0);
+        for (device_rate, speed, expected) in [
+            (48_000, 1.0, WAV_FRAMES),
+            (48_000, 0.5, WAV_FRAMES * 2),
+            (48_000, 0.25, WAV_FRAMES * 4),
+            (96_000, 0.25, WAV_FRAMES * 8),
+            (48_000, 2.0, WAV_FRAMES / 2),
+        ] {
+            let (mut media, info) = Media::open(file.path_str(), Some((device_rate, 2)))?;
             assert!(info.has_audio);
             assert!(info.duration > Duration::ZERO);
-            let block = media
-                .next_audio_block()
-                .ok_or_else(|| anyhow!("decode WAV audio block"))?;
-            assert!(!block.samples.is_empty());
-            assert_eq!(block.samples.len() % 2, 0);
-            Ok(())
+            media.set_speed(speed, &[])?;
+            for _ in 0..2 {
+                let mut frames = 0;
+                while let Some(block) = media.next_audio_block() {
+                    assert_eq!(block.samples.len() % 2, 0);
+                    frames += block.samples.len() / 2;
+                    assert!(frames <= expected);
+                }
+                assert!(media.is_eof());
+                assert_eq!(frames, expected, "rate {device_rate}, speed {speed}");
+                media.seek(Duration::ZERO);
+            }
         }
+        Ok(())
+    }
 
-        let path = std::env::temp_dir().join(format!(
-            "mh3-video-player-smoke-{}-{}.wav",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        write_test_wav(&path);
-        let result = exercise(&path);
-        let _ = std::fs::remove_file(&path);
-        result.expect("PCM WAV decode smoke test");
+    #[test]
+    fn decodes_all_video_frames_when_no_audio_output_is_available() -> Result<()> {
+        use ffmpeg_next::{codec, encoder, format, packet};
+
+        const FPS: i64 = 25;
+        const FRAMES: i64 = 24;
+        const WIDTH: u32 = 16;
+        const HEIGHT: u32 = 16;
+        const RATE: i64 = 48_000;
+        const AUDIO_FRAMES: i64 = RATE / FPS;
+
+        ffmpeg_next::init()?;
+        let file = TestFile::new("nut");
+        let mut output = format::output(&file.0)?;
+        let video_codec = encoder::find(codec::Id::RAWVIDEO).expect("raw video encoder");
+        let video_base = Rational(1, FPS as i32);
+        let mut video = codec::Context::new_with_codec(video_codec)
+            .encoder()
+            .video()?;
+        video.set_format(Pixel::RGB24);
+        video.set_width(WIDTH);
+        video.set_height(HEIGHT);
+        video.set_time_base(video_base);
+        output
+            .add_stream_with(video.open()?.as_ref())?
+            .set_time_base(video_base);
+        let audio_codec = encoder::find(codec::Id::PCM_S16LE).expect("PCM audio encoder");
+        let audio_base = Rational(1, RATE as i32);
+        let mut audio = codec::Context::new_with_codec(audio_codec)
+            .encoder()
+            .audio()?;
+        audio.set_format(Sample::I16(ffmpeg_next::util::format::sample::Type::Packed));
+        audio.set_channel_layout(ChannelLayout::STEREO);
+        audio.set_rate(RATE as i32);
+        audio.set_time_base(audio_base);
+        output
+            .add_stream_with(audio.open()?.as_ref())?
+            .set_time_base(audio_base);
+        output.write_header()?;
+        let video_time_base = output.stream(0).unwrap().time_base();
+        let audio_time_base = output.stream(1).unwrap().time_base();
+        let rgb = vec![128; (WIDTH * HEIGHT * 3) as usize];
+        let pcm = vec![0; AUDIO_FRAMES as usize * 4];
+        for i in 0..FRAMES {
+            let mut video = Packet::copy(&rgb);
+            video.set_pts(Some(i));
+            video.set_dts(Some(i));
+            video.set_duration(1);
+            video.set_flags(packet::Flags::KEY);
+            video.rescale_ts(video_base, video_time_base);
+            video.write_interleaved(&mut output)?;
+
+            let mut audio = Packet::copy(&pcm);
+            audio.set_stream(1);
+            audio.set_pts(Some(i * AUDIO_FRAMES));
+            audio.set_dts(Some(i * AUDIO_FRAMES));
+            audio.set_duration(AUDIO_FRAMES);
+            audio.rescale_ts(audio_base, audio_time_base);
+            audio.write_interleaved(&mut output)?;
+        }
+        output.write_trailer()?;
+        drop(output);
+
+        let (mut media, info) = Media::open(file.path_str(), None)?;
+        assert!(info.has_audio);
+        assert!(!media.has_audio());
+        assert_eq!(media.set_audio_track(0)?.as_deref(), Some("pcm_s16le"));
+        for i in 0..FRAMES {
+            let frame = media.next_video_frame().expect("video frame");
+            assert_eq!(frame.pts, Some(Duration::from_millis((i * 40) as u64)));
+            assert_eq!(frame.data.len(), (WIDTH * HEIGHT * 4) as usize);
+        }
+        assert!(media.next_video_frame().is_none());
+        assert!(media.is_eof());
+        Ok(())
     }
 
     #[test]
@@ -1244,11 +1366,16 @@ mod tests {
 
     #[test]
     fn ass_packets_use_the_last_field_and_drop_overrides() {
-        let payload = b"0,0:00:00.00,0:00:05.00,Default,,0,0,0,,{\\an8}Hello, world\\Nsecond";
-        assert_eq!(
-            subtitle_text(payload, SubKind::Ass).as_deref(),
-            Some("Hello, world\nsecond")
-        );
+        let packets = [
+            b"0,0,Default,,0,0,0,,{\\an8}Hello, world\\Nsecond".as_slice(),
+            b"1,,Default,,0,0,0,,{\\an8}Hello, world\\Nsecond",
+        ];
+        for payload in packets {
+            assert_eq!(
+                subtitle_text(payload, SubKind::Ass).as_deref(),
+                Some("Hello, world\nsecond")
+            );
+        }
     }
 
     #[test]

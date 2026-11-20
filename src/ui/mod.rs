@@ -82,6 +82,63 @@ impl Gfx {
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
     }
+
+    fn present(
+        &mut self,
+        paint_jobs: &[egui::ClippedPrimitive],
+        pixels_per_point: f32,
+    ) -> Result<(), wgpu::SurfaceError> {
+        if self.size.0 == 0 || self.size.1 == 0 {
+            return Ok(());
+        }
+        let frame = self.surface.get_current_texture()?;
+        let view = frame
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.size.0, self.size.1],
+            pixels_per_point,
+        };
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("encoder"),
+            });
+        let cmd_buffers = self.egui_renderer.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            paint_jobs,
+            &screen_descriptor,
+        );
+
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.egui_renderer
+                .render(&mut rpass, paint_jobs, &screen_descriptor);
+        }
+
+        self.queue.submit(
+            cmd_buffers
+                .into_iter()
+                .chain(std::iter::once(encoder.finish())),
+        );
+        frame.present();
+        Ok(())
+    }
 }
 
 /// Keyboard/mouse interaction state for the video surface.
@@ -2031,100 +2088,40 @@ impl App {
             self.build_ui(ctx);
         });
         egui_state.handle_platform_output(&window, full_output.platform_output);
+        self.egui_state = Some(egui_state);
 
-        let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
-        let (surface_w, surface_h) = self.gfx.as_ref().map(|g| g.size).unwrap_or((1, 1));
-        let screen_descriptor = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [surface_w.max(1), surface_h.max(1)],
-            pixels_per_point: full_output.pixels_per_point,
-        };
-
-        // Upload any texture the UI requested (fonts, video, images).
-        if let Some(gfx) = self.gfx.as_mut() {
-            for (id, delta) in &full_output.textures_delta.set {
-                gfx.egui_renderer
-                    .update_texture(&gfx.device, &gfx.queue, *id, delta);
-            }
-        }
-
-        // `egui_state` was taken above; every early return must put it back or the
-        // next `render()` bails out at `take()` and the window freezes forever.
         let Some(gfx) = self.gfx.as_mut() else {
-            self.egui_state = Some(egui_state);
             return;
         };
-        if gfx.size.0 == 0 || gfx.size.1 == 0 {
-            self.egui_state = Some(egui_state);
-            return;
+        let pixels_per_point = full_output.pixels_per_point;
+        let paint_jobs = egui_ctx.tessellate(full_output.shapes, pixels_per_point);
+        // Keep texture updates even if the surface is temporarily unavailable.
+        for (id, delta) in full_output.textures_delta.set {
+            gfx.egui_renderer
+                .update_texture(&gfx.device, &gfx.queue, id, &delta);
+        }
+        let result = gfx.present(&paint_jobs, pixels_per_point);
+        // A frame may still refer to these textures, so free them after drawing.
+        for id in full_output.textures_delta.free {
+            gfx.egui_renderer.free_texture(&id);
         }
 
-        let frame = match gfx.surface.get_current_texture() {
-            Ok(f) => f,
+        match result {
+            Ok(()) => {}
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
                 // The window size can change while the surface is out of date
                 // (e.g. maximize/restore), so reconfigure from the actual size.
                 let size = window.inner_size();
                 gfx.resize(size.width, size.height);
                 window.request_redraw();
-                self.egui_state = Some(egui_state);
-                return;
             }
             Err(wgpu::SurfaceError::Timeout) => {
                 window.request_redraw();
-                self.egui_state = Some(egui_state);
-                return;
             }
             Err(wgpu::SurfaceError::OutOfMemory) => {
                 logger::error("wgpu: surface out of memory");
-                self.egui_state = Some(egui_state);
-                return;
             }
-        };
-        let view = frame
-            .texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let mut encoder = gfx
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("encoder"),
-            });
-
-        let cmd_buffers = gfx.egui_renderer.update_buffers(
-            &gfx.device,
-            &gfx.queue,
-            &mut encoder,
-            &paint_jobs,
-            &screen_descriptor,
-        );
-
-        {
-            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-            });
-            gfx.egui_renderer
-                .render(&mut rpass, &paint_jobs, &screen_descriptor);
         }
-
-        gfx.queue.submit(
-            cmd_buffers
-                .into_iter()
-                .chain(std::iter::once(encoder.finish())),
-        );
-        frame.present();
-
-        self.egui_state = Some(egui_state);
     }
 }
 

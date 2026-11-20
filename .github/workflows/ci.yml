@@ -25,6 +25,9 @@ jobs:
       # A real environment variable wins over .cargo/config.toml (force = false),
       # so the build script finds the vcpkg this job checks out.
       VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+      # vcpkg-rs looks under VCPKG_ROOT/installed even in manifest mode.
+      VCPKG_INSTALLED_DIR: ${{ github.workspace }}/vcpkg/installed
+      VCPKG_DEFAULT_TRIPLET: x64-windows
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

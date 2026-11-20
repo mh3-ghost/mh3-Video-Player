@@ -2,5 +2,6 @@
   "name": "mh3-video-player",
   "version": "0.1.0",
   "description": "Windows video player built with Rust (winit + wgpu + ffmpeg-next)",
+  "builtin-baseline": "29718cfec805208b4e2d80ed91e681143b488dd7",
   "dependencies": ["ffmpeg"]
 }
