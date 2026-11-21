@@ -62,14 +62,6 @@ impl AudioBuffer {
         update()
     }
 
-    /// Called by the decoder under `with_clock_update`, never by the callback.
-    pub fn take_pending(&self) -> Vec<f32> {
-        let mut samples = vec![0.0; self.buffered()];
-        let copied = self.ring.pop_into(&mut samples);
-        samples.truncate(copied);
-        samples
-    }
-
     pub fn push(&self, samples: &[f32]) {
         self.ring.push(samples);
     }

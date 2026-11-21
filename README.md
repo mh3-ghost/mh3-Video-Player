@@ -23,8 +23,9 @@ deflate stream inside saved PNGs)
 - **Transport** — play/pause, stop, seek by clicking or dragging the timeline
   (while paused the picture follows the scrubber; during playback the seek is
   issued on release), ±5 s / ±10 s jumps, Home/End, frame-by-frame stepping,
-  speed 0.25×–3× (video is retimed by the clock, audio by resampling), volume
-  slider, mute, and single-file looping that restarts at the end.
+  speed 0.25×–3× (video is retimed by the clock, audio by FFmpeg's `atempo`
+  filter, so speech keeps its pitch), volume slider, mute, and single-file
+  looping that restarts at the end.
 - **A-B loop** — set two points from the Playback menu (or the `A` / `B` keys)
   and the segment between them repeats. The loop window is shaded on the timeline
   and the repeat is driven by the decode thread, so it holds even while the UI is
@@ -36,11 +37,23 @@ deflate stream inside saved PNGs)
   `<name>_frame_001.png`: a real PNG with per-row filtered scanlines, deflated
   through `miniz_oxide`. The container, CRC and filters are written in
   `utils/screenshot.rs`, so no image codec stack is pulled in.
-- **Subtitles** — a `.srt` next to the video is picked up automatically (any
-  letter case), or load one by hand; `V` hides and shows it. Parsing is in
-  `utils/subtitle.rs`, drawing in `ui/controls.rs`. Persian/Arabic text is
-  reshaped into joined letter forms and reordered right-to-left in
-  `utils/text.rs`, because egui has no shaping or bidi pass of its own.
+- **Subtitles** — an `.srt`, `.ass`, `.ssa` or `.vtt` next to the video is
+  picked up automatically (any letter case), or load one by hand; `V` hides and
+  shows it. Parsing is in `utils/subtitle.rs`, drawing in `ui/controls.rs`.
+  Files are read as UTF-8 (with or without a BOM), UTF-16 with a BOM, or as
+  Windows-1256 when they are not valid UTF-8, so older Persian subtitle files
+  show correct letters. Persian/Arabic text is reshaped into joined letter
+  forms and reordered right-to-left in `utils/text.rs`, because egui has no
+  shaping or bidi pass of its own.
+- **Seek previews** — hovering or dragging the timeline shows a thumbnail of
+  the frame at that point plus its time. Previews decode on a separate thread
+  with its own decoder, are cached, and never disturb playback.
+- **Per-file resume and bookmarks** — every file remembers where you stopped
+  and its own bookmarks, so switching between several videos does not lose
+  them. Settings from older releases (a single resume point) are migrated.
+- **Hardware decoding** — the Windows build asks FFmpeg for D3D11VA and falls
+  back to software automatically when the GPU or codec cannot use it. Toggle it
+  in the View menu; the choice applies to the next file opened.
 - **Playlist** — open one file, or add several; `PageDown` / `PageUp` walk the
   list and the next file starts by itself when one ends (unless looping is on).
 - **Remembers the session** — volume, mute, rate, looping, window size, the
@@ -114,9 +127,12 @@ cargo run --release -- "C:\path\to\video.mp4"
 src/
   main.rs              entry point, winit event loop
   player/
-    decoder.rs         Media: demuxer + video/audio decoders + swscale/swresample
+    decoder.rs         Media: demuxer + video/audio decoders, swscale, swresample
+                       and the atempo filter that keeps pitch at other speeds
     engine.rs          Player: decode thread, commands, frame hand-off
     audio.rs           cpal output stream + ring buffer
+    hw.rs              D3D11VA device attach and GPU-to-memory frame download
+    preview.rs         background decoder for the timeline thumbnails
     sync.rs            playback clock (audio-sample based) and shared state
     video.rs           the GPU texture that video frames are uploaded into
   ui/

@@ -63,6 +63,8 @@ pub struct Player {
     muted: bool,
     /// The rate the user last asked for, re-applied to the next file.
     speed_setting: f32,
+    /// Prefer D3D11VA for the next file; the decoder falls back to software.
+    hardware_decoding: bool,
     playlist: Vec<PathBuf>,
     /// Wall-clock anchor used when the file has no audio track.
     last_tick: Instant,
@@ -97,6 +99,7 @@ impl Player {
             volume: 0.8,
             muted: false,
             speed_setting: 1.0,
+            hardware_decoding: true,
             playlist: Vec::new(),
             last_tick: Instant::now(),
             audio_clock_driven: false,
@@ -163,7 +166,11 @@ impl Player {
 
         // Resample to whatever the output device actually runs at.
         let audio_output = self.audio.as_ref().map(|a| (a.sample_rate, a.channels));
-        let (media, media_info) = Media::open(path.to_string_lossy().as_ref(), audio_output)?;
+        let (media, media_info) = Media::open(
+            path.to_string_lossy().as_ref(),
+            audio_output,
+            self.hardware_decoding,
+        )?;
         self.sync.set_duration(media_info.duration);
         // The decode thread reads the same info the UI does: the frame rate for
         // stepping and the audio-track list for the track menu.
@@ -264,6 +271,11 @@ impl Player {
     pub fn set_speed(&mut self, speed: f32) {
         self.speed_setting = speed;
         self.send(Command::SetSpeed(speed));
+    }
+
+    /// Prefer hardware decoding for files opened from now on.
+    pub fn set_hardware_decoding(&mut self, enabled: bool) {
+        self.hardware_decoding = enabled;
     }
 
     /// Step `frames` frames; negative steps backwards. Always ends up paused.
@@ -587,22 +599,25 @@ fn decode_loop(
                     let speed = speed.clamp(0.1, 4.0);
                     let result = if let Some(buffer) = audio.as_ref() {
                         buffer.with_clock_update(|| {
-                            let queued = buffer.take_pending();
-                            if let Err(error) = media.set_speed(speed, &queued) {
-                                buffer.push(&queued);
-                                return Err(error);
-                            }
+                            let position = sync.position();
+                            media.set_speed(speed)?;
+                            buffer.clear();
                             sync.set_speed(speed);
+                            sync.reset_clock(position);
                             Ok(())
                         })
                     } else {
-                        media.set_speed(speed, &[]).map(|()| sync.set_speed(speed))
+                        media.set_speed(speed).map(|()| sync.set_speed(speed))
                     };
                     if let Err(e) = result {
                         crate::utils::logger::warn(&format!("set_speed: {e}"));
                         continue;
                     }
-                    // Retimed lookahead may remain even after the demuxer EOF.
+                    if let Some(a) = audio.as_ref() {
+                        a.set_eof(false);
+                        a.set_paused(!playing);
+                    }
+                    // Retimed lookahead was reset with the old audio queue.
                     audio_eof = !media.has_audio();
                     wall_anchor = Instant::now();
                 }
@@ -989,6 +1004,7 @@ mod tests {
             volume: 0.8,
             muted: false,
             speed_setting: 1.0,
+            hardware_decoding: true,
             playlist: Vec::new(),
             last_tick: now,
             audio_clock_driven,

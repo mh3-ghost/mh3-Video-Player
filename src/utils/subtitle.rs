@@ -1,7 +1,4 @@
-//! External subtitles: SRT parsing and cue lookup.
-//!
-//! Only the text-track side of a subtitle is handled here (an external `.srt`
-//! next to the video, or one picked by hand). Rendering lives in the UI.
+//! External SRT, ASS/SSA and WebVTT text subtitles, with legacy Persian decoding.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -40,29 +37,35 @@ impl Subtitles {
         })
     }
 
-    /// `<video stem>.srt` next to the file, matched case-insensitively so a
-    /// `Movie.SRT` still pairs with `Movie.mkv`.
+    /// `<video stem>` next to the file, preferring SRT then ASS, SSA and WebVTT.
     pub fn sibling_for(video: &Path) -> Option<PathBuf> {
         let stem = video.file_stem()?.to_string_lossy().to_string();
         let dir = video.parent()?;
-        let direct = dir.join(format!("{stem}.srt"));
-        if direct.is_file() {
-            return Some(direct);
+        const FORMATS: [&str; 4] = ["srt", "ass", "ssa", "vtt"];
+        for extension in FORMATS {
+            let direct = dir.join(format!("{stem}.{extension}"));
+            if direct.is_file() {
+                return Some(direct);
+            }
         }
-        std::fs::read_dir(dir)
-            .ok()?
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|candidate| {
-                candidate
-                    .extension()
-                    .map(|e| e.eq_ignore_ascii_case("srt"))
-                    .unwrap_or(false)
-                    && candidate
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().eq_ignore_ascii_case(&stem))
-                        .unwrap_or(false)
-            })
+        for extension in FORMATS {
+            if let Some(path) = std::fs::read_dir(dir)
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|candidate| {
+                    candidate
+                        .extension()
+                        .is_some_and(|value| value.eq_ignore_ascii_case(extension))
+                        && candidate.file_stem().is_some_and(|value| {
+                            value.to_string_lossy().eq_ignore_ascii_case(&stem)
+                        })
+                })
+            {
+                return Some(path);
+            }
+        }
+        None
     }
 
     pub fn is_empty(&self) -> bool {
@@ -126,14 +129,44 @@ impl Default for Subtitles {
 }
 
 fn decode_text(bytes: &[u8]) -> String {
+    if let Some(bytes) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(bytes, u16::from_le_bytes);
+    }
+    if let Some(bytes) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(bytes, u16::from_be_bytes);
+    }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    String::from_utf8_lossy(bytes).into_owned()
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_owned(),
+        Err(_) => encoding_rs::WINDOWS_1256.decode(bytes).0.into_owned(),
+    }
+}
+
+/// Decode UTF-16 code units, dropping an odd trailing byte.
+fn decode_utf16(bytes: &[u8], to_unit: fn([u8; 2]) -> u16) -> String {
+    let (pairs, _) = bytes.as_chunks::<2>();
+    char::decode_utf16(pairs.iter().map(|pair| to_unit(*pair)))
+        .map(|ch| ch.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 fn parse(text: &str) -> Vec<Cue> {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized
+        .lines()
+        .any(|line| line.trim().eq_ignore_ascii_case("[Events]"))
+    {
+        return parse_ass(&normalized);
+    }
     let mut cues: Vec<Cue> = Vec::new();
     for block in normalized.split("\n\n") {
+        let heading = block.trim_start();
+        if heading.starts_with("NOTE")
+            || heading.starts_with("STYLE")
+            || heading.starts_with("REGION")
+        {
+            continue;
+        }
         let mut lines = block.lines().skip_while(|line| line.trim().is_empty());
 
         // The index line is optional, so a block is identified by its time line.
@@ -162,23 +195,110 @@ fn parse(text: &str) -> Vec<Cue> {
 /// `00:00:01,000 --> 00:00:03,500`; the millisecond separator may be a dot.
 fn parse_times(line: &str) -> Option<(Duration, Duration)> {
     let (from, to) = line.split_once("-->")?;
-    Some((parse_time(from)?, parse_time(to)?))
+    Some((
+        parse_time(from.trim())?,
+        parse_time(to.split_whitespace().next()?)?,
+    ))
 }
 
 fn parse_time(text: &str) -> Option<Duration> {
     let text = text.trim();
-    let (clock, millis) = match text.rsplit_once([',', '.']) {
+    let (clock, fraction) = match text.split_once(['.', ',']) {
         Some((clock, millis)) => (clock, millis),
         None => (text, "0"),
     };
-    let mut parts = clock.split(':');
-    let hours: u64 = parts.next()?.trim().parse().ok()?;
-    let minutes: u64 = parts.next()?.trim().parse().ok()?;
-    let seconds: u64 = parts.next()?.trim().parse().ok()?;
-    let millis: u64 = millis.trim().parse().ok()?;
-    Some(Duration::from_millis(
-        hours * 3_600_000 + minutes * 60_000 + seconds * 1_000 + millis,
-    ))
+    let mut parts = clock.trim().split(':').rev();
+    let seconds: u64 = parts.next()?.parse().ok()?;
+    let minutes: u64 = parts.next()?.parse().ok()?;
+    let hours: u64 = parts.next().map(str::parse).transpose().ok()?.unwrap_or(0);
+    if parts.next().is_some() || minutes > 59 || seconds > 59 {
+        return None;
+    }
+    let fraction = fraction.trim();
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) || fraction.len() > 9 {
+        return None;
+    }
+    let nanos: u32 = if fraction.is_empty() {
+        0
+    } else {
+        format!("{fraction:0<9}").parse().ok()?
+    };
+    Some(
+        Duration::from_secs(
+            hours
+                .checked_mul(3_600)?
+                .checked_add(minutes * 60 + seconds)?,
+        ) + Duration::from_nanos(nanos as u64),
+    )
+}
+
+fn parse_ass(text: &str) -> Vec<Cue> {
+    let mut events = false;
+    let mut format: Vec<String> = Vec::new();
+    let mut cues = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            events = line.eq_ignore_ascii_case("[Events]");
+            continue;
+        }
+        if !events {
+            continue;
+        }
+        let Some((kind, body)) = line.split_once(':') else {
+            continue;
+        };
+        if kind.eq_ignore_ascii_case("Format") {
+            format = body
+                .split(',')
+                .map(|field| field.trim().to_ascii_lowercase())
+                .collect();
+            continue;
+        }
+        if !kind.eq_ignore_ascii_case("Dialogue") {
+            continue;
+        }
+        let default = [
+            "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect",
+            "text",
+        ];
+        let fields: Vec<&str> = if format.is_empty() {
+            default.to_vec()
+        } else {
+            format.iter().map(String::as_str).collect()
+        };
+        let Some(start_index) = fields.iter().position(|name| *name == "start") else {
+            continue;
+        };
+        let Some(end_index) = fields.iter().position(|name| *name == "end") else {
+            continue;
+        };
+        let Some(text_index) = fields.iter().position(|name| *name == "text") else {
+            continue;
+        };
+        // Text is the final field in ASS/SSA; commas in it are literal text.
+        if text_index + 1 != fields.len() {
+            continue;
+        }
+        let values: Vec<&str> = body.trim().splitn(fields.len(), ',').collect();
+        let (Some(start), Some(end), Some(body)) = (
+            values.get(start_index).and_then(|value| parse_time(value)),
+            values.get(end_index).and_then(|value| parse_time(value)),
+            values.get(text_index),
+        ) else {
+            continue;
+        };
+        let text = clean_markup(
+            &body
+                .replace("\\N", "\n")
+                .replace("\\n", "\n")
+                .replace("\\h", " "),
+        );
+        if end > start && !text.is_empty() {
+            cues.push(Cue { start, end, text });
+        }
+    }
+    cues.sort_by_key(|cue| cue.start);
+    cues
 }
 
 /// Drop markup (`<i>`, `{\an8}`, …) so the raw text can be drawn as-is.
@@ -195,7 +315,12 @@ pub(crate) fn clean_markup(text: &str) -> String {
             _ => {}
         }
     }
-    out.trim().to_string()
+    out.trim()
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
 }
 
 #[cfg(test)]
@@ -254,5 +379,58 @@ mod tests {
             subtitles.text_at(Duration::from_millis(29_700), -800),
             Some("cue two")
         );
+    }
+
+    #[test]
+    fn decodes_utf8_bom_and_legacy_persian_windows_1256() {
+        let utf8 = decode_text(&[0xef, 0xbb, 0xbf, b'h', b'i']);
+        assert_eq!(utf8, "hi");
+
+        // The Arabic letter beh is 0xC8 in Windows-1256 and UTF-8 D8 A8.
+        let legacy = decode_text(&[0xc8]);
+        assert_eq!(legacy, "ب");
+    }
+
+    #[test]
+    fn decodes_bom_marked_utf16_and_recovers_astral_characters() {
+        let utf16 = decode_text(&[0xff, 0xfe, b'h', 0, 0x3d, 0xd8, 0x00, 0xde]);
+        assert_eq!(utf16, "h😀");
+    }
+
+    #[test]
+    fn parses_webvtt_timestamps_and_fractional_precision() {
+        assert_eq!(
+            super::parse_time("01:02.125"),
+            Some(Duration::from_millis(62_125))
+        );
+        assert_eq!(
+            super::parse_time("1:02:03.123456"),
+            Some(Duration::from_secs(3_723) + Duration::from_micros(123_456))
+        );
+        assert_eq!(super::parse_time("00:70.000"), None);
+    }
+
+    #[test]
+    fn webvtt_ignores_notes_and_cue_settings() {
+        let track = parse("WEBVTT\n\nNOTE ignored --> also ignored\n\ncue-id\n00:01.100 --> 00:03.250 align:start position:10%\n<c.green>سلام &amp; hello</c>\n");
+        assert_eq!(track.len(), 1);
+        assert_eq!(track[0].start, Duration::from_millis(1100));
+        assert_eq!(track[0].end, Duration::from_millis(3250));
+        assert_eq!(track[0].text, "سلام & hello");
+    }
+
+    #[test]
+    fn external_ass_and_ssa_follow_the_events_format_and_keep_commas() {
+        let cues = parse("[Script Info]\nScriptType: v4.00+\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,ignore\nDialogue: 0,0:00:01.25,0:00:04.50,Default,,0,0,0,,{\\an8}سلام, world\\Nnext\\hline\n");
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start, Duration::from_millis(1250));
+        assert_eq!(cues[0].end, Duration::from_millis(4500));
+        assert_eq!(cues[0].text, "سلام, world\nnext line");
+    }
+
+    #[test]
+    fn invalid_or_huge_timestamps_do_not_panic() {
+        assert_eq!(parse_time("18446744073709551615:00:00.00"), None);
+        assert_eq!(parse_time("00:00:10.invalid"), None);
     }
 }

@@ -122,10 +122,12 @@ impl Sync {
         }
         let rate = self.sample_rate.load(Ordering::Relaxed).max(1) as u128;
         let speed = self.speed.load(Ordering::Relaxed) as u128;
+        // The atempo filter emits fewer samples per media second as the rate
+        // rises, so played output samples are converted back to media time by
+        // multiplying by the rate. Applying it to the whole clock would scale
+        // history too, so only the newly consumed samples are converted.
         let delta = (n as u128 * 1_000_000_000 * speed / (rate * self.channels() as u128 * 1000))
             .min(CLOCK_TIME_MASK as u128) as u64;
-        // Scale only newly consumed samples. Historical playback time must not
-        // be multiplied again when the user changes the rate.
         let _ = self
             .clock_ns
             .try_update(Ordering::AcqRel, Ordering::Acquire, |clock| {
@@ -247,6 +249,8 @@ mod tests {
         assert_eq!(sync.position(), Duration::from_secs(30));
         sync.set_speed(2.0);
         assert_eq!(sync.position(), Duration::from_secs(30));
+        // At 2x the device plays half as many samples per media second, so one
+        // second of output advances the clock by two media seconds.
         sync.add_played_samples(48_000 * 2);
         assert_eq!(sync.position(), Duration::from_secs(32));
         sync.set_speed(0.5);

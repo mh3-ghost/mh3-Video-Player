@@ -12,6 +12,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowLevel};
 
 use crate::player::engine::Player;
+use crate::player::preview::PreviewManager;
 use crate::player::video::VideoTexture;
 use crate::utils::color::{self, Color};
 use crate::utils::format::{file_name, format_bytes, format_size, format_time};
@@ -188,6 +189,8 @@ pub struct App {
     always_on_top: bool,
     /// Audio timing offset in milliseconds (positive = audio later).
     audio_delay_ms: i32,
+    /// Prefer D3D11VA hardware decoding (falls back to software automatically).
+    hardware_decoding: bool,
     /// Picture adjustments.
     brightness: f32,
     contrast: f32,
@@ -206,6 +209,7 @@ pub struct App {
     open_url_text: String,
     texture: VideoTexture,
     control_bar: ControlBar,
+    previews: PreviewManager,
     status: String,
     show_about: bool,
     show_stats: bool,
@@ -216,6 +220,9 @@ pub struct App {
     interaction: Interaction,
     last_repaint: std::time::Instant,
     started: std::time::Instant,
+    last_history_save: std::time::Instant,
+    /// Position of the last periodic save, so a paused player stops writing.
+    last_history_position: Duration,
     /// Text for the on-screen display (volume, speed, ...) and when it was set.
     osd_text: String,
     osd_until: std::time::Instant,
@@ -264,6 +271,7 @@ impl App {
         );
         let recent = settings.recent.clone();
         let window_size = settings.window;
+        let hardware_decoding = settings.hardware_decoding;
         let egui_ctx = egui::Context::default();
         color::apply_theme(&egui_ctx);
         install_subtitle_font(&egui_ctx);
@@ -297,6 +305,7 @@ impl App {
             video_fit,
             always_on_top,
             audio_delay_ms,
+            hardware_decoding,
             brightness,
             contrast,
             saturation,
@@ -311,6 +320,7 @@ impl App {
             open_url_text: String::new(),
             texture: VideoTexture::new(),
             control_bar: ControlBar::new(),
+            previews: PreviewManager::new(),
             status: "Open a video file, or drop one onto the window".to_string(),
             show_about: false,
             show_stats: false,
@@ -321,6 +331,8 @@ impl App {
             interaction: Interaction::default(),
             last_repaint: std::time::Instant::now(),
             started: std::time::Instant::now(),
+            last_history_save: std::time::Instant::now(),
+            last_history_position: Duration::ZERO,
             osd_text: String::new(),
             osd_until: std::time::Instant::now(),
         };
@@ -331,6 +343,7 @@ impl App {
         app.player.set_speed(speed);
         app.player.sync().set_looping(looping);
         app.player.sync().set_audio_delay(audio_delay_ms);
+        app.player.set_hardware_decoding(hardware_decoding);
         app.player.set_recent(recent);
         if let Some(window) = app.window.as_ref() {
             window.set_window_level(if always_on_top {
@@ -668,7 +681,10 @@ impl App {
     }
 
     fn pick_subtitles(&mut self) {
-        let mut dialog = rfd::FileDialog::new().add_filter("Subtitles", &["srt"]);
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("SubRip (.srt)", &["srt"])
+            .add_filter("ASS/SSA (.ass, .ssa)", &["ass", "ssa"])
+            .add_filter("WebVTT (.vtt)", &["vtt"]);
         if let Some(dir) = self.settings.last_dir.clone().filter(|d| d.is_dir()) {
             dialog = dialog.set_directory(dir);
         }
@@ -796,9 +812,41 @@ impl App {
 
     fn add_bookmark(&mut self) {
         let pos = self.player.sync().position();
-        self.bookmarks.push(pos);
-        self.bookmarks.sort();
+        if !self.bookmarks.contains(&pos) {
+            self.bookmarks.push(pos);
+            self.bookmarks.sort();
+        }
         self.status = format!("Bookmark added at {}", format_time(pos));
+        self.save_current_playback_history();
+    }
+
+    fn clear_bookmarks(&mut self) {
+        self.bookmarks.clear();
+        self.save_current_playback_history();
+        self.status = "Bookmarks cleared for this file".to_owned();
+        self.flash(self.status.clone());
+    }
+
+    fn save_current_playback_history(&mut self) {
+        let Some(info) = self.player.info() else {
+            return;
+        };
+        let path = PathBuf::from(&info.path);
+        // A finished file starts over next time: storing the end position would
+        // reopen it at a point where nothing is left to play.
+        let mut position = self.player.sync().position();
+        if self.player.sync().ended()
+            || (!info.duration.is_zero() && position + Duration::from_secs(2) >= info.duration)
+        {
+            position = Duration::ZERO;
+        }
+        self.last_history_position = position;
+        self.settings
+            .set_playback_history(&path, position, &self.bookmarks);
+        self.settings.resume_path = Some(path);
+        self.settings.resume_secs = position.as_secs_f64();
+        self.settings.save();
+        self.last_history_save = std::time::Instant::now();
     }
 
     fn open_url_dialog(&mut self) {
@@ -946,6 +994,7 @@ impl App {
     }
 
     fn load_path(&mut self, path: PathBuf) {
+        self.save_current_playback_history();
         logger::info(&format!("opening {}", path.display()));
         match self.player.open(path.clone()) {
             Ok(()) => {
@@ -1004,14 +1053,33 @@ impl App {
                 self.ab_a = None;
                 self.ab_b = None;
                 self.player.set_ab_loop(None);
-                self.bookmarks.clear();
-                if self.settings.resume_path.as_ref() == Some(&path)
-                    && self.settings.resume_secs > 1.0
-                {
-                    let pos = std::time::Duration::from_secs_f64(self.settings.resume_secs);
+                let history = self.settings.playback_history_for(&path);
+                self.bookmarks = history
+                    .as_ref()
+                    .map(|entry| entry.bookmarks.clone())
+                    .unwrap_or_default();
+                let resume_position = history.map(|entry| entry.position).or_else(|| {
+                    (self.settings.resume_path.as_ref() == Some(&path)
+                        && self.settings.resume_secs.is_finite()
+                        && self.settings.resume_secs > 1.0)
+                        .then(|| std::time::Duration::from_secs_f64(self.settings.resume_secs))
+                });
+                let duration = self
+                    .player
+                    .info()
+                    .map(|info| info.duration)
+                    .unwrap_or_default();
+                // Skip the last two seconds: resuming there would show only the
+                // closing frames and immediately end the file again.
+                if let Some(pos) = resume_position.filter(|position| {
+                    *position > Duration::from_secs(1)
+                        && (duration.is_zero() || *position + Duration::from_secs(2) < duration)
+                }) {
                     self.player.seek(pos);
+                    logger::info(&format!("resumed at {}", format_time(pos)));
                     self.status = format!("{} (resumed)", self.status);
                 }
+                self.last_history_save = std::time::Instant::now();
             }
             Err(e) => {
                 logger::error(&format!("open failed: {e}"));
@@ -1037,12 +1105,29 @@ impl App {
         let has_file = info.is_some();
         let playing = snapshot.playing;
 
+        // Periodic checkpoint: only while something actually moves, so a paused
+        // player stops rewriting the settings file.
+        if has_file
+            && self.last_history_save.elapsed() >= Duration::from_secs(10)
+            && snapshot.position.abs_diff(self.last_history_position) >= Duration::from_secs(1)
+        {
+            self.save_current_playback_history();
+        }
+
         // Subtitle line for this position, owned so the closures below can still
         // borrow `self` mutably.
         let subtitle_line = self
             .subtitles
             .text_at(snapshot.position, self.subtitle_delay_ms)
             .map(|line| line.to_string());
+
+        let preview_time = self.control_bar.preview_position(snapshot.duration);
+        let preview_path = info.as_ref().map(|entry| entry.path.clone());
+        let preview_frame = match (preview_path, preview_time) {
+            (Some(path), Some(time)) => self.previews.frame_at(&path, time),
+            _ => None,
+        };
+        self.control_bar.set_preview(ctx, preview_frame);
 
         // Walk the playlist when a file ends. Looping one file is the decode
         // thread's job, so only advance when looping is off.
@@ -1397,6 +1482,25 @@ impl App {
                         let mut aot = self.always_on_top;
                         if ui.checkbox(&mut aot, "Always on top").changed() {
                             self.set_always_on_top(aot);
+                        }
+                        let mut hardware = self.hardware_decoding;
+                        if ui
+                            .checkbox(&mut hardware, "Hardware decoding (D3D11)")
+                            .on_hover_text(
+                                "Applies to the next file. Falls back to software when \
+                                 the GPU or codec is unsupported.",
+                            )
+                            .changed()
+                        {
+                            self.hardware_decoding = hardware;
+                            self.player.set_hardware_decoding(hardware);
+                            self.settings.hardware_decoding = hardware;
+                            self.settings.save();
+                            self.flash(if hardware {
+                                "Hardware decoding: on (next file)"
+                            } else {
+                                "Hardware decoding: off (next file)"
+                            });
                         }
                         ui.separator();
                         ui.menu_button("Video fit", |ui| {
@@ -1962,6 +2066,7 @@ impl App {
         if self.show_bookmarks {
             let mut open = self.show_bookmarks;
             let mut add = false;
+            let mut clear = false;
             let mut seek_to: Option<std::time::Duration> = None;
             let marks = self.bookmarks.clone();
             egui::Window::new("Bookmarks")
@@ -1979,11 +2084,17 @@ impl App {
                                 seek_to = Some(*b);
                             }
                         }
+                        if ui.button("Clear bookmarks for this file").clicked() {
+                            clear = true;
+                        }
                     }
                 });
             self.show_bookmarks = open;
             if add {
                 self.add_bookmark();
+            }
+            if clear {
+                self.clear_bookmarks();
             }
             if let Some(b) = seek_to {
                 self.player.seek(b);
@@ -2233,6 +2344,7 @@ impl Drop for App {
         self.settings.looping = self.player.sync().is_looping();
         self.settings.always_on_top = self.always_on_top;
         self.settings.audio_delay_ms = self.audio_delay_ms;
+        self.settings.hardware_decoding = self.hardware_decoding;
         self.settings.brightness = self.brightness;
         self.settings.contrast = self.contrast;
         self.settings.saturation = self.saturation;
@@ -2243,6 +2355,7 @@ impl Drop for App {
         if let Some(path) = self.player.info().map(|i| PathBuf::from(i.path)) {
             self.settings.resume_path = Some(path);
             self.settings.resume_secs = self.player.sync().position().as_secs_f64();
+            self.save_current_playback_history();
         }
         if !self.interaction.fullscreen {
             if let Some(window) = &self.window {

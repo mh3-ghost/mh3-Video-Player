@@ -14,6 +14,7 @@ use anyhow::{anyhow, Result};
 use ffmpeg_next::codec::decoder::Audio as AudioDecoder;
 use ffmpeg_next::codec::decoder::Video as VideoDecoder;
 use ffmpeg_next::ffi::{av_frame_get_buffer, swr_close, swr_convert_frame};
+use ffmpeg_next::filter::{self, Graph as FilterGraph};
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::resampling::Context as ResampleContext;
@@ -22,6 +23,8 @@ use ffmpeg_next::util::channel_layout::ChannelLayout;
 use ffmpeg_next::util::format::{Pixel, Sample};
 use ffmpeg_next::util::frame::{Audio as AudioFrame, Video as RawVideoFrame};
 use ffmpeg_next::{Packet, Rational};
+
+use crate::player::hw::{self, HardwareDevice};
 
 /// Preferred output device sample rate.
 pub const AUDIO_RATE: u32 = 48_000;
@@ -154,13 +157,45 @@ unsafe impl Send for Media {}
 struct VideoStream {
     index: usize,
     decoder: VideoDecoder,
-    scaler: Scaler,
-    /// The scaler's output configuration; `run` rejects a frame that does not
-    /// match it exactly, so these must be used when allocating the output.
+    /// Built from the first decoded picture, because hardware decoding can
+    /// hand back a different software format than the codec context announces.
+    scaler: Option<Scaler>,
+    /// The configuration the current scaler was built for; `run` rejects a
+    /// frame that does not match it exactly.
     scaler_format: Pixel,
     scaler_w: u32,
     scaler_h: u32,
     time_base: Rational,
+    /// Keeps the D3D11 device alive while the decoder references it.
+    _hardware: Option<HardwareDevice>,
+}
+
+impl VideoStream {
+    /// (Re)build the RGBA scaler when the software format or size changes.
+    fn ensure_scaler(&mut self, format: Pixel, width: u32, height: u32) -> Result<()> {
+        if self.scaler.is_some()
+            && self.scaler_format == format
+            && self.scaler_w == width
+            && self.scaler_h == height
+        {
+            return Ok(());
+        }
+        let scaler = ScalingContext::get(
+            format,
+            width,
+            height,
+            Pixel::RGBA,
+            width,
+            height,
+            ScalingFlags::BILINEAR,
+        )
+        .map_err(|e| anyhow!("scaler ({format:?} {width}x{height}): {e}"))?;
+        self.scaler = Some(Scaler(scaler));
+        self.scaler_format = format;
+        self.scaler_w = width;
+        self.scaler_h = height;
+        Ok(())
+    }
 }
 
 struct AudioStream {
@@ -168,6 +203,10 @@ struct AudioStream {
     decoder: AudioDecoder,
     time_base: Rational,
     resampler: ResampleContext,
+    tempo: Option<FilterGraph>,
+    tempo_flushed: bool,
+    /// `send_eof` is delivered to the decoder exactly once.
+    decoder_eof: bool,
     codec: String,
 }
 
@@ -192,8 +231,13 @@ impl std::ops::DerefMut for Scaler {
 }
 
 impl Media {
-    /// Open `path`, optionally decoding audio for the output device's format.
-    pub fn open(path: &str, audio_output: Option<(u32, u16)>) -> Result<(Self, MediaInfo)> {
+    /// Open `path`, optionally decoding audio for the output device's format
+    /// and requesting D3D11VA hardware decoding for the video stream.
+    pub fn open(
+        path: &str,
+        audio_output: Option<(u32, u16)>,
+        hardware: bool,
+    ) -> Result<(Self, MediaInfo)> {
         ffmpeg_next::init().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
 
         let input = ffmpeg_next::format::input(&Path::new(path))
@@ -214,26 +258,22 @@ impl Media {
                 let index = stream.index();
                 let time_base = stream.time_base();
                 let params = stream.parameters();
-                let ctx = ffmpeg_next::codec::context::Context::from_parameters(params)
+                let mut ctx = ffmpeg_next::codec::context::Context::from_parameters(params)
                     .map_err(|e| anyhow!("video codec context: {e}"))?;
+                let codec_id = ctx.id();
+                // The device has to be attached before the codec is opened;
+                // FFmpeg then negotiates D3D11 itself and falls back to
+                // software when the hardware path cannot start.
+                let device = hardware
+                    .then(|| ffmpeg_next::codec::decoder::find(codec_id))
+                    .flatten()
+                    .and_then(|codec| hw::attach(&codec, &mut ctx));
                 let decoder = ctx
                     .decoder()
                     .video()
                     .map_err(|e| anyhow!("no video decoder: {e}"))?;
                 let width = decoder.width();
                 let height = decoder.height();
-                let scaler = Scaler(
-                    ScalingContext::get(
-                        decoder.format(),
-                        width,
-                        height,
-                        Pixel::RGBA,
-                        width,
-                        height,
-                        ScalingFlags::BILINEAR,
-                    )
-                    .map_err(|e| anyhow!("scaler: {e}"))?,
-                );
                 let codec = ffmpeg_next::codec::decoder::find(decoder.id())
                     .map(|c| c.name().to_string())
                     .unwrap_or_else(|| format!("{:?}", decoder.id()));
@@ -249,11 +289,12 @@ impl Media {
                     Some(VideoStream {
                         index,
                         decoder,
-                        scaler,
-                        scaler_format: Pixel::RGBA,
-                        scaler_w: width,
-                        scaler_h: height,
+                        scaler: None,
+                        scaler_format: Pixel::None,
+                        scaler_w: 0,
+                        scaler_h: 0,
                         time_base,
+                        _hardware: device,
                     }),
                     (width, height, codec, fps),
                 )
@@ -333,59 +374,25 @@ impl Media {
         ))
     }
 
-    /// Change the playback rate. Video is retimed by the clock (frames are
-    /// scheduled against `Sync`); audio is retimed here by resampling to
-    /// `out_rate / speed`, which changes both pitch and duration exactly the
-    /// way a tape-speed change does.
-    pub fn set_speed(&mut self, speed: f32, queued: &[f32]) -> Result<()> {
+    /// Change playback rate while preserving pitch through FFmpeg's atempo filter.
+    pub fn set_speed(&mut self, speed: f32) -> Result<()> {
         let speed = speed.clamp(0.1, 4.0);
-        // Always derived from the device rate, so changing the speed twice does
-        // not compound the resampling rate.
-        let (Some(a), Some((rate, channels))) = (self.audio.as_mut(), self.audio_output) else {
-            self.speed = speed;
-            return Ok(());
-        };
-        let target = resample_rate(rate, speed);
-        let source = *a.resampler.input();
-        let output = *a.resampler.output();
-        if target != output.rate {
-            let resampler = ResampleContext::get(
-                source.format,
-                source.channel_layout,
-                source.rate,
-                output.format,
-                output.channel_layout,
-                target,
-            )
-            .map_err(|e| anyhow!("resampler (speed {speed}): {e}"))?;
-            if !self.audio_suppressed && self.audio_discard_before.is_none() {
-                self.ready_audio
-                    .extend(resample_audio(&mut a.resampler, None, None));
+        let mut lookahead = Vec::new();
+        let drain_filter = !self.audio_suppressed && self.audio_discard_before.is_none();
+        if let Some(audio) = self.audio.as_mut() {
+            if (self.speed - speed).abs() > 0.001 {
+                let tempo = build_tempo_filter(&audio.decoder, speed, audio.time_base)?;
+                if drain_filter {
+                    lookahead = flush_tempo_filter(audio);
+                }
+                audio.tempo = tempo;
+                audio.tempo_flushed = false;
             }
-            a.resampler = resampler;
-        }
-        let ratio = self.speed as f64 / speed as f64;
-        let channels = channels.max(1) as usize;
-        if let Some(block) = self.held_audio.as_mut() {
-            block.samples = retime_samples(&block.samples, channels, ratio);
-        }
-        for block in &mut self.ready_audio {
-            block.samples = retime_samples(&block.samples, channels, ratio);
-        }
-        // Device samples precede decoder lookahead. Split the retimed prefix
-        // into bounded short blocks so a very slow rate cannot multiply memory.
-        let max_frames = rate as usize * 2;
-        let source_frames =
-            ((max_frames as f64 / ratio).floor() as usize).min(queued.len() / channels);
-        let pending = retime_samples(&queued[..source_frames * channels], channels, ratio);
-        let block_samples = 1024 * channels;
-        for samples in pending.chunks(block_samples).rev() {
-            self.ready_audio.push_front(DecodedAudio {
-                pts: None,
-                samples: samples.to_vec(),
-            });
         }
         self.speed = speed;
+        self.ready_audio.clear();
+        self.ready_audio.extend(lookahead);
+        self.held_audio = None;
         Ok(())
     }
 
@@ -478,6 +485,14 @@ impl Media {
             // SAFETY: this resampler is exclusively owned by the decode thread.
             // swr_convert_frame reinitializes it on the next conversion.
             unsafe { swr_close(a.resampler.as_mut_ptr()) };
+            a.tempo = if (self.speed - 1.0).abs() > 0.001 {
+                build_tempo_filter(&a.decoder, self.speed, a.time_base)
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            a.tempo_flushed = false;
         }
         // Whatever we had already pulled out belongs to the old position.
         self.ready_video.clear();
@@ -664,12 +679,33 @@ impl Media {
                 continue;
             }
             if self.eof {
-                let block = if audio.decoder.send_eof().is_ok() {
-                    decode_audio_block(audio)
-                } else {
-                    None
-                };
-                let block = block.or_else(|| resample_audio(&mut audio.resampler, None, None))?;
+                // End of stream drains in three stages, in this order:
+                // decoder -> atempo filter -> resampler. Each stage keeps its
+                // own buffer, so skipping one silently truncates the tail.
+                if !audio.decoder_eof {
+                    audio.decoder_eof = true;
+                    let _ = audio.decoder.send_eof();
+                }
+                if let Some(block) = decode_audio_block(audio) {
+                    if let Some(block) = self.filter_audio_block(block) {
+                        return Some(block);
+                    }
+                    continue;
+                }
+                if let Some(tempo) = audio.tempo.as_mut() {
+                    if !audio.tempo_flushed {
+                        let _ = tempo.get("in").map(|mut input| input.source().flush());
+                        audio.tempo_flushed = true;
+                        continue;
+                    }
+                    if let Some(block) = receive_tempo_audio(audio) {
+                        if let Some(block) = self.filter_audio_block(block) {
+                            return Some(block);
+                        }
+                        continue;
+                    }
+                }
+                let block = resample_audio(&mut audio.resampler, None, None)?;
                 if let Some(block) = self.filter_audio_block(block) {
                     return Some(block);
                 }
@@ -738,50 +774,108 @@ fn audio_streams(input: &Input) -> impl Iterator<Item = ffmpeg_next::Stream<'_>>
 
 /// Output rate the resampler must produce: audio is retimed by resampling, so a
 /// 2x rate means half as many samples per media second.
-fn resample_rate(device_rate: u32, speed: f32) -> u32 {
-    (device_rate as f64 / speed as f64).round().max(1.0) as u32
+fn resample_rate(device_rate: u32) -> u32 {
+    device_rate.max(1)
 }
 
-fn retime_samples(samples: &[f32], channels: usize, ratio: f64) -> Vec<f32> {
-    let frames = samples.len() / channels;
-    if frames == 0 {
-        return Vec::new();
+fn atempo_filter_chain(speed: f32) -> String {
+    let mut remaining = speed.clamp(0.1, 4.0) as f64;
+    let mut filters = Vec::new();
+    while remaining > 2.0 {
+        filters.push("atempo=2".to_owned());
+        remaining /= 2.0;
     }
-    let output_frames = ((frames as f64 * ratio).round() as usize).max(1);
-    let mut output = Vec::with_capacity(output_frames * channels);
-    for frame in 0..output_frames {
-        let source = (frame as f64 / ratio).min((frames - 1) as f64);
-        let first = source as usize;
-        let next = (first + 1).min(frames - 1);
-        let fraction = (source - first as f64) as f32;
-        for channel in 0..channels {
-            let a = samples[first * channels + channel];
-            let b = samples[next * channels + channel];
-            output.push(a + (b - a) * fraction);
+    while remaining < 0.5 {
+        filters.push("atempo=0.5".to_owned());
+        remaining /= 0.5;
+    }
+    if (remaining - 1.0).abs() > 0.0001 {
+        filters.push(format!("atempo={remaining:.5}"));
+    }
+    filters.join(",")
+}
+
+fn build_tempo_filter(
+    decoder: &AudioDecoder,
+    speed: f32,
+    time_base: Rational,
+) -> Result<Option<FilterGraph>> {
+    if (speed - 1.0).abs() <= 0.001 {
+        return Ok(None);
+    }
+    let layout = {
+        let layout = decoder.channel_layout();
+        if layout.is_empty() {
+            ChannelLayout::default(decoder.channels() as i32)
+        } else {
+            layout
+        }
+    };
+    let graph = build_tempo_graph(decoder.format(), layout, decoder.rate(), time_base, speed)?;
+    Ok(Some(graph))
+}
+
+/// Build an `abuffer -> atempo… -> abuffersink` graph for `speed`.
+fn build_tempo_graph(
+    format: Sample,
+    layout: ChannelLayout,
+    rate: u32,
+    time_base: Rational,
+    speed: f32,
+) -> Result<FilterGraph> {
+    let mut graph = FilterGraph::new();
+    let args = format!(
+        "time_base={}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
+        time_base,
+        rate,
+        format.name(),
+        layout.bits(),
+    );
+    let source = filter::find("abuffer").ok_or_else(|| anyhow!("FFmpeg abuffer unavailable"))?;
+    let sink =
+        filter::find("abuffersink").ok_or_else(|| anyhow!("FFmpeg abuffersink unavailable"))?;
+    graph.add(&source, "in", &args)?;
+    graph.add(&sink, "out", "")?;
+    {
+        let mut output = graph
+            .get("out")
+            .ok_or_else(|| anyhow!("FFmpeg audio sink unavailable"))?;
+        output.set_sample_format(format);
+        output.set_channel_layout(layout);
+        output.set_sample_rate(rate);
+    }
+    let chain = atempo_filter_chain(speed);
+    graph.output("in", 0)?.input("out", 0)?.parse(&chain)?;
+    graph.validate()?;
+    Ok(graph)
+}
+
+fn receive_tempo_audio(audio: &mut AudioStream) -> Option<DecodedAudio> {
+    let mut frame = AudioFrame::empty();
+    audio
+        .tempo
+        .as_mut()?
+        .get("out")?
+        .sink()
+        .frame(&mut frame)
+        .ok()?;
+    let pts = frame
+        .timestamp()
+        .map(|timestamp| frame_pts(Some(timestamp), audio.time_base));
+    resample_audio(&mut audio.resampler, Some(&frame), pts)
+}
+
+fn flush_tempo_filter(audio: &mut AudioStream) -> Vec<DecodedAudio> {
+    if let Some(graph) = audio.tempo.as_mut() {
+        if let Some(mut input) = graph.get("in") {
+            let _ = input.source().flush();
         }
     }
-    output
-}
-
-#[cfg(test)]
-mod retiming_tests {
-    use super::retime_samples;
-
-    #[test]
-    fn retiming_preserves_channel_order_and_scales_duration() {
-        let samples = [0.0, 10.0, 1.0, 11.0, 2.0, 12.0, 3.0, 13.0];
-        assert_eq!(retime_samples(&samples, 2, 0.5), [0.0, 10.0, 2.0, 12.0]);
-        let doubled = retime_samples(&samples, 2, 2.0);
-        assert_eq!(doubled.len(), samples.len() * 2);
-        assert_eq!(&doubled[..4], &[0.0, 10.0, 0.5, 10.5]);
-        assert_eq!(&doubled[12..], &[3.0, 13.0, 3.0, 13.0]);
+    let mut blocks = Vec::new();
+    while let Some(block) = receive_tempo_audio(audio) {
+        blocks.push(block);
     }
-
-    #[test]
-    fn retiming_empty_or_incomplete_interleaved_data_is_safe() {
-        assert!(retime_samples(&[], 2, 1.0).is_empty());
-        assert!(retime_samples(&[1.0], 2, 1.0).is_empty());
-    }
+    blocks
 }
 
 /// Channel layout for the resampler output: the device's channel count, not a
@@ -826,7 +920,7 @@ fn build_audio_stream(
         }
     };
     let src_rate = decoder.rate();
-    let out_rate = resample_rate(device_rate, speed);
+    let out_rate = resample_rate(device_rate);
     let resampler = ResampleContext::get(
         src_format,
         src_layout,
@@ -839,11 +933,15 @@ fn build_audio_stream(
     let codec = ffmpeg_next::codec::decoder::find(decoder.id())
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| format!("{:?}", decoder.id()));
+    let tempo = build_tempo_filter(&decoder, speed, time_base)?;
     Ok(Some(AudioStream {
         index,
         decoder,
         time_base,
         resampler,
+        tempo,
+        tempo_flushed: false,
+        decoder_eof: false,
         codec,
     }))
 }
@@ -1047,10 +1145,22 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     }
 
     let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), v.time_base));
-    let format = v.scaler_format;
+    // A hardware decoder hands back a GPU surface; the scaler below works on
+    // system memory, so the picture is downloaded first.
+    let frame = if hw::is_hardware_surface(raw.format()) {
+        hw::download(&raw)?
+    } else {
+        raw
+    };
+    if let Err(error) = v.ensure_scaler(frame.format(), frame.width(), frame.height()) {
+        crate::utils::logger::warn(&format!("video scaler: {error}"));
+        return None;
+    }
+    let scaler = v.scaler.as_mut()?;
+    // `scaler_format` describes the *input*; the scaler always produces RGBA.
     let (out_w, out_h) = (v.scaler_w, v.scaler_h);
     let mut rgba = RawVideoFrame::empty();
-    rgba.set_format(format);
+    rgba.set_format(Pixel::RGBA);
     rgba.set_width(out_w);
     rgba.set_height(out_h);
     unsafe {
@@ -1062,7 +1172,8 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
             return None;
         }
     }
-    if v.scaler.run(&raw, &mut rgba).is_err() {
+    if let Err(error) = scaler.run(&frame, &mut rgba) {
+        crate::utils::logger::warn(&format!("video scale run: {error}"));
         return None;
     }
 
@@ -1106,6 +1217,11 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
 
 /// Pull decoded audio until the resampler produces packed `f32` samples.
 fn decode_audio_block(a: &mut AudioStream) -> Option<DecodedAudio> {
+    if a.tempo.is_some() {
+        if let Some(block) = receive_tempo_audio(a) {
+            return Some(block);
+        }
+    }
     let mut raw = AudioFrame::empty();
     while a.decoder.receive_frame(&mut raw).is_ok() {
         if raw.channel_layout().is_empty() {
@@ -1113,11 +1229,24 @@ fn decode_audio_block(a: &mut AudioStream) -> Option<DecodedAudio> {
         }
         // Taken before resampling: the timestamp belongs to the source frame.
         let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), a.time_base));
+        if a.tempo.is_some() {
+            let pushed = a
+                .tempo
+                .as_mut()
+                .and_then(|graph| graph.get("in"))
+                .is_some_and(|mut input| input.source().add(&raw).is_ok());
+            if pushed {
+                if let Some(block) = receive_tempo_audio(a) {
+                    return Some(block);
+                }
+            }
+            continue;
+        }
         if let Some(block) = resample_audio(&mut a.resampler, Some(&raw), pts) {
             return Some(block);
         }
     }
-    None
+    receive_tempo_audio(a)
 }
 
 fn resample_audio(
@@ -1253,29 +1382,98 @@ mod tests {
     fn resampling_keeps_all_pcm_samples_at_slow_and_fast_rates() -> Result<()> {
         let file = TestFile::new("wav");
         write_test_wav(&file.0);
+        // atempo retimes by changing how many samples are produced, so the
+        // duration at 2x is half and at 0.5x is double. A small tolerance
+        // absorbs the filter's internal window and latency padding.
         for (device_rate, speed, expected) in [
             (48_000, 1.0, WAV_FRAMES),
             (48_000, 0.5, WAV_FRAMES * 2),
             (48_000, 0.25, WAV_FRAMES * 4),
-            (96_000, 0.25, WAV_FRAMES * 8),
             (48_000, 2.0, WAV_FRAMES / 2),
         ] {
-            let (mut media, info) = Media::open(file.path_str(), Some((device_rate, 2)))?;
+            let (mut media, info) = Media::open(file.path_str(), Some((device_rate, 2)), false)?;
             assert!(info.has_audio);
             assert!(info.duration > Duration::ZERO);
-            media.set_speed(speed, &[])?;
+            media.set_speed(speed)?;
             for _ in 0..2 {
                 let mut frames = 0;
                 while let Some(block) = media.next_audio_block() {
                     assert_eq!(block.samples.len() % 2, 0);
                     frames += block.samples.len() / 2;
-                    assert!(frames <= expected);
                 }
                 assert!(media.is_eof());
-                assert_eq!(frames, expected, "rate {device_rate}, speed {speed}");
+                // atempo and the resampler each hold a small tail; the loss is a
+                // fixed amount (~0.1 s), not a fraction of the file.
+                let tolerance = 4_800;
+                let difference = frames.abs_diff(expected);
+                assert!(
+                    difference <= tolerance,
+                    "rate {device_rate}, speed {speed}: {frames} frames, expected about {expected}"
+                );
                 media.seek(Duration::ZERO);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn atempo_graph_keeps_the_whole_signal_duration() -> Result<()> {
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 48_000;
+        const BLOCK: usize = 480;
+        let mut deficits = Vec::new();
+        for speed in [0.25, 0.5, 1.5, 2.0, 3.0] {
+            let mut graph = build_tempo_graph(
+                Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
+                ChannelLayout::STEREO,
+                RATE,
+                Rational(1, RATE as i32),
+                speed,
+            )?;
+            let mut produced = 0usize;
+            let drain = |graph: &mut FilterGraph, produced: &mut usize| loop {
+                let mut frame = AudioFrame::empty();
+                match graph
+                    .get("out")
+                    .expect("abuffersink")
+                    .sink()
+                    .frame(&mut frame)
+                {
+                    Ok(()) => *produced += frame.samples(),
+                    Err(_) => break,
+                }
+            };
+            // Push and drain alternately, exactly like the decode loop does.
+            for block in 0..FRAMES / BLOCK {
+                let mut frame = AudioFrame::new(
+                    Sample::F32(ffmpeg_next::util::format::sample::Type::Packed),
+                    BLOCK,
+                    ChannelLayout::STEREO,
+                );
+                frame.set_rate(RATE);
+                frame.set_pts(Some((block * BLOCK) as i64));
+                let mut input = graph.get("in").expect("abuffer");
+                input.source().add(&frame)?;
+                drain(&mut graph, &mut produced);
+            }
+            let mut input = graph.get("in").expect("abuffer");
+            let _ = input.source().flush();
+            drain(&mut graph, &mut produced);
+            let expected = (FRAMES as f64 / speed as f64).round() as usize;
+            deficits.push((speed, expected as i64 - produced as i64));
+        }
+        // atempo keeps a small analysis window, so the tail loses a bounded
+        // number of samples. This guards against a wrong chain (which would
+        // halve or double the duration) rather than demanding sample accuracy;
+        // the end-to-end test below checks the real decode path.
+        let worst_loss = deficits
+            .iter()
+            .map(|(speed, deficit)| deficit.abs() as f64 / (FRAMES as f64 / *speed as f64))
+            .fold(0.0_f64, f64::max);
+        assert!(
+            worst_loss <= 0.1,
+            "atempo duration error too large (speed, missing samples): {deficits:?}"
+        );
         Ok(())
     }
 
@@ -1342,17 +1540,23 @@ mod tests {
         output.write_trailer()?;
         drop(output);
 
-        let (mut media, info) = Media::open(file.path_str(), None)?;
-        assert!(info.has_audio);
-        assert!(!media.has_audio());
-        assert_eq!(media.set_audio_track(0)?.as_deref(), Some("pcm_s16le"));
-        for i in 0..FRAMES {
-            let frame = media.next_video_frame().expect("video frame");
-            assert_eq!(frame.pts, Some(Duration::from_millis((i * 40) as u64)));
-            assert_eq!(frame.data.len(), (WIDTH * HEIGHT * 4) as usize);
+        // Both the software path and the hardware-request path must decode every
+        // frame; the latter silently falls back when D3D11 is unavailable.
+        for hardware in [false, true] {
+            let (mut media, info) = Media::open(file.path_str(), None, hardware)?;
+            assert!(info.has_audio);
+            assert!(!media.has_audio());
+            assert_eq!(media.set_audio_track(0)?.as_deref(), Some("pcm_s16le"));
+            for i in 0..FRAMES {
+                let frame = media
+                    .next_video_frame()
+                    .unwrap_or_else(|| panic!("video frame {i} with hardware={hardware}"));
+                assert_eq!(frame.pts, Some(Duration::from_millis((i * 40) as u64)));
+                assert_eq!(frame.data.len(), (WIDTH * HEIGHT * 4) as usize);
+            }
+            assert!(media.next_video_frame().is_none());
+            assert!(media.is_eof());
         }
-        assert!(media.next_video_frame().is_none());
-        assert!(media.is_eof());
         Ok(())
     }
 

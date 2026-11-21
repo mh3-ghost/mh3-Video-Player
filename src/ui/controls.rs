@@ -2,8 +2,10 @@
 
 use egui::{Align, Color32, Layout, Response, RichText, Sense, Ui, Vec2};
 
+use crate::player::preview::FramePreview;
 use crate::utils::color::Color;
 use crate::utils::format::format_time;
+use std::path::PathBuf;
 
 /// Glyphs used in place of an icon font (keeps the build dependency-free).
 pub mod icons {
@@ -111,6 +113,8 @@ pub struct ControlBar {
     interacting: bool,
     /// When the last live scrub seek was issued; only used while paused.
     last_scrub_seek: Option<std::time::Instant>,
+    preview: Option<egui::TextureHandle>,
+    preview_key: Option<(PathBuf, std::time::Duration)>,
 }
 
 /// How often a paused scrub asks the decoder to follow the pointer. Fast
@@ -125,11 +129,46 @@ impl ControlBar {
             scrub_fraction: None,
             interacting: false,
             last_scrub_seek: None,
+            preview: None,
+            preview_key: None,
         }
     }
 
     pub fn is_interacting(&self) -> bool {
         self.interacting
+    }
+
+    pub fn preview_position(&self, duration: std::time::Duration) -> Option<std::time::Duration> {
+        let fraction = self.scrub_fraction.or(self.hover_fraction)?;
+        Some(std::time::Duration::from_secs_f64(
+            duration.as_secs_f64() * fraction as f64,
+        ))
+    }
+
+    pub fn set_preview(&mut self, ctx: &egui::Context, preview: Option<&FramePreview>) {
+        let Some(preview) = preview else {
+            self.preview_key = None;
+            return;
+        };
+        let (path, position) = preview.identity();
+        if self
+            .preview_key
+            .as_ref()
+            .is_some_and(|(key_path, key_position)| key_path == path && *key_position == position)
+        {
+            return;
+        }
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [preview.width as usize, preview.height as usize],
+            &preview.data,
+        );
+        if let Some(handle) = self.preview.as_mut() {
+            handle.set_partial([0, 0], image, egui::TextureOptions::LINEAR);
+        } else {
+            self.preview =
+                Some(ctx.load_texture("seek-preview", image, egui::TextureOptions::LINEAR));
+        }
+        self.preview_key = Some((path.to_path_buf(), position));
     }
 
     pub fn show(&mut self, ui: &mut Ui, state: &ControlState<'_>) -> Vec<ControlAction> {
@@ -247,6 +286,18 @@ impl ControlBar {
                 .map(|f| std::time::Duration::from_secs_f32(duration_s * f))
                 .unwrap_or(state.position)
         };
+
+        if self.hover_fraction.is_some() || dragging {
+            if let Some(texture) = self.preview.as_ref().filter(|_| self.preview_key.is_some()) {
+                let id = ui.id().with("seek-preview");
+                let layer = ui.layer_id();
+                egui::show_tooltip_at_pointer(ui.ctx(), layer, id, |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(0.0, 4.0);
+                    ui.add(egui::Image::new((texture.id(), Vec2::new(192.0, 108.0))));
+                    ui.label(RichText::new(format_time(shown)).monospace());
+                });
+            }
+        }
 
         ui.horizontal(|ui| {
             ui.label(

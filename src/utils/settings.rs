@@ -1,14 +1,23 @@
-//! Preferences kept between runs: volume, speed, loop, window size and the
-//! recent-file list.
+//! Preferences kept between runs, including per-file resume points and bookmarks.
 //!
 //! Stored as plain `key=value` lines so a hand-edited or truncated file can
 //! never make the player fail to start: anything unreadable falls back to the
 //! default.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// How many recent files are remembered.
 const MAX_RECENT: usize = 12;
+const MAX_FILE_HISTORY: usize = 100;
+const MAX_BOOKMARKS_PER_FILE: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackHistory {
+    pub path: PathBuf,
+    pub position: Duration,
+    pub bookmarks: Vec<Duration>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoFit {
@@ -55,6 +64,8 @@ pub struct Settings {
     pub always_on_top: bool,
     /// Audio timing offset in milliseconds (positive = audio later).
     pub audio_delay_ms: i32,
+    /// Try D3D11VA hardware decoding; software is used when it is unavailable.
+    pub hardware_decoding: bool,
     /// Picture adjustments.
     pub brightness: f32,
     pub contrast: f32,
@@ -68,6 +79,8 @@ pub struct Settings {
     /// Last playback position to resume for `resume_path`.
     pub resume_path: Option<PathBuf>,
     pub resume_secs: f64,
+    /// Most-recently-updated playback positions and bookmarks, by video path.
+    pub playback_history: Vec<PlaybackHistory>,
     /// Last window size in physical pixels.
     pub window: Option<(u32, u32)>,
     /// Folder the open dialog starts in.
@@ -89,6 +102,7 @@ impl Default for Settings {
             video_fit: VideoFit::Fit,
             always_on_top: false,
             audio_delay_ms: 0,
+            hardware_decoding: true,
             brightness: 0.0,
             contrast: 1.0,
             saturation: 1.0,
@@ -98,6 +112,7 @@ impl Default for Settings {
             zoom: 1.0,
             resume_path: None,
             resume_secs: 0.0,
+            playback_history: Vec::new(),
             window: None,
             last_dir: None,
             recent: Vec::new(),
@@ -175,6 +190,7 @@ impl Settings {
                     }
                 }
                 "always_on_top" => settings.always_on_top = value == "true",
+                "hardware_decoding" => settings.hardware_decoding = value != "false",
                 "audio_delay_ms" => {
                     settings.audio_delay_ms = value
                         .parse::<i32>()
@@ -205,7 +221,11 @@ impl Settings {
                     }
                 }
                 "resume_secs" => {
-                    settings.resume_secs = value.parse::<f64>().unwrap_or(0.0).max(0.0)
+                    settings.resume_secs = value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|secs| secs.is_finite() && (0.0..=315_576_000.0).contains(secs))
+                        .unwrap_or(0.0)
                 }
                 "window" => settings.window = parse_size(value),
                 "last_dir" => settings.last_dir = Some(PathBuf::from(value)),
@@ -215,11 +235,66 @@ impl Settings {
                         settings.recent.push(path);
                     }
                 }
+                "history" => {
+                    if let Some(history) = parse_history(value) {
+                        settings
+                            .playback_history
+                            .retain(|entry| entry.path != history.path);
+                        settings.playback_history.push(history);
+                    }
+                }
                 _ => {}
             }
         }
+        if settings.resume_secs.is_finite() && settings.resume_secs > 0.0 {
+            if let Some(path) = settings.resume_path.clone() {
+                if !settings
+                    .playback_history
+                    .iter()
+                    .any(|entry| entry.path == path)
+                {
+                    settings.playback_history.push(PlaybackHistory {
+                        path,
+                        position: Duration::from_secs_f64(settings.resume_secs),
+                        bookmarks: Vec::new(),
+                    });
+                }
+            }
+        }
         settings.recent.truncate(MAX_RECENT);
+        settings.playback_history.truncate(MAX_FILE_HISTORY);
         settings
+    }
+
+    pub fn playback_history_for(&self, path: &Path) -> Option<PlaybackHistory> {
+        self.playback_history
+            .iter()
+            .find(|entry| entry.path == path)
+            .cloned()
+    }
+
+    pub fn set_playback_history(
+        &mut self,
+        path: &Path,
+        position: Duration,
+        bookmarks: &[Duration],
+    ) {
+        self.playback_history.retain(|entry| entry.path != path);
+        self.playback_history.insert(
+            0,
+            PlaybackHistory {
+                path: path.to_path_buf(),
+                position,
+                bookmarks: {
+                    let mut marks = bookmarks.to_vec();
+                    marks.sort_unstable();
+                    marks.dedup();
+                    marks.truncate(MAX_BOOKMARKS_PER_FILE);
+                    marks
+                },
+            },
+        );
+        self.playback_history.truncate(MAX_FILE_HISTORY);
     }
 
     /// Record a file as most recent and remember its folder.
@@ -237,6 +312,15 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        let pending = path.with_extension(format!("{}.tmp", std::process::id()));
+        if let Err(e) = std::fs::write(&pending, self.serialize())
+            .and_then(|()| std::fs::rename(&pending, &path))
+        {
+            crate::utils::logger::warn(&format!("settings save: {e}"));
+        }
+    }
+
+    fn serialize(&self) -> String {
         let mut out = String::from("# mh3-video-player settings\n");
         out.push_str(&format!("volume={:.3}\n", self.volume));
         out.push_str(&format!("muted={}\n", self.muted));
@@ -247,6 +331,7 @@ impl Settings {
         out.push_str(&format!("subtitle_scale={:.3}\n", self.subtitle_scale));
         out.push_str(&format!("video_fit={}\n", self.video_fit.as_str()));
         out.push_str(&format!("always_on_top={}\n", self.always_on_top));
+        out.push_str(&format!("hardware_decoding={}\n", self.hardware_decoding));
         out.push_str(&format!("audio_delay_ms={}\n", self.audio_delay_ms));
         out.push_str(&format!("brightness={:.3}\n", self.brightness));
         out.push_str(&format!("contrast={:.3}\n", self.contrast));
@@ -268,9 +353,21 @@ impl Settings {
         for path in &self.recent {
             out.push_str(&format!("recent={}\n", path.display()));
         }
-        if let Err(e) = std::fs::write(&path, out) {
-            crate::utils::logger::warn(&format!("settings save: {e}"));
+        for history in &self.playback_history {
+            out.push_str("history=");
+            out.push_str(&encode_path(&history.path));
+            out.push('|');
+            out.push_str(&history.position.as_millis().to_string());
+            out.push('|');
+            for (index, bookmark) in history.bookmarks.iter().enumerate() {
+                if index != 0 {
+                    out.push(',');
+                }
+                out.push_str(&bookmark.as_millis().to_string());
+            }
+            out.push('\n');
         }
+        out
     }
 }
 
@@ -290,9 +387,68 @@ fn parse_size(value: &str) -> Option<(u32, u32)> {
     (w >= 200 && h >= 150 && w <= 16_000 && h <= 16_000).then_some((w, h))
 }
 
+fn parse_history(value: &str) -> Option<PlaybackHistory> {
+    let mut parts = value.split('|');
+    let path = decode_path(parts.next()?)?;
+    let position = Duration::from_millis(parts.next()?.parse::<u64>().ok()?);
+    let mut bookmarks: Vec<_> = parts
+        .next()?
+        .split(',')
+        .filter(|bookmark| !bookmark.is_empty())
+        .filter_map(|bookmark| bookmark.parse::<u64>().ok())
+        .take(MAX_BOOKMARKS_PER_FILE)
+        .map(Duration::from_millis)
+        .collect();
+    bookmarks.sort_unstable();
+    bookmarks.dedup();
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(PlaybackHistory {
+        path,
+        position,
+        bookmarks,
+    })
+}
+
+fn encode_path(path: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = path.to_string_lossy();
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes.bytes() {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 15) as usize] as char);
+    }
+    encoded
+}
+
+fn decode_path(value: &str) -> Option<PathBuf> {
+    if value.is_empty() || !value.len().is_multiple_of(2) || value.len() > 65_536 {
+        return None;
+    }
+    let (pairs, _) = value.as_bytes().as_chunks::<2>();
+    let bytes = pairs
+        .iter()
+        .map(|pair| Some((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?))
+        .collect::<Option<Vec<_>>>()?;
+    let decoded = String::from_utf8(bytes).ok()?;
+    (!decoded.contains('\0')).then(|| PathBuf::from(decoded))
+}
+
+fn hex_digit(value: u8) -> Option<u8> {
+    match value {
+        b'0'..=b'9' => Some(value - b'0'),
+        b'a'..=b'f' => Some(value - b'a' + 10),
+        b'A'..=b'F' => Some(value - b'A' + 10),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{PlaybackHistory, Settings};
+    use std::path::PathBuf;
+    use std::time::Duration;
 
     #[test]
     fn old_settings_format_is_still_read_during_directory_migration() {
@@ -302,5 +458,65 @@ mod tests {
         assert_eq!(settings.recent.len(), 1);
         assert!(Settings::path().ends_with("mh3-video-player/settings.txt"));
         assert!(Settings::legacy_path().ends_with("video-player/settings.txt"));
+    }
+
+    #[test]
+    fn per_file_history_round_trips_unicode_paths_positions_and_bookmarks() {
+        let first = PathBuf::from(r"D:\فیلم‌ها\Cut|Final=01.mkv");
+        let second = PathBuf::from(r"D:\Videos\second.mkv");
+        let mut settings = Settings::default();
+        settings.set_playback_history(
+            &first,
+            Duration::from_millis(42_125),
+            &[Duration::from_millis(8_250), Duration::from_secs(35)],
+        );
+        settings.set_playback_history(&second, Duration::from_secs(9), &[]);
+
+        let loaded = Settings::parse(&settings.serialize());
+        assert_eq!(
+            loaded.playback_history_for(&first),
+            settings.playback_history_for(&first)
+        );
+        assert_eq!(
+            loaded.playback_history_for(&second),
+            settings.playback_history_for(&second)
+        );
+    }
+
+    #[test]
+    fn each_file_keeps_its_bookmarks_and_legacy_resume_is_migrated() {
+        let first = PathBuf::from(r"C:\Videos\first.mkv");
+        let second = PathBuf::from(r"C:\Videos\second.mkv");
+        let first_history = PlaybackHistory {
+            path: first.clone(),
+            position: Duration::from_secs(12),
+            bookmarks: vec![Duration::from_secs(3)],
+        };
+        let mut settings = Settings::default();
+        settings.playback_history.push(first_history.clone());
+        settings.set_playback_history(&second, Duration::from_secs(35), &[]);
+
+        let legacy = Settings::parse("resume_path=C:\\Videos\\old.mkv\nresume_secs=44.25\n");
+        let old = PathBuf::from(r"C:\Videos\old.mkv");
+
+        assert_eq!(settings.playback_history_for(&first), Some(first_history));
+        assert_eq!(
+            settings.playback_history_for(&second).unwrap().position,
+            Duration::from_secs(35)
+        );
+        assert_eq!(
+            legacy.playback_history_for(&old).unwrap().position,
+            Duration::from_millis(44_250)
+        );
+    }
+
+    #[test]
+    fn corrupt_history_lines_are_ignored() {
+        let settings = Settings::parse(concat!(
+            "history=not-hex|12|1,2\n",
+            "history=4100|invalid|1\n",
+            "history=ff|12|2\n",
+        ));
+        assert!(settings.playback_history.is_empty());
     }
 }
