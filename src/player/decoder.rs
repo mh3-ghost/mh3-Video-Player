@@ -168,6 +168,8 @@ struct VideoStream {
     time_base: Rational,
     /// Keeps the D3D11 device alive while the decoder references it.
     _hardware: Option<HardwareDevice>,
+    /// Logged once, the first time a GPU surface actually comes back.
+    hardware_confirmed: bool,
 }
 
 impl VideoStream {
@@ -295,6 +297,7 @@ impl Media {
                         scaler_h: 0,
                         time_base,
                         _hardware: device,
+                        hardware_confirmed: false,
                     }),
                     (width, height, codec, fps),
                 )
@@ -1148,6 +1151,10 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     // A hardware decoder hands back a GPU surface; the scaler below works on
     // system memory, so the picture is downloaded first.
     let frame = if hw::is_hardware_surface(raw.format()) {
+        if !v.hardware_confirmed {
+            v.hardware_confirmed = true;
+            crate::utils::logger::info("hardware decoding active");
+        }
         hw::download(&raw)?
     } else {
         raw

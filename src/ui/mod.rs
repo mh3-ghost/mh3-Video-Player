@@ -1001,11 +1001,13 @@ impl App {
                 self.texture.clear();
                 if let Some(info) = self.player.info() {
                     logger::info(&format!(
-                        "{}: {}x{}, {} audio track(s), {} subtitle track(s), {:.2} fps",
+                        "{}: {}x{} {}, {} audio track(s) {}, {} subtitle track(s), {:.2} fps",
                         file_name(&path),
                         info.width,
                         info.height,
+                        info.video_codec,
                         info.audio_tracks.len(),
+                        info.audio_codec,
                         info.subtitle_tracks.len(),
                         info.frame_rate
                     ));
