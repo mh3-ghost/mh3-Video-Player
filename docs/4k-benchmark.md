@@ -1,9 +1,9 @@
 # 4K H.264 benchmark — 2026-11-25
 
-On this machine, the current software path converted 4K H.264 frames about
-twice as fast as D3D11VA. Both paths decoded all 240 frames with matching
-presentation timestamps in every pass. A D3D11VA surface was observed in each
-hardware pass, confirming that FFmpeg used the GPU.
+On this machine, optimizing NV12 conversion raised median D3D11VA throughput
+from 21.80 to 33.63 fps (54%). Software decoding remains faster at 46.33 fps.
+Both paths decoded all 240 frames with matching presentation timestamps in
+every pass. A D3D11VA surface was observed in each hardware pass.
 
 ## Setup
 
@@ -19,7 +19,7 @@ video fragments from [Akamai's Big Buck Bunny stream](https://dash.akamaized.net
 Content: © 2008 Blender Foundation / www.bigbuckbunny.org,
 [CC BY 3.0](https://peach.blender.org/about/).
 
-## Results
+## Original results
 
 Each pass opens a fresh decoder. The order alternates between modes. Timing
 starts after the file and decoder open and covers demuxing, decoding, GPU
@@ -33,10 +33,34 @@ player. Window rendering and audio playback are excluded.
 | 3 | 11.010 s | 21.80 | 5.375 s | 44.65 |
 | **Median** | **11.010 s** | **21.80** | **5.550 s** | **43.24** |
 
-D3D11VA throughput was 0.50× software throughput. The hardware path fell below
-the input's 30 fps; software decoding exceeded it on this short sample. Prefer
-software for this 4K sample on this machine: turn off **View → Hardware decoding
-(D3D11)** before reopening the file. The benchmark does not change preferences.
+D3D11VA throughput was 0.50× software throughput before optimization.
+
+## Optimized results
+
+NV12 is first split into planar YUV420P without changing the chroma samples,
+then converted using swscale's faster planar-to-RGBA path. Download and
+conversion buffers are reused at a fixed size and format. Pixel tests compare
+NV12 output with equivalent planar input, including odd dimensions and repeated
+updates of the same buffers.
+
+| Pass | D3D11VA time | D3D11VA fps | Software time | Software fps |
+|---|---:|---:|---:|---:|
+| 1 | 8.122 s | 29.55 | 5.534 s | 43.37 |
+| 2 | 6.860 s | 34.99 | 5.180 s | 46.33 |
+| 3 | 7.136 s | 33.63 | 4.850 s | 49.48 |
+| **Median** | **7.136 s** | **33.63** | **5.180 s** | **46.33** |
+
+Profiling the original path found roughly 20 ms/frame in NV12 conversion, versus
+4.4–4.7 ms/frame after optimization. GPU download still takes approximately
+16 ms/frame. The profiler is compiled only for tests and adds no runtime timers
+to the application. Set `MH3_BENCH_PASSES=1` for a short profiling run; the default
+is three passes.
+
+Hardware throughput is now 0.73× software throughput, with the median above the
+input's 30 fps. The slowest hardware pass was 29.55 fps, so this is not a promise
+of consistently smooth rendering. Prefer software for this sample on this
+machine: turn off **View → Hardware decoding (D3D11)** before reopening the file.
+The benchmark does not change preferences.
 
 The benchmark verifies full frame counts, output dimensions and buffer sizes,
 strictly increasing timestamps, identical timestamp sequences across modes and

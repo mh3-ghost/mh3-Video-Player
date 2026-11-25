@@ -159,6 +159,7 @@ src/
   player/
     decoder.rs         Media: demuxer + video/audio decoders, swscale, swresample
                        and the atempo filter that keeps pitch at other speeds
+    convert.rs         reusable NV12/planar/RGBA conversion buffers
     engine.rs          Player: decode thread, commands, frame hand-off
     audio.rs           cpal output stream + ring buffer
     hw.rs              D3D11VA device attach and GPU-to-memory frame download
@@ -179,9 +180,8 @@ src/
 
 ## Notes
 
-- The decode thread owns all FFmpeg objects. `SwsContext` is wrapped in a
-  `Send` newtype because FFmpeg's scaler is only used from the thread that owns
-  it — `ffmpeg-next` does not mark it `Send`.
+- The decode thread owns all FFmpeg objects, including reusable conversion
+  buffers. `Media` can move between threads but is never shared between them.
 - When the file has no audio track (or no output device is available), the clock
   falls back to wall time scaled by the playback speed.
 - `%APPDATA%\mh3-video-player\player.log` records what was opened and any failures.

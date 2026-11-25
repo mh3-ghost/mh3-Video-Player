@@ -9,7 +9,7 @@ use std::ptr;
 
 use ffmpeg_next::ffi::{
     av_buffer_ref, av_buffer_unref, av_hwdevice_ctx_create, av_hwframe_transfer_data,
-    avcodec_get_hw_config, AVBufferRef, AVCodecHWConfig, AVHWDeviceType,
+    avcodec_get_hw_config, AVBufferRef, AVCodecHWConfig, AVHWDeviceType, AVHWFramesContext,
 };
 use ffmpeg_next::util::format::Pixel;
 use ffmpeg_next::util::frame::Video as RawVideoFrame;
@@ -92,8 +92,20 @@ pub fn is_hardware_surface(pixel: Pixel) -> bool {
 }
 
 /// Copy a hardware surface back into system memory.
-pub fn download(frame: &RawVideoFrame) -> Option<RawVideoFrame> {
-    let mut software = RawVideoFrame::empty();
+pub fn download(frame: &RawVideoFrame, software: &mut RawVideoFrame) -> Option<()> {
+    // SAFETY: hardware frames carry the live AVHWFramesContext that owns their
+    // surfaces. It specifies the required CPU pixel format for a download.
+    let context = unsafe {
+        let frames = (*frame.as_ptr()).hw_frames_ctx.as_ref()?;
+        frames.data.cast::<AVHWFramesContext>().as_ref()?
+    };
+    let format = Pixel::from(context.sw_format);
+    if software.format() != format
+        || software.width() != frame.width()
+        || software.height() != frame.height()
+    {
+        *software = RawVideoFrame::empty();
+    }
     // SAFETY: both frames are live for the call; FFmpeg allocates the
     // destination buffers itself and reports failure through the return code.
     let result = unsafe { av_hwframe_transfer_data(software.as_mut_ptr(), frame.as_ptr(), 0) };
@@ -101,7 +113,7 @@ pub fn download(frame: &RawVideoFrame) -> Option<RawVideoFrame> {
         crate::utils::logger::warn("hardware frame download failed");
         return None;
     }
-    Some(software)
+    Some(())
 }
 
 #[cfg(test)]

@@ -13,17 +13,17 @@ use anyhow::{anyhow, Result};
 
 use ffmpeg_next::codec::decoder::Audio as AudioDecoder;
 use ffmpeg_next::codec::decoder::Video as VideoDecoder;
-use ffmpeg_next::ffi::{av_frame_get_buffer, swr_close, swr_convert_frame};
+use ffmpeg_next::ffi::{swr_close, swr_convert_frame};
 use ffmpeg_next::filter::{self, Graph as FilterGraph};
 use ffmpeg_next::format::context::Input;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::resampling::Context as ResampleContext;
-use ffmpeg_next::software::scaling::{Context as ScalingContext, Flags as ScalingFlags};
 use ffmpeg_next::util::channel_layout::ChannelLayout;
 use ffmpeg_next::util::format::{Pixel, Sample};
 use ffmpeg_next::util::frame::{Audio as AudioFrame, Video as RawVideoFrame};
 use ffmpeg_next::{Packet, Rational};
 
+use crate::player::convert::{pack_rgba, Converter};
 use crate::player::hw::{self, HardwareDevice};
 
 /// Preferred output device sample rate.
@@ -159,43 +159,38 @@ struct VideoStream {
     decoder: VideoDecoder,
     /// Built from the first decoded picture, because hardware decoding can
     /// hand back a different software format than the codec context announces.
-    scaler: Option<Scaler>,
-    /// The configuration the current scaler was built for; `run` rejects a
-    /// frame that does not match it exactly.
-    scaler_format: Pixel,
-    scaler_w: u32,
-    scaler_h: u32,
+    converter: Option<Converter>,
+    /// Reused CPU destination for hardware frame downloads.
+    downloaded: RawVideoFrame,
     time_base: Rational,
     /// Keeps the D3D11 device alive while the decoder references it.
     _hardware: Option<HardwareDevice>,
     /// Logged once, the first time a GPU surface actually comes back.
     hardware_confirmed: bool,
+    #[cfg(test)]
+    timings: VideoTimings,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct VideoTimings {
+    receive: Duration,
+    download: Duration,
+    scale: Duration,
+    copy: Duration,
 }
 
 impl VideoStream {
     /// (Re)build the RGBA scaler when the software format or size changes.
     fn ensure_scaler(&mut self, format: Pixel, width: u32, height: u32) -> Result<()> {
-        if self.scaler.is_some()
-            && self.scaler_format == format
-            && self.scaler_w == width
-            && self.scaler_h == height
+        if self
+            .converter
+            .as_ref()
+            .is_some_and(|converter| converter.matches(format, width, height))
         {
             return Ok(());
         }
-        let scaler = ScalingContext::get(
-            format,
-            width,
-            height,
-            Pixel::RGBA,
-            width,
-            height,
-            ScalingFlags::BILINEAR,
-        )
-        .map_err(|e| anyhow!("scaler ({format:?} {width}x{height}): {e}"))?;
-        self.scaler = Some(Scaler(scaler));
-        self.scaler_format = format;
-        self.scaler_w = width;
-        self.scaler_h = height;
+        self.converter = Some(Converter::new(format, width, height)?);
         Ok(())
     }
 }
@@ -210,26 +205,6 @@ struct AudioStream {
     /// `send_eof` is delivered to the decoder exactly once.
     decoder_eof: bool,
     codec: String,
-}
-
-/// `ffmpeg-next` does not mark its scaling context `Send`, but `sws_*` is safe
-/// to use from a single thread that owns the context, which is how the decode
-/// thread uses it.
-struct Scaler(ScalingContext);
-
-unsafe impl Send for Scaler {}
-
-impl std::ops::Deref for Scaler {
-    type Target = ScalingContext;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl std::ops::DerefMut for Scaler {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
 }
 
 impl Media {
@@ -297,13 +272,13 @@ impl Media {
                     Some(VideoStream {
                         index,
                         decoder,
-                        scaler: None,
-                        scaler_format: Pixel::None,
-                        scaler_w: 0,
-                        scaler_h: 0,
+                        converter: None,
+                        downloaded: RawVideoFrame::empty(),
                         time_base,
                         _hardware: device,
                         hardware_confirmed: false,
+                        #[cfg(test)]
+                        timings: VideoTimings::default(),
                     }),
                     (width, height, codec, fps),
                 )
@@ -1149,81 +1124,68 @@ fn ts_to_duration(ts: i64, time_base: Rational) -> Duration {
 /// `None` means the decoder has no frame ready (or the conversion failed).
 fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     let mut raw = RawVideoFrame::empty();
-    if v.decoder.receive_frame(&mut raw).is_err() {
+    #[cfg(test)]
+    let receiving = std::time::Instant::now();
+    let received = v.decoder.receive_frame(&mut raw);
+    #[cfg(test)]
+    {
+        v.timings.receive += receiving.elapsed();
+    }
+    if received.is_err() {
         return None;
     }
 
     let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), v.time_base));
     // A hardware decoder hands back a GPU surface; the scaler below works on
     // system memory, so the picture is downloaded first.
-    let frame = if hw::is_hardware_surface(raw.format()) {
+    #[cfg(test)]
+    let downloading = std::time::Instant::now();
+    let hardware = hw::is_hardware_surface(raw.format());
+    if hardware {
         if !v.hardware_confirmed {
             v.hardware_confirmed = true;
             crate::utils::logger::info("hardware decoding active");
         }
-        hw::download(&raw)?
-    } else {
-        raw
+        hw::download(&raw, &mut v.downloaded)?;
+    }
+    #[cfg(test)]
+    {
+        v.timings.download += downloading.elapsed();
+    }
+    #[cfg(test)]
+    let scaling = std::time::Instant::now();
+    let (format, width, height) = {
+        let frame = if hardware { &v.downloaded } else { &raw };
+        (frame.format(), frame.width(), frame.height())
     };
-    if let Err(error) = v.ensure_scaler(frame.format(), frame.width(), frame.height()) {
+    if let Err(error) = v.ensure_scaler(format, width, height) {
         crate::utils::logger::warn(&format!("video scaler: {error}"));
         return None;
     }
-    let scaler = v.scaler.as_mut()?;
-    // `scaler_format` describes the *input*; the scaler always produces RGBA.
-    let (out_w, out_h) = (v.scaler_w, v.scaler_h);
-    let mut rgba = RawVideoFrame::empty();
-    rgba.set_format(Pixel::RGBA);
-    rgba.set_width(out_w);
-    rgba.set_height(out_h);
-    unsafe {
-        // Allocate with swscale's own output geometry: by default it aligns
-        // rows, so `av_frame_get_buffer` with only the view size can hand back a
-        // layout `sws_scale` refuses (`Error::InputChanged` / `OutputChanged`).
-        let frame = rgba.as_mut_ptr();
-        if av_frame_get_buffer(frame, 32) < 0 {
+    let frame = if hardware { &v.downloaded } else { &raw };
+    let rgba = match v.converter.as_mut()?.run(frame) {
+        Ok(rgba) => rgba,
+        Err(error) => {
+            crate::utils::logger::warn(&format!("video scale run: {error}"));
             return None;
         }
-    }
-    if let Err(error) = scaler.run(&frame, &mut rgba) {
-        crate::utils::logger::warn(&format!("video scale run: {error}"));
-        return None;
-    }
-
-    let w = rgba.width();
-    let h = rgba.height();
-    let stride = rgba.stride(0);
-    let row_bytes = (w as usize) * 4;
-    // `Frame::data(0)` returns a slice sized by the frame buffer pool, which can
-    // be wildly larger than the image (or zero for freshly allocated frames).
-    // Rebuild it from the raw pointers so the slice covers exactly what swscale
-    // wrote.
-    let src = unsafe {
-        let linesize = rgba.stride(0);
-        let ptr = (*rgba.as_ptr()).data[0];
-        if ptr.is_null() || linesize == 0 {
-            std::slice::from_raw_parts(std::ptr::NonNull::<u8>::dangling().as_ptr(), 0)
-        } else {
-            std::slice::from_raw_parts(ptr, linesize * h as usize)
-        }
     };
-    // The scaler pads each row to `linesize`; copy row by row into a tightly
-    // packed buffer so egui/wgpu get a valid image with no uninitialised
-    // padding.
-    let mut data = vec![0u8; row_bytes * h as usize];
-    for y in 0..h as usize {
-        let src_start = y * stride;
-        let dst_start = y * row_bytes;
-        if src_start + row_bytes > src.len() {
-            break;
-        }
-        data[dst_start..dst_start + row_bytes]
-            .copy_from_slice(&src[src_start..src_start + row_bytes]);
+    #[cfg(test)]
+    {
+        v.timings.scale += scaling.elapsed();
+    }
+    #[cfg(test)]
+    let copying = std::time::Instant::now();
+
+    let data = pack_rgba(rgba);
+    #[cfg(test)]
+    {
+        v.timings.copy += copying.elapsed();
     }
     Some(DecodedVideo {
         pts,
-        width: w,
-        height: h,
+        width,
+        height,
         data,
     })
 }
@@ -1501,13 +1463,19 @@ mod tests {
             .ok()
             .map(|value| value.parse::<usize>())
             .transpose()?;
+        let passes = std::env::var("MH3_BENCH_PASSES")
+            .ok()
+            .map(|value| value.parse::<usize>())
+            .transpose()?
+            .unwrap_or(3)
+            .clamp(1, 9);
         let mut reference_pts = None;
         let mut hardware_rates = Vec::new();
         let mut software_rates = Vec::new();
 
         // Alternate the order so a single cold file-cache/device startup does
         // not determine the comparison. Each pass creates a fresh decoder.
-        for pass in 0..3 {
+        for pass in 0..passes {
             let modes = if pass % 2 == 0 {
                 [true, false]
             } else {
@@ -1567,13 +1535,24 @@ mod tests {
                     info.width, info.height, info.video_codec, info.frame_rate,
                     elapsed.as_secs_f64(), open_time.as_secs_f64(),
                 );
+                let video = media.video.as_ref().expect("video stream");
+                let timing = &video.timings;
+                println!(
+                    "  {:?}: receive {:.2}, download {:.2}, scale {:.2}, pack {:.2} ms/frame",
+                    video.converter.as_ref().expect("video converter").format,
+                    timing.receive.as_secs_f64() * 1000.0 / frames as f64,
+                    timing.download.as_secs_f64() * 1000.0 / frames as f64,
+                    timing.scale.as_secs_f64() * 1000.0 / frames as f64,
+                    timing.copy.as_secs_f64() * 1000.0 / frames as f64,
+                );
             }
         }
         hardware_rates.sort_by(f64::total_cmp);
         software_rates.sort_by(f64::total_cmp);
         println!(
             "median: D3D11VA {:.2} fps; software {:.2} fps; ratio {:.2}x (includes GPU download and RGBA conversion, excludes rendering/audio)",
-            hardware_rates[1], software_rates[1], hardware_rates[1] / software_rates[1],
+            hardware_rates[passes / 2], software_rates[passes / 2],
+            hardware_rates[passes / 2] / software_rates[passes / 2],
         );
         Ok(())
     }
