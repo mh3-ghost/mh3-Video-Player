@@ -233,6 +233,12 @@ impl std::ops::DerefMut for Scaler {
 }
 
 impl Media {
+    /// True once the video decoder has returned a D3D11VA surface.
+    #[cfg(test)]
+    fn hardware_active(&self) -> bool {
+        self.video.as_ref().is_some_and(|v| v.hardware_confirmed)
+    }
+
     /// Open `path`, optionally decoding audio for the output device's format
     /// and requesting D3D11VA hardware decoding for the video stream.
     pub fn open(
@@ -1480,6 +1486,94 @@ mod tests {
         assert!(
             worst_loss <= 0.1,
             "atempo duration error too large (speed, missing samples): {deficits:?}"
+        );
+        Ok(())
+    }
+
+    /// Decode the same 4K H.264 input in both modes through the player's RGBA
+    /// conversion path. See README for the fixture and release-mode command.
+    #[test]
+    #[ignore = "manual benchmark; set MH3_BENCH_FILE"]
+    fn benchmark_4k() -> Result<()> {
+        let file = std::env::var("MH3_BENCH_FILE")
+            .map_err(|_| anyhow!("set MH3_BENCH_FILE to a local 4K H.264 video"))?;
+        let expected_frames = std::env::var("MH3_BENCH_FRAMES")
+            .ok()
+            .map(|value| value.parse::<usize>())
+            .transpose()?;
+        let mut reference_pts = None;
+        let mut hardware_rates = Vec::new();
+        let mut software_rates = Vec::new();
+
+        // Alternate the order so a single cold file-cache/device startup does
+        // not determine the comparison. Each pass creates a fresh decoder.
+        for pass in 0..3 {
+            let modes = if pass % 2 == 0 {
+                [true, false]
+            } else {
+                [false, true]
+            };
+            for hardware in modes {
+                let opening = std::time::Instant::now();
+                let (mut media, info) = Media::open(&file, None, hardware)?;
+                let open_time = opening.elapsed();
+                assert_eq!(info.video_codec, "h264", "benchmark requires H.264");
+                assert!(
+                    info.width >= 3840 && info.height >= 2160,
+                    "benchmark requires 4K, got {}x{}",
+                    info.width,
+                    info.height
+                );
+                let started = std::time::Instant::now();
+                let mut timestamps = Vec::new();
+                while let Some(frame) = media.next_video_frame() {
+                    assert_eq!((frame.width, frame.height), (info.width, info.height));
+                    assert_eq!(
+                        frame.data.len(),
+                        frame.width as usize * frame.height as usize * 4
+                    );
+                    timestamps.push(frame.pts.expect("benchmark frame needs a timestamp"));
+                }
+                let elapsed = started.elapsed();
+                let frames = timestamps.len();
+                assert!(frames > 0 && media.is_eof(), "video did not decode to EOF");
+                assert!(timestamps.windows(2).all(|pair| pair[0] < pair[1]));
+                if let Some(expected) = expected_frames {
+                    assert_eq!(frames, expected, "benchmark lost frames");
+                }
+                assert_eq!(
+                    media.hardware_active(),
+                    hardware,
+                    "the decoder did not use the requested mode"
+                );
+                if let Some(reference) = reference_pts.as_ref() {
+                    assert_eq!(
+                        &timestamps, reference,
+                        "decode modes disagree on frames/PTS"
+                    );
+                } else {
+                    reference_pts = Some(timestamps);
+                }
+                let fps = frames as f64 / elapsed.as_secs_f64().max(1e-9);
+                if hardware {
+                    hardware_rates.push(fps);
+                } else {
+                    software_rates.push(fps);
+                }
+                println!(
+                    "pass {} {}: {}x{} {} {:.2} source fps; {frames} frames in {:.3}s = {fps:.2} fps; open {:.3}s",
+                    pass + 1,
+                    if hardware { "D3D11VA" } else { "software" },
+                    info.width, info.height, info.video_codec, info.frame_rate,
+                    elapsed.as_secs_f64(), open_time.as_secs_f64(),
+                );
+            }
+        }
+        hardware_rates.sort_by(f64::total_cmp);
+        software_rates.sort_by(f64::total_cmp);
+        println!(
+            "median: D3D11VA {:.2} fps; software {:.2} fps; ratio {:.2}x (includes GPU download and RGBA conversion, excludes rendering/audio)",
+            hardware_rates[1], software_rates[1], hardware_rates[1] / software_rates[1],
         );
         Ok(())
     }

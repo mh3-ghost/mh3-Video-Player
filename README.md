@@ -96,6 +96,36 @@ Run with a file:
 cargo run --release -- "C:\path\to\video.mp4"
 ```
 
+### Manual 4K benchmark
+
+Download an 8-second, 3840×2160 H.264 sample (240 frames, 9.5 MB) and compare
+D3D11VA with software decoding in PowerShell:
+
+```powershell
+.\scripts\download-4k-sample.ps1
+$env:MH3_BENCH_FILE = (Resolve-Path '.\test_media\bbb_h264_2160p_8s.mp4').Path
+$env:MH3_BENCH_FRAMES = '240'
+cargo test --release --locked --offline benchmark_4k -- --ignored --nocapture
+```
+
+The sample joins two complete DASH fragments from
+[Akamai's Big Buck Bunny test stream](https://dash.akamaized.net/akamai/bbb_30fps/bbb_30fps.mpd)
+with their initialization segment. Big Buck Bunny is © 2008 Blender Foundation /
+www.bigbuckbunny.org,
+[CC BY 3.0](https://peach.blender.org/about/). The script downloads only 9,499,064
+bytes and verifies fragment sizes and the complete file's SHA-256 before saving
+the sample in `test_media/`.
+
+The ignored test requires a working D3D11VA adapter and runs three passes per
+mode, alternating their order. It verifies hardware activation, all expected
+frames, matching timestamps, and RGBA dimensions, then prints median throughput.
+Timing includes GPU-to-memory transfers and RGBA conversion; window rendering
+and audio playback are excluded. For another local 4K H.264 file, change
+`MH3_BENCH_FILE` and set `MH3_BENCH_FRAMES` to its known frame count, or remove
+that variable when the count is unknown. Ordinary tests do not need this file.
+
+Measured results and the test setup are in [the 4K benchmark report](docs/4k-benchmark.md).
+
 ## Keyboard shortcuts
 
 | Key | Action |
