@@ -17,6 +17,10 @@ deflate stream inside saved PNGs)
 - **Audio tracks** — every audio stream in the file is listed by language, title
   and codec; switching one re-seeks to the same position and rebuilds the
   resampler at the current speed.
+- **Audio output** — choose the system default or a specific device from
+  Playback → Audio output. Switching preserves position, pause, speed, selected
+  tracks and A-B looping; an unavailable device leaves the current output intact.
+  The control bar draws a live waveform of the output after volume and mute.
 - **A/V sync** — the master clock comes from *audio samples actually played*;
   video frames are scheduled against it and late frames are dropped, so picture
   and sound cannot drift.
@@ -45,6 +49,13 @@ deflate stream inside saved PNGs)
   show correct letters. Persian/Arabic text is reshaped into joined letter
   forms and reordered right-to-left in `utils/text.rs`, because egui has no
   shaping or bidi pass of its own.
+  Subtitles → Appearance controls text color, background opacity and outline.
+- **Picture adjustments** — brightness, contrast, saturation and gamma update
+  the current frame even while paused; View → Adjustments also provides zoom.
+- **Network sources** — open HTTP(S), RTSP, RTMP, TCP or UDP URLs from File →
+  Open URL. M3U/M3U8 playlists accept URLs and resolve relative file paths
+  against the playlist's folder. Network sources keep the local open-dialog
+  folder unchanged; their frame captures are saved in the working directory.
 - **Seek previews** — hovering or dragging the timeline shows a thumbnail of
   the frame at that point plus its time. Previews decode on a separate thread
   with its own decoder, are cached, and never disturb playback.
@@ -56,10 +67,11 @@ deflate stream inside saved PNGs)
   in the View menu; the choice applies to the next file opened.
 - **Playlist** — open one file, or add several; `PageDown` / `PageUp` walk the
   list and the next file starts by itself when one ends (unless looping is on).
-- **Remembers the session** — volume, mute, rate, looping, window size, the
-  folder the open dialog starts in and the recent-file list are restored on the
-  next start (`%APPDATA%\mh3-video-player\settings.txt`). Existing settings from
-  the former `video-player` directory are migrated automatically.
+- **Remembers the session** — volume, mute, rate, looping, audio output, subtitle
+  appearance, picture adjustments, window size, the open-dialog folder and the
+  recent-file list are restored on the next start
+  (`%APPDATA%\mh3-video-player\settings.txt`). Existing settings from the
+  former `video-player` directory are migrated automatically.
 - **UI** — dark theme, auto-hiding control bar, loop toggle, inline volume,
   speed menu, status bar with resolution, fps, the frame on screen (number and
   pts) and codec, playback statistics window,
@@ -89,6 +101,14 @@ next to the executable. `cargo run` locates the build's DLLs automatically.
 For a distributable Windows package, use the `Release` GitHub Actions workflow
 by pushing a tag such as `v0.1.0`. It creates a ZIP containing the EXE, FFmpeg
 DLLs, README, MIT license and FFmpeg's LGPL notice.
+
+To build a per-user MSI, install WiX Toolset 3.14.1 and set `WIX3_BIN` to its
+`bin` directory, then run `scripts\build-msi.ps1`. The MSI installs under
+`%LOCALAPPDATA%\MH3 Video Player` and creates a Start Menu shortcut; it does not
+require administrator access. The output is written to `target\installer\`.
+The app icon sources are in `assets/`; regenerate the PNG and multi-size ICO with
+`python assets/generate-icon.py` (requires Pillow). Windows builds embed the ICO
+using the Windows SDK resource compiler.
 
 Run with a file:
 
@@ -190,8 +210,8 @@ src/
   decoder cannot walk backwards.
 - Settings are written on exit (and after opening a file), so a hard kill of the
   window can lose the last change.
-- Subtitle files are read as UTF-8 (a BOM is allowed); a Windows-1256 file shows
-  wrong characters, so convert it to UTF-8 first.
+- Subtitle files support UTF-8, UTF-16 with a BOM and Windows-1256, including
+  older Persian subtitle files.
 - Subtitles are shaped for Arabic script (contextual letter forms plus a
   right-to-left pass over each line). That covers Persian well, but a full bidi
   engine would be needed for bidirectional multi-script paragraphs. File names

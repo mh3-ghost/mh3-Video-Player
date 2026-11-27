@@ -2,6 +2,7 @@
 
 use egui::{Align, Color32, Layout, Response, RichText, Sense, Ui, Vec2};
 
+use crate::player::audio::WAVE_BINS;
 use crate::player::preview::FramePreview;
 use crate::utils::color::Color;
 use crate::utils::format::format_time;
@@ -100,8 +101,74 @@ pub struct ControlState<'a> {
     pub looping: bool,
     pub file_name: Option<&'a str>,
     pub audio: bool,
+    /// Recent output peaks, oldest first, for the waveform widget.
+    pub audio_waveform: [f32; WAVE_BINS],
     /// A-B loop window to shade on the timeline, when set.
     pub ab_loop: Option<(std::time::Duration, std::time::Duration)>,
+}
+
+/// Draw the recent audio output as a mirrored waveform: each bar is the peak
+/// of two history bins, the rightmost bar is the newest and the opacity ramps
+/// up towards it. Silence leaves just the centre line.
+fn audio_waveform(ui: &mut Ui, levels: &[f32; WAVE_BINS], audio: bool) -> Response {
+    const BARS: usize = 20;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(88.0, 22.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, egui::Rounding::same(5.0), Color::ELEVATED.to_egui());
+
+    let inner = rect.shrink2(Vec2::new(4.0, 5.0));
+    let center_y = inner.center().y;
+    let max_half = inner.height() * 0.5;
+    let gap = 1.0;
+    let bar_width = ((inner.width() - gap * (BARS - 1) as f32) / BARS as f32).max(1.0);
+
+    painter.line_segment(
+        [
+            egui::pos2(inner.min.x, center_y),
+            egui::pos2(inner.max.x, center_y),
+        ],
+        egui::Stroke::new(
+            1.0_f32,
+            egui::Color32::from_rgba_unmultiplied(150, 156, 166, 45),
+        ),
+    );
+
+    if audio {
+        let bins_per_bar = levels.len() / BARS;
+        for bar in 0..BARS {
+            let level = levels[bar * bins_per_bar..(bar + 1) * bins_per_bar]
+                .iter()
+                .copied()
+                .fold(0.0_f32, f32::max);
+            // Map the peak to a 48 dB scale. A linear bar leaves quiet speech
+            // as a barely visible dash; decibels use the whole height.
+            let amplitude = if level > 0.000_1 {
+                ((20.0 * level.log10() + 48.0) / 48.0).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if amplitude <= 0.0 {
+                continue;
+            }
+            let half = (max_half * amplitude).max(0.75);
+            let x = inner.min.x + bar as f32 * (bar_width + gap);
+            let alpha = (90.0 + 165.0 * bar as f32 / (BARS - 1) as f32) as u8;
+            painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x, center_y - half),
+                    egui::pos2(x + bar_width, center_y + half),
+                ),
+                egui::Rounding::same(bar_width * 0.5),
+                egui::Color32::from_rgba_unmultiplied(88, 152, 255, alpha),
+            );
+        }
+    }
+
+    response.on_hover_text(if audio {
+        "Audio output waveform"
+    } else {
+        "This file has no audio track"
+    })
 }
 
 /// The bottom control bar: timeline + transport buttons.
@@ -357,6 +424,7 @@ impl ControlBar {
             if !state.audio {
                 vol.on_hover_text("This file has no audio track");
             }
+            audio_waveform(ui, &state.audio_waveform, state.audio);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, icons::FULLSCREEN, 13.0, "Fullscreen (F11)").clicked() {
@@ -455,6 +523,13 @@ pub fn overlay_badge(painter: &egui::Painter, rect: egui::Rect, text: &str) {
     painter.galley(center - galley.size() * 0.5, galley, Color32::WHITE);
 }
 
+#[derive(Clone, Copy)]
+pub struct SubtitleStyle {
+    pub color: [u8; 4],
+    pub background: f32,
+    pub outline: bool,
+}
+
 /// One subtitle line, wrapped, sitting on the picture above `bottom_inset` —
 /// the height of the bars drawn over the bottom of the video — so the line is
 /// never hidden behind them. `lift` is an extra offset as a fraction of the
@@ -465,6 +540,7 @@ pub fn subtitle_overlay(
     bottom_inset: f32,
     lift: f32,
     scale: f32,
+    style: SubtitleStyle,
     text: &str,
 ) {
     if text.is_empty() {
@@ -475,10 +551,16 @@ pub fn subtitle_overlay(
     );
     // EGUI has no shaping or bidi pass, so Arabic script is handed over already
     // joined and in visual order.
+    let color = Color32::from_rgba_unmultiplied(
+        style.color[0],
+        style.color[1],
+        style.color[2],
+        style.color[3],
+    );
     let galley = painter.layout(
         crate::utils::text::for_display(text),
         font,
-        egui::Color32::WHITE,
+        color,
         video.width() * 0.86,
     );
     let pad = Vec2::new(12.0, 7.0);
@@ -492,9 +574,34 @@ pub fn subtitle_overlay(
     painter.rect_filled(
         bg,
         egui::Rounding::same(6.0),
-        Color32::from_rgba_unmultiplied(0, 0, 0, 165),
+        Color32::from_rgba_unmultiplied(
+            0,
+            0,
+            0,
+            (style.background.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ),
     );
-    painter.galley(bg.center() - galley.size() * 0.5, galley, Color32::WHITE);
+    let position = bg.center() - galley.size() * 0.5;
+    if style.outline {
+        let radius = scale.clamp(1.0, 2.0);
+        for (x, y) in [
+            (-1.0, -1.0),
+            (0.0, -1.0),
+            (1.0, -1.0),
+            (-1.0, 0.0),
+            (1.0, 0.0),
+            (-1.0, 1.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+        ] {
+            painter.galley_with_override_text_color(
+                position + egui::vec2(x * radius, y * radius),
+                galley.clone(),
+                Color32::from_rgba_unmultiplied(0, 0, 0, style.color[3]),
+            );
+        }
+    }
+    painter.galley(position, galley, color);
 }
 
 /// A short status message drawn in the top-left corner of the picture and

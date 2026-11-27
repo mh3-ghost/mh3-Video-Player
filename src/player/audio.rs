@@ -7,7 +7,7 @@
 //! accounting and rate/seek queue updates; if it is busy, the callback emits
 //! silence rather than waiting on a control operation.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, Result};
@@ -16,6 +16,15 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crate::player::decoder::AUDIO_RATE;
 use crate::player::ring::Ring;
 use crate::player::sync::Sync;
+
+/// Number of recent output peaks kept for the control-bar waveform.
+pub const WAVE_BINS: usize = 40;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub id: String,
+    pub name: String,
+}
 
 /// Shared buffer between the decoder thread and the audio callback.
 pub struct AudioBuffer {
@@ -28,6 +37,10 @@ pub struct AudioBuffer {
     /// Volume in thousandths (0..=1000) so it can live in an atomic.
     volume: AtomicU32,
     muted: AtomicBool,
+    /// Recent output peaks, one per callback, exposed to the UI as a waveform.
+    wave: [AtomicU32; WAVE_BINS],
+    /// Next slot in `wave`, wrapping at [`WAVE_BINS`].
+    wave_write: AtomicUsize,
     /// Output format, needed to turn a byte budget into a sample count.
     sample_rate: u32,
     channels: u16,
@@ -46,6 +59,8 @@ impl AudioBuffer {
             paused: AtomicBool::new(false),
             volume: AtomicU32::new(800),
             muted: AtomicBool::new(false),
+            wave: std::array::from_fn(|_| AtomicU32::new(0)),
+            wave_write: AtomicUsize::new(0),
             sample_rate: rate,
             channels: channels.max(1),
             sync: Mutex::new(None),
@@ -69,6 +84,10 @@ impl AudioBuffer {
     pub fn clear(&self) {
         self.ring.clear();
         self.eof.store(false, Ordering::Relaxed);
+        for level in &self.wave {
+            level.store(0, Ordering::Relaxed);
+        }
+        self.wave_write.store(0, Ordering::Relaxed);
     }
 
     pub fn set_eof(&self, value: bool) {
@@ -123,6 +142,25 @@ impl AudioBuffer {
         self.muted.load(Ordering::Relaxed)
     }
 
+    /// The last [`WAVE_BINS`] output peaks (0..=1), oldest first, suitable for
+    /// drawing a scrolling waveform.
+    pub fn waveform(&self) -> [f32; WAVE_BINS] {
+        let write = self.wave_write.load(Ordering::Acquire);
+        std::array::from_fn(|offset| {
+            let bits = self.wave[(write + offset) % WAVE_BINS].load(Ordering::Relaxed);
+            f32::from_bits(bits).clamp(0.0, 1.0)
+        })
+    }
+
+    /// Remember one callback's peak. Single producer, so the cursor can be
+    /// advanced without a read-modify-write loop.
+    fn record_level(&self, level: f32) {
+        let write = self.wave_write.load(Ordering::Relaxed);
+        self.wave[write % WAVE_BINS].store(level.to_bits(), Ordering::Relaxed);
+        self.wave_write
+            .store(write.wrapping_add(1), Ordering::Release);
+    }
+
     /// Fill `out` from the ring. Silence when empty or paused.
     ///
     /// Runs on the realtime audio thread: no locks, no allocation.
@@ -131,12 +169,14 @@ impl AudioBuffer {
         // old samples and then account for them using the new playback rate.
         let Ok(guard) = self.sync.try_lock() else {
             out.fill(0.0);
+            self.record_level(0.0);
             return;
         };
         // Paused: emit silence *without* consuming the ring, so the picture and
         // the sound stop together and resuming picks the queue up where it was.
         if self.is_paused() {
             out.fill(0.0);
+            self.record_level(0.0);
             return;
         }
         let gain = if self.is_muted() { 0.0 } else { self.volume() };
@@ -146,6 +186,12 @@ impl AudioBuffer {
                 *slot *= gain;
             }
         }
+        let peak = out
+            .iter()
+            .map(|sample| sample.abs())
+            .fold(0.0_f32, f32::max)
+            .clamp(0.0, 1.0);
+        self.record_level(peak);
         if let Some(sync) = guard.as_ref() {
             sync.add_played_samples(written as u64);
         }
@@ -158,14 +204,59 @@ pub struct AudioOutput {
     pub buffer: Arc<AudioBuffer>,
     pub sample_rate: u32,
     pub channels: u16,
+    pub device_id: String,
+    pub device_name: String,
 }
 
 impl AudioOutput {
     pub fn start() -> Result<Self> {
+        Self::start_with_device(None)
+    }
+
+    pub fn output_devices() -> Vec<OutputDevice> {
         let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| anyhow!("no audio output device"))?;
+        let mut devices: Vec<OutputDevice> = host
+            .output_devices()
+            .map(|devices| {
+                devices
+                    .filter_map(|device| {
+                        let id = device.id().ok()?.to_string();
+                        let name = device
+                            .description()
+                            .map(|description| description.to_string())
+                            .unwrap_or_else(|_| device.to_string());
+                        Some(OutputDevice { id, name })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        devices.sort_by(|first, second| {
+            first
+                .name
+                .cmp(&second.name)
+                .then_with(|| first.id.cmp(&second.id))
+        });
+        devices.dedup_by(|first, second| first.id == second.id);
+        devices
+    }
+
+    pub fn start_with_device(requested: Option<&str>) -> Result<Self> {
+        let host = cpal::default_host();
+        let device = match requested.filter(|name| !name.is_empty()) {
+            Some(id) => {
+                let id = id
+                    .parse::<cpal::DeviceId>()
+                    .map_err(|error| anyhow!("invalid audio output device ID: {error}"))?;
+                host.device_by_id(&id)
+                    .filter(cpal::traits::DeviceTrait::supports_output)
+                    .ok_or_else(|| anyhow!("audio output device is unavailable: {id}"))?
+            }
+            None => host
+                .default_output_device()
+                .ok_or_else(|| anyhow!("no audio output device"))?,
+        };
+        let device_id = device.id()?.to_string();
+        let device_name = device.to_string();
 
         let supported = device
             .default_output_config()
@@ -182,6 +273,7 @@ impl AudioOutput {
             .map(|mut configs| {
                 configs.any(|c| {
                     c.channels() == config.channels
+                        && c.sample_format() == sample_format
                         && c.min_sample_rate() <= AUDIO_RATE
                         && c.max_sample_rate() >= AUDIO_RATE
                 })
@@ -193,6 +285,7 @@ impl AudioOutput {
         let channels = config.channels;
         let sample_rate = config.sample_rate;
         let buffer = AudioBuffer::with_rate(sample_rate, channels);
+        buffer.set_paused(true);
 
         let buf = buffer.clone();
         let err_fn = |e| eprintln!("[audio] stream error: {e}");
@@ -247,6 +340,8 @@ impl AudioOutput {
             buffer,
             sample_rate,
             channels,
+            device_id,
+            device_name,
         })
     }
 }
@@ -255,6 +350,52 @@ impl AudioOutput {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn waveform_reports_the_output_gain_and_clears_for_silence() {
+        let buffer = AudioBuffer::with_rate(48_000, 2);
+        let mut out = [0.0; 4];
+        let newest = |buffer: &AudioBuffer| buffer.waveform()[WAVE_BINS - 1];
+        buffer.set_volume(0.5);
+        buffer.push(&[0.25, -0.8, 0.5, 0.0]);
+        buffer.fill(&mut out);
+        assert_eq!(newest(&buffer), 0.4);
+
+        buffer.with_clock_update(|| buffer.fill(&mut out));
+        assert_eq!(newest(&buffer), 0.0);
+        buffer.set_muted(true);
+        buffer.push(&[1.0; 4]);
+        buffer.fill(&mut out);
+        assert_eq!(newest(&buffer), 0.0);
+
+        buffer.set_muted(false);
+        buffer.set_volume(3.0);
+        buffer.push(&[0.75; 4]);
+        buffer.fill(&mut out);
+        assert_eq!(newest(&buffer), 1.0);
+        buffer.set_paused(true);
+        buffer.fill(&mut out);
+        assert_eq!(newest(&buffer), 0.0);
+        buffer.set_paused(false);
+        buffer.fill(&mut out);
+        assert_eq!(newest(&buffer), 0.0);
+    }
+
+    #[test]
+    fn waveform_keeps_recent_levels_oldest_first() {
+        let buffer = AudioBuffer::with_rate(48_000, 2);
+        buffer.set_volume(1.0);
+        for level in [0.1f32, 0.2, 0.3] {
+            buffer.push(&[level; 4]);
+            let mut out = [0.0; 4];
+            buffer.fill(&mut out);
+        }
+        let wave = buffer.waveform();
+        assert_eq!(&wave[WAVE_BINS - 3..], &[0.1, 0.2, 0.3]);
+
+        buffer.clear();
+        assert!(buffer.waveform().iter().all(|level| *level == 0.0));
+    }
 
     #[test]
     fn clock_update_does_not_consume_samples_or_block_the_callback() {

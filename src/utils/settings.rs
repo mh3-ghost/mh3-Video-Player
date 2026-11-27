@@ -58,6 +58,12 @@ pub struct Settings {
     pub subtitle_delay_ms: i32,
     /// Subtitle text scale relative to the default size.
     pub subtitle_scale: f32,
+    /// Subtitle foreground color in RGBA order.
+    pub subtitle_color: [u8; 4],
+    /// Subtitle background opacity, from transparent to opaque.
+    pub subtitle_background: f32,
+    /// Draw a dark outline around subtitle glyphs for contrast.
+    pub subtitle_outline: bool,
     /// How the picture fits the window.
     pub video_fit: VideoFit,
     /// Keep the window above others.
@@ -70,6 +76,8 @@ pub struct Settings {
     pub brightness: f32,
     pub contrast: f32,
     pub saturation: f32,
+    /// Gamma correction (1.0 = unchanged).
+    pub gamma: f32,
     /// Rotation in degrees (0, 90, 180, 270) and flips.
     pub rotation: u16,
     pub flip_h: bool,
@@ -87,6 +95,8 @@ pub struct Settings {
     pub last_dir: Option<PathBuf>,
     /// Most recent first.
     pub recent: Vec<PathBuf>,
+    /// Selected output device; `None` means the system default.
+    pub audio_device: Option<String>,
 }
 
 impl Default for Settings {
@@ -99,6 +109,9 @@ impl Default for Settings {
             subtitle_offset: 0.0,
             subtitle_delay_ms: 0,
             subtitle_scale: 1.0,
+            subtitle_color: [255, 255, 255, 255],
+            subtitle_background: 0.65,
+            subtitle_outline: true,
             video_fit: VideoFit::Fit,
             always_on_top: false,
             audio_delay_ms: 0,
@@ -106,6 +119,7 @@ impl Default for Settings {
             brightness: 0.0,
             contrast: 1.0,
             saturation: 1.0,
+            gamma: 1.0,
             rotation: 0,
             flip_h: false,
             flip_v: false,
@@ -116,6 +130,7 @@ impl Default for Settings {
             window: None,
             last_dir: None,
             recent: Vec::new(),
+            audio_device: None,
         }
     }
 }
@@ -184,6 +199,16 @@ impl Settings {
                 "subtitle_scale" => {
                     settings.subtitle_scale = parse_f32(value, settings.subtitle_scale, 0.5, 2.5)
                 }
+                "subtitle_color" => {
+                    if let Some(color) = parse_color(value) {
+                        settings.subtitle_color = color;
+                    }
+                }
+                "subtitle_background" => {
+                    settings.subtitle_background =
+                        parse_f32(value, settings.subtitle_background, 0.0, 1.0)
+                }
+                "subtitle_outline" => settings.subtitle_outline = value != "false",
                 "video_fit" => {
                     if let Some(fit) = VideoFit::parse(value) {
                         settings.video_fit = fit;
@@ -205,6 +230,7 @@ impl Settings {
                 "saturation" => {
                     settings.saturation = parse_f32(value, settings.saturation, 0.0, 3.0)
                 }
+                "gamma" => settings.gamma = parse_f32(value, settings.gamma, 0.4, 3.0),
                 "rotation" => {
                     let r = value.parse::<u16>().unwrap_or(0);
                     settings.rotation = match r {
@@ -233,6 +259,11 @@ impl Settings {
                     let path = PathBuf::from(value);
                     if !value.is_empty() && !settings.recent.iter().any(|p| p == &path) {
                         settings.recent.push(path);
+                    }
+                }
+                "audio_device" => {
+                    if !value.is_empty() {
+                        settings.audio_device = Some(value.to_string());
                     }
                 }
                 "history" => {
@@ -302,8 +333,10 @@ impl Settings {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(MAX_RECENT);
-        if let Some(dir) = path.parent() {
-            self.last_dir = Some(dir.to_path_buf());
+        if !crate::utils::format::is_remote_source(path) {
+            if let Some(dir) = path.parent() {
+                self.last_dir = Some(dir.to_path_buf());
+            }
         }
     }
 
@@ -329,6 +362,18 @@ impl Settings {
         out.push_str(&format!("subtitle_offset={:.3}\n", self.subtitle_offset));
         out.push_str(&format!("subtitle_delay_ms={}\n", self.subtitle_delay_ms));
         out.push_str(&format!("subtitle_scale={:.3}\n", self.subtitle_scale));
+        out.push_str(&format!(
+            "subtitle_color=#{:02x}{:02x}{:02x}{:02x}\n",
+            self.subtitle_color[0],
+            self.subtitle_color[1],
+            self.subtitle_color[2],
+            self.subtitle_color[3]
+        ));
+        out.push_str(&format!(
+            "subtitle_background={:.3}\n",
+            self.subtitle_background
+        ));
+        out.push_str(&format!("subtitle_outline={}\n", self.subtitle_outline));
         out.push_str(&format!("video_fit={}\n", self.video_fit.as_str()));
         out.push_str(&format!("always_on_top={}\n", self.always_on_top));
         out.push_str(&format!("hardware_decoding={}\n", self.hardware_decoding));
@@ -336,6 +381,7 @@ impl Settings {
         out.push_str(&format!("brightness={:.3}\n", self.brightness));
         out.push_str(&format!("contrast={:.3}\n", self.contrast));
         out.push_str(&format!("saturation={:.3}\n", self.saturation));
+        out.push_str(&format!("gamma={:.3}\n", self.gamma));
         out.push_str(&format!("rotation={}\n", self.rotation));
         out.push_str(&format!("flip_h={}\n", self.flip_h));
         out.push_str(&format!("flip_v={}\n", self.flip_v));
@@ -352,6 +398,9 @@ impl Settings {
         }
         for path in &self.recent {
             out.push_str(&format!("recent={}\n", path.display()));
+        }
+        if let Some(device) = &self.audio_device {
+            out.push_str(&format!("audio_device={device}\n"));
         }
         for history in &self.playback_history {
             out.push_str("history=");
@@ -378,6 +427,18 @@ fn parse_f32(value: &str, fallback: f32, min: f32, max: f32) -> f32 {
         .filter(|v| v.is_finite())
         .unwrap_or(fallback)
         .clamp(min, max)
+}
+
+fn parse_color(value: &str) -> Option<[u8; 4]> {
+    let value = value.trim().strip_prefix('#').unwrap_or(value.trim());
+    if !value.is_ascii() || (value.len() != 6 && value.len() != 8) {
+        return None;
+    }
+    let mut channels = [255u8; 4];
+    for (index, channel) in channels.iter_mut().enumerate().take(value.len() / 2) {
+        *channel = u8::from_str_radix(&value[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(channels)
 }
 
 fn parse_size(value: &str) -> Option<(u32, u32)> {
@@ -449,6 +510,46 @@ mod tests {
     use super::{PlaybackHistory, Settings};
     use std::path::PathBuf;
     use std::time::Duration;
+
+    #[test]
+    fn audio_and_subtitle_preferences_round_trip_and_corrupt_colors_are_ignored() {
+        let settings = Settings {
+            audio_device: Some("Speakers = خروجی صدا".to_string()),
+            subtitle_color: [240, 220, 20, 190],
+            subtitle_background: 0.25,
+            subtitle_outline: false,
+            gamma: 1.7,
+            ..Settings::default()
+        };
+        let loaded = Settings::parse(&settings.serialize());
+        assert_eq!(loaded.audio_device, settings.audio_device);
+        assert_eq!(loaded.subtitle_color, settings.subtitle_color);
+        assert_eq!(loaded.subtitle_background, settings.subtitle_background);
+        assert_eq!(loaded.subtitle_outline, settings.subtitle_outline);
+        assert_eq!(loaded.gamma, settings.gamma);
+
+        for color in ["#aبcdefg", "#12345", "#nothex", "#fffffffff"] {
+            let corrupt = Settings::parse(&format!("subtitle_color={color}\ngamma=NaN\n"));
+            assert_eq!(corrupt.subtitle_color, [255; 4]);
+            assert_eq!(corrupt.gamma, 1.0);
+        }
+        assert_eq!(
+            Settings::parse("subtitle_color=#12ab34").subtitle_color,
+            [18, 171, 52, 255]
+        );
+    }
+
+    #[test]
+    fn opening_a_url_keeps_the_local_file_dialog_directory() {
+        let mut settings = Settings::default();
+        let local = PathBuf::from(r"C:\Videos\sample.mkv");
+        settings.push_recent(&local);
+        let last_dir = settings.last_dir.clone();
+        let remote = PathBuf::from("https://example.com/video.mp4?token=123");
+        settings.push_recent(&remote);
+        assert_eq!(settings.last_dir, last_dir);
+        assert_eq!(settings.recent.first(), Some(&remote));
+    }
 
     #[test]
     fn old_settings_format_is_still_read_during_directory_migration() {

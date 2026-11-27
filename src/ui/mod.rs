@@ -15,7 +15,9 @@ use crate::player::engine::Player;
 use crate::player::preview::PreviewManager;
 use crate::player::video::VideoTexture;
 use crate::utils::color::{self, Color};
-use crate::utils::format::{file_name, format_bytes, format_size, format_time};
+use crate::utils::format::{
+    file_name, format_bytes, format_size, format_time, is_remote_source, source_name,
+};
 use crate::utils::logger;
 use crate::utils::screenshot;
 use crate::utils::settings::{Settings, VideoFit};
@@ -158,8 +160,11 @@ pub struct App {
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     player: Player,
+    audio_devices: Vec<crate::player::audio::OutputDevice>,
     /// Latest picture (RGBA), kept so it can be saved without decoding again.
     last_frame: Option<(u32, u32, Vec<u8>)>,
+    source_frame: Option<crate::player::engine::Frame>,
+    applied_adjustments: [f32; 4],
     settings: Settings,
     subtitles: Subtitles,
     /// Files opened together; next/previous and auto-advance walk this list.
@@ -219,10 +224,15 @@ pub struct App {
     exit_requested: bool,
     interaction: Interaction,
     last_repaint: std::time::Instant,
+    /// Delay egui asked for before its next frame (menu settling, animations,
+    /// text cursor). The event loop uses it alongside the video cadence, so an
+    /// idle player still reacts to the UI immediately.
+    ui_repaint_delay: Duration,
     started: std::time::Instant,
     last_history_save: std::time::Instant,
     /// Position of the last periodic save, so a paused player stops writing.
     last_history_position: Duration,
+    appearance_settings_dirty: bool,
     /// Text for the on-screen display (volume, speed, ...) and when it was set.
     osd_text: String,
     osd_until: std::time::Instant,
@@ -272,6 +282,14 @@ impl App {
         let recent = settings.recent.clone();
         let window_size = settings.window;
         let hardware_decoding = settings.hardware_decoding;
+        let player = Player::new_with_device(settings.audio_device.clone());
+        let mut settings = settings;
+        if settings.audio_device.is_some()
+            && settings.audio_device.as_deref() != player.audio_device_id()
+        {
+            logger::warn("saved audio output is unavailable; using the system default");
+            settings.audio_device = None;
+        }
         let egui_ctx = egui::Context::default();
         color::apply_theme(&egui_ctx);
         install_subtitle_font(&egui_ctx);
@@ -289,8 +307,11 @@ impl App {
             gfx: Some(gfx),
             egui_ctx,
             egui_state: Some(egui_state),
-            player: Player::new(),
+            player,
+            audio_devices: Vec::new(),
             last_frame: None,
+            source_frame: None,
+            applied_adjustments: [0.0, 1.0, 1.0, 1.0],
             settings,
             subtitles: Subtitles::empty(),
             queue: Vec::new(),
@@ -330,9 +351,11 @@ impl App {
             exit_requested: false,
             interaction: Interaction::default(),
             last_repaint: std::time::Instant::now(),
+            ui_repaint_delay: Duration::from_millis(16),
             started: std::time::Instant::now(),
             last_history_save: std::time::Instant::now(),
             last_history_position: Duration::ZERO,
+            appearance_settings_dirty: false,
             osd_text: String::new(),
             osd_until: std::time::Instant::now(),
         };
@@ -387,8 +410,17 @@ impl App {
     ) {
         match event {
             Event::WindowEvent { event, .. } => {
+                let mut repaint_now = false;
                 if let (Some(window), Some(state)) = (&self.window, &mut self.egui_state) {
-                    let _ = state.on_window_event(window.as_ref(), &event);
+                    repaint_now = state.on_window_event(window.as_ref(), &event).repaint;
+                }
+                // egui asks for a frame on every pointer and key event. Honour
+                // that immediately: the idle player's heartbeat is deliberately
+                // slow, and waiting for it makes menus feel sticky.
+                if repaint_now && !matches!(&event, WindowEvent::RedrawRequested) {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
                 match event {
                     WindowEvent::CloseRequested => {
@@ -602,13 +634,15 @@ impl App {
         let stem = info
             .as_ref()
             .and_then(|i| {
-                std::path::Path::new(&i.path)
+                let name = source_name(std::path::Path::new(&i.path));
+                std::path::Path::new(&name)
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| "frame".to_string());
         let dir = info
             .as_ref()
+            .filter(|info| !is_remote_source(std::path::Path::new(&info.path)))
             .and_then(|i| {
                 std::path::Path::new(&i.path)
                     .parent()
@@ -783,6 +817,25 @@ impl App {
         self.status = format!("Audio delay: {sign}{} ms", self.audio_delay_ms);
     }
 
+    fn set_audio_device(&mut self, device: Option<String>) {
+        match self.player.set_audio_device(device.clone()) {
+            Ok(()) => {
+                self.settings.audio_device = device;
+                self.settings.save();
+                self.status = format!(
+                    "Audio output: {}",
+                    self.player.audio_device_name().unwrap_or("System default")
+                );
+                logger::info(&self.status);
+            }
+            Err(error) => {
+                logger::warn(&format!("audio output: {error}"));
+                self.status = format!("Cannot change audio output: {error}");
+            }
+        }
+        self.flash(self.status.clone());
+    }
+
     fn set_ab_a(&mut self) {
         let pos = self.player.sync().position();
         self.ab_a = Some(pos);
@@ -884,11 +937,21 @@ impl App {
         {
             if let Ok(content) = std::fs::read_to_string(&path) {
                 let files: Vec<PathBuf> = content
+                    .trim_start_matches('\u{feff}')
                     .lines()
                     .map(|l| l.trim())
                     .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(PathBuf::from)
-                    .filter(|p| p.exists())
+                    .map(|entry| {
+                        let source = PathBuf::from(entry);
+                        if is_remote_source(&source) || source.is_absolute() {
+                            source
+                        } else {
+                            path.parent()
+                                .unwrap_or(std::path::Path::new("."))
+                                .join(source)
+                        }
+                    })
+                    .filter(|p| is_remote_source(p) || p.is_file())
                     .collect();
                 if !files.is_empty() {
                     self.queue = files;
@@ -999,10 +1062,12 @@ impl App {
         match self.player.open(path.clone()) {
             Ok(()) => {
                 self.texture.clear();
+                self.last_frame = None;
+                self.source_frame = None;
                 if let Some(info) = self.player.info() {
                     logger::info(&format!(
                         "{}: {}x{} {}, {} audio track(s) {}, {} subtitle track(s), {:.2} fps",
-                        file_name(&path),
+                        source_name(&path),
                         info.width,
                         info.height,
                         info.video_codec,
@@ -1023,20 +1088,26 @@ impl App {
                         } else {
                             info.video_codec.clone()
                         },
-                        format_bytes(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)),
+                        if is_remote_source(&path) {
+                            "Network stream".to_string()
+                        } else {
+                            format_bytes(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0))
+                        },
                     );
                 } else {
                     self.status = format!("Opened: {}", path.display());
                 }
                 if let Some(window) = &self.window {
-                    window.set_title(&format!("{} - MH3 Video Player", file_name(&path)));
+                    window.set_title(&format!("{} - MH3 Video Player", source_name(&path)));
                 }
                 self.settings.push_recent(&path);
                 self.settings.save();
                 self.advanced_from = None;
                 self.sub_source = None;
                 self.subtitles = Subtitles::empty();
-                self.load_sibling_subtitles(&path);
+                if !is_remote_source(&path) {
+                    self.load_sibling_subtitles(&path);
+                }
                 // Without an external file, read the file's own text subtitles.
                 if self.subtitles.is_empty() {
                     let track = self.player.info().and_then(|info| {
@@ -1183,7 +1254,7 @@ impl App {
                             ui.menu_button("Recent", |ui| {
                                 for path in recent.iter().rev().take(10) {
                                     if ui
-                                        .button(crate::utils::text::for_ui(&file_name(path)))
+                                        .button(crate::utils::text::for_ui(&source_name(path)))
                                         .clicked()
                                     {
                                         ui.close_menu();
@@ -1269,6 +1340,38 @@ impl App {
                             let sign = if self.audio_delay_ms >= 0 { "+" } else { "" };
                             ui.label(format!("{sign}{} ms", self.audio_delay_ms));
                         });
+                        let output_menu = ui.menu_button("Audio output", |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.settings.audio_device.is_none(),
+                                    "System default",
+                                )
+                                .clicked()
+                            {
+                                self.set_audio_device(None);
+                                ui.close_menu();
+                            }
+                            for device in self.audio_devices.clone() {
+                                let response = ui.selectable_label(
+                                    self.settings.audio_device.as_deref() == Some(&device.id),
+                                    crate::utils::text::for_ui(&device.name),
+                                );
+                                if response.clone().on_hover_text(&device.id).clicked() {
+                                    self.set_audio_device(Some(device.id));
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button("Refresh devices").clicked() {
+                                self.audio_devices = Player::output_devices();
+                            }
+                            if !self.player.has_audio_device() {
+                                ui.label("No audio output is active");
+                            }
+                        });
+                        if output_menu.response.clicked() {
+                            self.audio_devices = Player::output_devices();
+                        }
                         if ui.button("Add bookmark").clicked() {
                             self.add_bookmark();
                             ui.close_menu();
@@ -1428,6 +1531,38 @@ impl App {
                             .small(),
                         );
                         ui.separator();
+                        ui.menu_button("Appearance", |ui| {
+                            let mut changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label("Text color");
+                                changed |= ui
+                                    .color_edit_button_srgba_unmultiplied(
+                                        &mut self.settings.subtitle_color,
+                                    )
+                                    .changed();
+                            });
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.settings.subtitle_background,
+                                        0.0..=1.0,
+                                    )
+                                    .text("Background opacity"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut self.settings.subtitle_outline, "Text outline")
+                                .changed();
+                            if ui.button("Reset appearance").clicked() {
+                                self.settings.subtitle_color = [255; 4];
+                                self.settings.subtitle_background = 0.65;
+                                self.settings.subtitle_outline = true;
+                                changed = true;
+                            }
+                            if changed {
+                                self.appearance_settings_dirty = true;
+                            }
+                        });
                         if let Some(info) = info.as_ref() {
                             if !info.subtitle_tracks.is_empty() {
                                 ui.menu_button("Internal tracks", |ui| {
@@ -1578,11 +1713,16 @@ impl App {
                                 egui::Slider::new(&mut self.saturation, 0.0..=2.0)
                                     .text("Saturation"),
                             );
+                            let gamma = ui.add(
+                                egui::Slider::new(&mut self.settings.gamma, 0.4..=3.0)
+                                    .text("Gamma"),
+                            );
                             let zoom =
                                 ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom"));
                             if brightness.changed()
                                 || contrast.changed()
                                 || saturation.changed()
+                                || gamma.changed()
                                 || zoom.changed()
                             {
                                 self.flash("Picture adjustments updated");
@@ -1591,6 +1731,7 @@ impl App {
                                 self.brightness = 0.0;
                                 self.contrast = 1.0;
                                 self.saturation = 1.0;
+                                self.settings.gamma = 1.0;
                                 self.zoom = 1.0;
                                 self.flash("Picture adjustments reset");
                             }
@@ -1718,6 +1859,11 @@ impl App {
                         self.last_bottom_inset,
                         self.subtitle_offset,
                         self.subtitle_scale,
+                        controls::SubtitleStyle {
+                            color: self.settings.subtitle_color,
+                            background: self.settings.subtitle_background,
+                            outline: self.settings.subtitle_outline,
+                        },
                         line,
                     );
                 }
@@ -1777,7 +1923,7 @@ impl App {
                     }
                     let name = info
                         .as_ref()
-                        .map(|i| file_name(std::path::Path::new(&i.path)))
+                        .map(|i| source_name(std::path::Path::new(&i.path)))
                         .unwrap_or_default();
                     // The bar draws left to right, so a Persian file name needs
                     // the shaping and bidi pass to read correctly.
@@ -1792,6 +1938,7 @@ impl App {
                         looping: sync.is_looping(),
                         file_name: if has_file { Some(&name) } else { None },
                         audio: info.as_ref().map(|i| i.has_audio).unwrap_or(false),
+                        audio_waveform: self.player.audio_waveform(),
                         ab_loop: match (self.ab_a, self.ab_b) {
                             (Some(a), Some(b)) if a != b => Some((a.min(b), a.max(b))),
                             _ => None,
@@ -1895,7 +2042,7 @@ impl App {
                             let rows: Vec<(String, String)> = if let Some(info) = info.as_ref() {
                                 let audio = self.player.has_audio_device();
                                 vec![
-                                    ("File".into(), file_name(std::path::Path::new(&info.path))),
+                                    ("File".into(), source_name(std::path::Path::new(&info.path))),
                                     ("Resolution".into(), format_size(info.width, info.height)),
                                     ("Duration".into(), format_time(info.duration)),
                                     ("Frame rate".into(), format!("{:.2}", info.frame_rate)),
@@ -1911,7 +2058,10 @@ impl App {
                                     (
                                         "Audio device".into(),
                                         if audio {
-                                            "active".into()
+                                            self.player
+                                                .audio_device_name()
+                                                .unwrap_or("active")
+                                                .into()
                                         } else {
                                             "unavailable".into()
                                         },
@@ -2142,6 +2292,11 @@ impl App {
                     }
                 });
         }
+
+        if self.appearance_settings_dirty && !ctx.input(|input| input.pointer.any_down()) {
+            self.settings.save();
+            self.appearance_settings_dirty = false;
+        }
     }
 
     // --------------------------------------------------------------- render
@@ -2149,26 +2304,29 @@ impl App {
     /// How often the UI needs to repaint: the video's own frame rate while
     /// playing (a new picture only exists once the decoder produced a frame), a
     /// fast heartbeat when paused so scrubbing stays responsive, and a slow one
-    /// when there is nothing to show.
+    /// when there is nothing to show. egui's own request (menus settling, text
+    /// cursor, animations) can shorten any of these.
     fn repaint_interval(&self) -> Duration {
-        if !self.player.sync().is_playing() {
-            return if self.player.info().is_some() {
+        let video = if !self.player.sync().is_playing() {
+            if self.player.info().is_some() {
                 Duration::from_millis(16)
             } else {
                 Duration::from_millis(100)
-            };
-        }
-        let fps = self
-            .player
-            .info()
-            .map(|i| i.frame_rate)
-            .filter(|f| (1.0..=240.0).contains(f))
-            .unwrap_or(60.0);
-        // Twice the frame rate: cheap next to spinning at the GPU's limit, and
-        // fast enough that a repaint never lands just before the next frame
-        // arrives and skips it.
-        Duration::from_secs_f64(0.5 / fps)
-            .clamp(Duration::from_millis(8), Duration::from_millis(100))
+            }
+        } else {
+            let fps = self
+                .player
+                .info()
+                .map(|i| i.frame_rate)
+                .filter(|f| (1.0..=240.0).contains(f))
+                .unwrap_or(60.0);
+            // Twice the frame rate: cheap next to spinning at the GPU's limit,
+            // and fast enough that a repaint never lands just before the next
+            // frame arrives and skips it.
+            Duration::from_secs_f64(0.5 / fps)
+                .clamp(Duration::from_millis(8), Duration::from_millis(100))
+        };
+        video.min(self.ui_repaint_delay)
     }
 
     fn render(&mut self) {
@@ -2186,20 +2344,46 @@ impl App {
             // Collect the newest decoded frame and push it to the texture
             // *during* the egui frame so egui tracks it in textures_delta.
             self.player.poll();
-            if let Some(mut frame) = self.player.take_frame_owned() {
-                adjust_frame_rgba(
-                    &mut frame.data,
-                    self.brightness,
-                    self.contrast,
-                    self.saturation,
-                );
-                self.texture
-                    .upload(ctx, frame.width, frame.height, &frame.data);
-                // Kept for "save frame" until the next picture replaces it.
-                self.last_frame = Some((frame.width, frame.height, frame.data));
+            let adjustments = [
+                self.brightness,
+                self.contrast,
+                self.saturation,
+                self.settings.gamma,
+            ];
+            let mut new_frame = false;
+            if let Some(frame) = self.player.take_frame_owned() {
+                self.source_frame = Some(frame);
+                new_frame = true;
+            }
+            if new_frame || adjustments != self.applied_adjustments {
+                if let Some(frame) = self.source_frame.as_ref() {
+                    let mut pixels = self
+                        .last_frame
+                        .take()
+                        .map(|(_, _, data)| data)
+                        .unwrap_or_default();
+                    pixels.clear();
+                    pixels.extend_from_slice(&frame.data);
+                    adjust_frame_rgba(
+                        &mut pixels,
+                        self.brightness,
+                        self.contrast,
+                        self.saturation,
+                        self.settings.gamma,
+                    );
+                    self.texture.upload(ctx, frame.width, frame.height, &pixels);
+                    // Kept for "save frame" until the next picture replaces it.
+                    self.last_frame = Some((frame.width, frame.height, pixels));
+                }
+                self.applied_adjustments = adjustments;
             }
             self.build_ui(ctx);
         });
+        self.ui_repaint_delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|output| output.repaint_delay)
+            .unwrap_or(Duration::MAX);
         egui_state.handle_platform_output(&window, full_output.platform_output);
         self.egui_state = Some(egui_state);
 
@@ -2421,11 +2605,31 @@ fn draw_video_textured(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-fn adjust_frame_rgba(data: &mut [u8], brightness: f32, contrast: f32, saturation: f32) {
+fn adjust_frame_rgba(data: &mut [u8], brightness: f32, contrast: f32, saturation: f32, gamma: f32) {
+    if brightness.abs() < 0.001
+        && (contrast - 1.0).abs() < 0.001
+        && (saturation - 1.0).abs() < 0.001
+        && (gamma - 1.0).abs() < 0.001
+    {
+        return;
+    }
+    // Compute the curve once per frame; avoid three powf calls per 4K pixel.
+    let gamma_curve: Option<[u8; 256]> = ((gamma - 1.0).abs() >= 0.001).then(|| {
+        std::array::from_fn(|value| {
+            ((value as f32 / 255.0).powf(1.0 / gamma.clamp(0.4, 3.0)) * 255.0).round() as u8
+        })
+    });
     if brightness.abs() < 0.001
         && (contrast - 1.0).abs() < 0.001
         && (saturation - 1.0).abs() < 0.001
     {
+        if let Some(curve) = gamma_curve.as_ref() {
+            for [r, g, b, _] in data.as_chunks_mut::<4>().0 {
+                *r = curve[*r as usize];
+                *g = curve[*g as usize];
+                *b = curve[*b as usize];
+            }
+        }
         return;
     }
     // `as_chunks_mut` keeps the pixel shape in the type: each iteration hands
@@ -2445,12 +2649,37 @@ fn adjust_frame_rgba(data: &mut [u8], brightness: f32, contrast: f32, saturation
         *r8 = (r.clamp(0.0, 1.0) * 255.0).round() as u8;
         *g8 = (g.clamp(0.0, 1.0) * 255.0).round() as u8;
         *b8 = (b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        if let Some(curve) = gamma_curve.as_ref() {
+            *r8 = curve[*r8 as usize];
+            *g8 = curve[*g8 as usize];
+            *b8 = curve[*b8 as usize];
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{controls_visible, ControlAction, ControlBar, ControlState};
+    use super::{adjust_frame_rgba, controls_visible, ControlAction, ControlBar, ControlState};
+
+    #[test]
+    fn picture_adjustments_preserve_alpha_and_gamma_endpoints() {
+        let source = [0, 0, 0, 17, 64, 64, 64, 80, 255, 255, 255, 201];
+        let mut pixels = source;
+        adjust_frame_rgba(&mut pixels, 0.0, 1.0, 1.0, 1.0);
+        assert_eq!(pixels, source);
+
+        adjust_frame_rgba(&mut pixels, 0.0, 1.0, 1.0, 2.0);
+        assert_eq!(&pixels[..4], &source[..4]);
+        assert_eq!(&pixels[8..], &source[8..]);
+        assert!((pixels[4] as i16 - 128).abs() <= 1);
+        assert_eq!(pixels[7], source[7]);
+
+        let mut pixels = [230, 150, 80, 127];
+        adjust_frame_rgba(&mut pixels, 0.1, 1.2, 0.0, 0.6);
+        assert_eq!(pixels[0], pixels[1]);
+        assert_eq!(pixels[1], pixels[2]);
+        assert_eq!(pixels[3], 127);
+    }
 
     fn run_control_frame(
         ctx: &egui::Context,
@@ -2504,6 +2733,7 @@ mod tests {
             looping: false,
             file_name: None,
             audio: true,
+            audio_waveform: [0.0; crate::player::audio::WAVE_BINS],
             ab_loop: None,
         };
         run_control_frame(&ctx, 0.0, Vec::new(), &mut controls_until, &mut bar, &state);

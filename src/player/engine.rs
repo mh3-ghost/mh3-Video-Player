@@ -45,6 +45,14 @@ pub enum Command {
 /// Loaded media metadata for the UI.
 pub type SharedInfo = Arc<Mutex<Option<MediaInfo>>>;
 
+struct PlaybackStart {
+    position: Duration,
+    playing: bool,
+    audio_track: usize,
+    subtitle_track: Option<usize>,
+    ab_loop: Option<(Duration, Duration)>,
+}
+
 pub struct Player {
     sync: SharedSync,
     info: SharedInfo,
@@ -55,6 +63,9 @@ pub struct Player {
     commands: Sender<Command>,
     thread: Option<JoinHandle<()>>,
     audio: Option<AudioOutput>,
+    audio_device: Option<String>,
+    subtitle_track: Option<usize>,
+    ab_loop: Option<(Duration, Duration)>,
     /// Set when the current file is exhausted.
     ended: Arc<AtomicBool>,
     /// Latest decoded frame kept for repaint (so the picture survives a pause).
@@ -77,8 +88,18 @@ pub struct Player {
 
 impl Player {
     pub fn new() -> Self {
+        Self::new_with_device(None)
+    }
+
+    pub fn new_with_device(requested_device: Option<String>) -> Self {
         let (tx, _rx) = mpsc::channel();
-        let audio = AudioOutput::start().ok();
+        let audio = AudioOutput::start_with_device(requested_device.as_deref())
+            .or_else(|error| {
+                crate::utils::logger::warn(&format!("audio output: {error}"));
+                AudioOutput::start()
+            })
+            .ok();
+        let audio_device = audio.as_ref().map(|output| output.device_id.clone());
         let sample_rate = audio.as_ref().map(|a| a.sample_rate).unwrap_or(48_000);
         let sync = Arc::new(Sync::new(sample_rate));
         if let Some(a) = audio.as_ref() {
@@ -94,6 +115,9 @@ impl Player {
             commands: tx,
             thread: None,
             audio,
+            audio_device,
+            subtitle_track: None,
+            ab_loop: None,
             ended: Arc::new(AtomicBool::new(false)),
             last_frame: None,
             volume: 0.8,
@@ -118,6 +142,25 @@ impl Player {
 
     pub fn has_audio_device(&self) -> bool {
         self.audio.is_some()
+    }
+
+    pub fn audio_waveform(&self) -> [f32; crate::player::audio::WAVE_BINS] {
+        self.audio
+            .as_ref()
+            .map(|audio| audio.buffer.waveform())
+            .unwrap_or([0.0; crate::player::audio::WAVE_BINS])
+    }
+
+    pub fn audio_device_name(&self) -> Option<&str> {
+        self.audio.as_ref().map(|audio| audio.device_name.as_str())
+    }
+
+    pub fn audio_device_id(&self) -> Option<&str> {
+        self.audio_device.as_deref()
+    }
+
+    pub fn output_devices() -> Vec<crate::player::audio::OutputDevice> {
+        crate::player::audio::AudioOutput::output_devices()
     }
 
     pub fn volume(&self) -> f32 {
@@ -152,6 +195,36 @@ impl Player {
 
     /// Open a file and start playing it.
     pub fn open(&mut self, path: PathBuf) -> Result<()> {
+        self.open_from(
+            path,
+            PlaybackStart {
+                position: Duration::ZERO,
+                playing: true,
+                audio_track: 0,
+                subtitle_track: None,
+                ab_loop: None,
+            },
+        )
+    }
+
+    fn open_from(&mut self, path: PathBuf, start: PlaybackStart) -> Result<()> {
+        // Prepare every fallible part while the previous stream is still alive.
+        let audio_output = self.audio.as_ref().map(|a| (a.sample_rate, a.channels));
+        let (mut media, mut media_info) = Media::open(
+            path.to_string_lossy().as_ref(),
+            audio_output,
+            self.hardware_decoding,
+        )?;
+        media.set_speed(self.speed_setting)?;
+        if start.audio_track != 0 {
+            media_info.audio_codec = media
+                .set_audio_track(start.audio_track)?
+                .unwrap_or_default();
+            media_info.audio_track = start.audio_track;
+        }
+        media.set_subtitle_track(start.subtitle_track)?;
+        media.set_audio_suppressed(!start.playing);
+
         self.stop_thread();
         if let Some(audio) = self.audio.as_ref() {
             audio.buffer.set_paused(true);
@@ -161,16 +234,10 @@ impl Player {
         self.last_frame = None;
         self.ended.store(false, Ordering::Relaxed);
         self.sync.set_ended(false);
-        self.sync.reset_clock(Duration::ZERO);
+        self.sync.reset_clock(start.position);
         self.sync.set_frame_pts(None);
-
-        // Resample to whatever the output device actually runs at.
-        let audio_output = self.audio.as_ref().map(|a| (a.sample_rate, a.channels));
-        let (media, media_info) = Media::open(
-            path.to_string_lossy().as_ref(),
-            audio_output,
-            self.hardware_decoding,
-        )?;
+        self.subtitle_track = start.subtitle_track;
+        self.ab_loop = start.ab_loop;
         self.sync.set_duration(media_info.duration);
         // The decode thread reads the same info the UI does: the frame rate for
         // stepping and the audio-track list for the track menu.
@@ -180,7 +247,7 @@ impl Player {
         // (Re)build the audio buffer for this file.
         if let Some(a) = self.audio.as_ref() {
             a.buffer.clear();
-            a.buffer.set_paused(false);
+            a.buffer.set_paused(!start.playing);
             a.buffer.set_volume(self.volume);
             a.buffer.set_muted(self.muted);
             self.sync.set_sample_rate(a.sample_rate);
@@ -210,6 +277,20 @@ impl Player {
         let audio_buffer = self.audio.as_ref().map(|a| a.buffer.clone());
         let ended = self.ended.clone();
 
+        // Queue restoration before the worker starts, so a device change never
+        // plays the beginning of the file or briefly resumes a paused session.
+        self.sync.set_speed(self.speed_setting);
+        self.sync.set_playing(start.playing);
+        if !start.position.is_zero() || !start.playing {
+            self.send(Command::Seek(start.position));
+        }
+        if start.subtitle_track.is_some() {
+            self.send(Command::SetSubtitleTrack(start.subtitle_track));
+        }
+        if start.ab_loop.is_some() {
+            self.send(Command::SetAbLoop(start.ab_loop));
+        }
+
         self.thread = Some(std::thread::spawn(move || {
             decode_loop(
                 media,
@@ -223,13 +304,6 @@ impl Player {
             );
         }));
 
-        // The playback rate is a session-wide preference, so the fresh decode
-        // thread has to be told about it (the old channel died with the file).
-        self.sync.set_speed(self.speed_setting);
-        if (self.speed_setting - 1.0).abs() > 0.001 {
-            self.send(Command::SetSpeed(self.speed_setting));
-        }
-        self.sync.set_playing(true);
         self.last_tick = Instant::now();
         Ok(())
     }
@@ -278,6 +352,44 @@ impl Player {
         self.hardware_decoding = enabled;
     }
 
+    /// Replace the output stream and reopen the current file at its position.
+    /// This keeps device selection a live setting without sharing cpal objects
+    /// with the decode thread.
+    pub fn set_audio_device(&mut self, requested_device: Option<String>) -> Result<()> {
+        let requested_device = requested_device.filter(|name| !name.trim().is_empty());
+        let replacement = AudioOutput::start_with_device(requested_device.as_deref())?;
+        let device_id = replacement.device_id.clone();
+        let previous = self.audio.replace(replacement);
+        if let Some(info) = self.info() {
+            let start = PlaybackStart {
+                position: self.sync.position(),
+                playing: self.sync.is_playing(),
+                audio_track: info.audio_track,
+                subtitle_track: self.subtitle_track,
+                ab_loop: self.ab_loop,
+            };
+            let playing = start.playing;
+            if let Some(audio) = previous.as_ref() {
+                audio.buffer.set_paused(true);
+            }
+            if let Err(error) = self.open_from(PathBuf::from(info.path), start) {
+                if let Some(audio) = previous.as_ref() {
+                    audio.buffer.set_paused(!playing);
+                }
+                self.audio = previous;
+                return Err(error);
+            }
+        } else if let Some(audio) = self.audio.as_ref() {
+            self.sync.set_sample_rate(audio.sample_rate);
+            self.sync.set_channels(audio.channels);
+            audio.buffer.set_volume(self.volume);
+            audio.buffer.set_muted(self.muted);
+            audio.buffer.set_sync(self.sync.clone());
+        }
+        self.audio_device = Some(device_id);
+        Ok(())
+    }
+
     /// Step `frames` frames; negative steps backwards. Always ends up paused.
     pub fn step(&self, frames: i32) {
         if frames != 0 {
@@ -296,12 +408,14 @@ impl Player {
     }
 
     /// Read cues from a subtitle stream of the file, `None` to stop reading.
-    pub fn set_subtitle_track(&self, ordinal: Option<usize>) {
+    pub fn set_subtitle_track(&mut self, ordinal: Option<usize>) {
+        self.subtitle_track = ordinal;
         self.send(Command::SetSubtitleTrack(ordinal));
     }
 
     /// Repeat the segment between two positions, or clear it with `None`.
-    pub fn set_ab_loop(&self, range: Option<(Duration, Duration)>) {
+    pub fn set_ab_loop(&mut self, range: Option<(Duration, Duration)>) {
+        self.ab_loop = range;
         self.send(Command::SetAbLoop(range));
     }
 
@@ -456,7 +570,7 @@ fn decode_loop(
     let mut audio_eof = !media.has_audio();
     let has_video = media.has_video();
     let mut video_eof = !has_video;
-    let mut playing = true;
+    let mut playing = sync.is_playing();
     let mut wall_anchor = Instant::now();
     // Frame length for stepping: the file's own rate, with a sane fallback.
     let frame_dur = info
@@ -985,6 +1099,70 @@ fn clamp(d: Duration, max: Duration) -> Duration {
 mod tests {
     use super::*;
 
+    struct TestVideo(PathBuf);
+
+    impl TestVideo {
+        fn new() -> Self {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "mh3-video-player-session-{}-{time}.y4m",
+                std::process::id()
+            ));
+            let mut data = b"YUV4MPEG2 W2 H2 F1:1 Ip A1:1 C420\n".to_vec();
+            for _ in 0..4 {
+                data.extend_from_slice(b"FRAME\n");
+                data.extend_from_slice(&[16, 16, 16, 16, 128, 128]);
+            }
+            std::fs::write(&path, data).expect("write Y4M fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestVideo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn reopening_a_session_preserves_pause_position_and_preferences() -> Result<()> {
+        let video = TestVideo::new();
+        let mut player = test_player(false, Instant::now());
+        player.set_hardware_decoding(false);
+        player.set_speed(1.5);
+        player.set_muted(true);
+        player.set_volume(0.35);
+        player.sync.set_looping(true);
+        let range = (Duration::from_secs(1), Duration::from_secs(3));
+        player.open_from(
+            video.0.clone(),
+            PlaybackStart {
+                position: Duration::from_secs(2),
+                playing: false,
+                audio_track: 0,
+                subtitle_track: None,
+                ab_loop: Some(range),
+            },
+        )?;
+        assert!(!player.sync.is_playing());
+        assert_eq!(player.sync.position(), Duration::from_secs(2));
+        assert_eq!(player.sync.speed(), 1.5);
+        assert!(player.sync.is_looping());
+        assert!(player.muted());
+        assert_eq!(player.volume(), 0.35);
+        assert_eq!(player.ab_loop, Some(range));
+
+        // A failed reopen must leave the previous worker and session intact.
+        assert!(player.open(video.0.with_extension("missing")).is_err());
+        assert!(player.thread.is_some());
+        assert!(!player.sync.is_playing());
+        assert_eq!(player.info().unwrap().path, video.0.to_string_lossy());
+        Ok(())
+    }
+
     fn test_player(audio_clock_driven: bool, now: Instant) -> Player {
         let (commands, _) = mpsc::channel();
         let sync = Arc::new(Sync::new(48_000));
@@ -999,6 +1177,9 @@ mod tests {
             commands,
             thread: None,
             audio: None,
+            audio_device: None,
+            subtitle_track: None,
+            ab_loop: None,
             ended: Arc::new(AtomicBool::new(false)),
             last_frame: None,
             volume: 0.8,

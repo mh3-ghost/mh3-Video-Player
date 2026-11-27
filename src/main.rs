@@ -1,13 +1,28 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Entry point: window, event loop, and the small amount of wiring the UI needs.
 
 mod player;
 mod ui;
 mod utils;
 
+use std::io::Cursor;
 use std::sync::Arc;
 
 use winit::event_loop::EventLoop;
-use winit::window::WindowBuilder;
+use winit::window::{Icon, WindowBuilder};
+
+fn app_icon() -> anyhow::Result<Icon> {
+    let decoder = png::Decoder::new(Cursor::new(include_bytes!(
+        "../assets/mh3-video-player-icon.png"
+    )));
+    let mut reader = decoder.read_info()?;
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut pixels)?;
+    let rgba = pixels[..frame.buffer_size()].to_vec();
+    Icon::from_rgba(rgba, frame.width, frame.height)
+        .map_err(|error| anyhow::anyhow!("invalid application icon: {error}"))
+}
 
 fn main() -> anyhow::Result<()> {
     utils::logger::init_file(utils::settings::Settings::log_path());
@@ -22,6 +37,7 @@ fn main() -> anyhow::Result<()> {
     let window = Arc::new(
         WindowBuilder::new()
             .with_title("MH3 Video Player")
+            .with_window_icon(Some(app_icon()?))
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 780.0))
             .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 400.0))
             .build(&event_loop)?,
