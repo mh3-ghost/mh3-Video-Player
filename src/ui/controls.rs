@@ -107,16 +107,26 @@ pub struct ControlState<'a> {
     pub ab_loop: Option<(std::time::Duration, std::time::Duration)>,
 }
 
+/// Bars in the control-bar waveform.
+const WAVE_BARS: usize = 20;
+
 /// Draw the recent audio output as a mirrored waveform: each bar is the peak
 /// of two history bins, the rightmost bar is the newest and the opacity ramps
-/// up towards it. Silence leaves just the centre line.
-fn audio_waveform(ui: &mut Ui, levels: &[f32; WAVE_BINS], audio: bool) -> Response {
-    const BARS: usize = 20;
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(88.0, 22.0), Sense::hover());
+/// up towards it. Bars jump to a new peak at once and fall back slowly, so the
+/// shape stays readable between paint calls. Silence leaves just the centre
+/// line.
+fn audio_waveform(
+    ui: &mut Ui,
+    levels: &[f32; WAVE_BINS],
+    audio: bool,
+    display: &mut [f32; WAVE_BARS],
+) -> Response {
+    const BARS: usize = WAVE_BARS;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(104.0, 26.0), Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, egui::Rounding::same(5.0), Color::ELEVATED.to_egui());
 
-    let inner = rect.shrink2(Vec2::new(4.0, 5.0));
+    let inner = rect.shrink2(Vec2::new(4.0, 4.0));
     let center_y = inner.center().y;
     let max_half = inner.height() * 0.5;
     let gap = 1.0;
@@ -135,22 +145,30 @@ fn audio_waveform(ui: &mut Ui, levels: &[f32; WAVE_BINS], audio: bool) -> Respon
 
     if audio {
         let bins_per_bar = levels.len() / BARS;
+        // Scale against the loudest recent peak so dense, loud passages still
+        // show their shape instead of pinning every bar near the top. The
+        // floor keeps the reference above noise for quiet material.
+        let loudest = levels.iter().copied().fold(0.0_f32, f32::max).max(0.02);
         for bar in 0..BARS {
             let level = levels[bar * bins_per_bar..(bar + 1) * bins_per_bar]
                 .iter()
                 .copied()
                 .fold(0.0_f32, f32::max);
-            // Map the peak to a 48 dB scale. A linear bar leaves quiet speech
-            // as a barely visible dash; decibels use the whole height.
+            // A gamma curve keeps quiet passages visible without pinning loud
+            // ones to the top; the small floor stops a bar collapsing into an
+            // invisible dash.
             let amplitude = if level > 0.000_1 {
-                ((20.0 * level.log10() + 48.0) / 48.0).clamp(0.0, 1.0)
+                (level / loudest).powf(0.7).clamp(0.06, 1.0)
             } else {
                 0.0
             };
-            if amplitude <= 0.0 {
+            // Jump up immediately, fall back slowly (about a second).
+            let shown = amplitude.max(display[bar] * 0.93);
+            display[bar] = shown;
+            if shown < 0.01 {
                 continue;
             }
-            let half = (max_half * amplitude).max(0.75);
+            let half = (max_half * shown).max(0.75);
             let x = inner.min.x + bar as f32 * (bar_width + gap);
             let alpha = (90.0 + 165.0 * bar as f32 / (BARS - 1) as f32) as u8;
             painter.rect_filled(
@@ -162,6 +180,8 @@ fn audio_waveform(ui: &mut Ui, levels: &[f32; WAVE_BINS], audio: bool) -> Respon
                 egui::Color32::from_rgba_unmultiplied(88, 152, 255, alpha),
             );
         }
+    } else {
+        display.fill(0.0);
     }
 
     response.on_hover_text(if audio {
@@ -178,6 +198,8 @@ pub struct ControlBar {
     scrub_fraction: Option<f32>,
     /// Whether a timeline or volume interaction is currently held.
     interacting: bool,
+    /// Smoothed bar heights, so peaks fall back instead of flickering.
+    wave_display: [f32; WAVE_BARS],
     /// When the last live scrub seek was issued; only used while paused.
     last_scrub_seek: Option<std::time::Instant>,
     preview: Option<egui::TextureHandle>,
@@ -195,6 +217,7 @@ impl ControlBar {
             hover_fraction: None,
             scrub_fraction: None,
             interacting: false,
+            wave_display: [0.0; WAVE_BARS],
             last_scrub_seek: None,
             preview: None,
             preview_key: None,
@@ -203,6 +226,11 @@ impl ControlBar {
 
     pub fn is_interacting(&self) -> bool {
         self.interacting
+    }
+
+    /// Forget the smoothed waveform so a hidden bar does not reappear frozen.
+    pub fn reset_waveform(&mut self) {
+        self.wave_display.fill(0.0);
     }
 
     pub fn preview_position(&self, duration: std::time::Duration) -> Option<std::time::Duration> {
@@ -424,7 +452,12 @@ impl ControlBar {
             if !state.audio {
                 vol.on_hover_text("This file has no audio track");
             }
-            audio_waveform(ui, &state.audio_waveform, state.audio);
+            audio_waveform(
+                ui,
+                &state.audio_waveform,
+                state.audio,
+                &mut self.wave_display,
+            );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, icons::FULLSCREEN, 13.0, "Fullscreen (F11)").clicked() {
@@ -633,4 +666,41 @@ pub fn osd_overlay(painter: &egui::Painter, video: egui::Rect, text: &str, alpha
         galley,
         Color32::from_rgba_unmultiplied(255, 255, 255, (255.0 * a) as u8),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waveform_normalizes_to_the_loudest_peak_and_decays_after_silence() {
+        let mut display = [0.0_f32; WAVE_BARS];
+        let mut levels = [0.0_f32; WAVE_BINS];
+        levels[0] = 0.1;
+        levels[WAVE_BINS / 2] = 0.8;
+        levels[WAVE_BINS - 1] = 0.9;
+
+        egui::__run_test_ui(|ui| {
+            audio_waveform(ui, &levels, true, &mut display);
+        });
+
+        let loudest = display.iter().copied().fold(0.0_f32, f32::max);
+        assert!(loudest > 0.95, "loudest bar should reach the top");
+        assert!(
+            display[0] > 0.06 && display[0] < display[WAVE_BARS / 2],
+            "quiet bins stay visible but below loud ones"
+        );
+
+        let before = display[WAVE_BARS - 1];
+        egui::__run_test_ui(|ui| {
+            audio_waveform(ui, &[0.0; WAVE_BINS], true, &mut display);
+        });
+        assert!(display[WAVE_BARS - 1] < before);
+        assert!(display[WAVE_BARS - 1] > 0.0, "bars fall back slowly");
+
+        egui::__run_test_ui(|ui| {
+            audio_waveform(ui, &levels, false, &mut display);
+        });
+        assert_eq!(display, [0.0; WAVE_BARS]);
+    }
 }

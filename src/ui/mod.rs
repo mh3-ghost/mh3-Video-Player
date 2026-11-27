@@ -1908,6 +1908,9 @@ impl App {
             self.interaction.controls_until,
             self.control_bar.is_interacting(),
         );
+        if !controls_visible {
+            self.control_bar.reset_waveform();
+        }
 
         if controls_visible {
             let panel = egui::TopBottomPanel::bottom("controls")
