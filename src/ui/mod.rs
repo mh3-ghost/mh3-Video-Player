@@ -367,6 +367,7 @@ impl App {
         app.player.sync().set_looping(looping);
         app.player.sync().set_audio_delay(audio_delay_ms);
         app.player.set_hardware_decoding(hardware_decoding);
+        app.player.set_fps_limit(app.settings.fps_limit);
         app.player.set_recent(recent);
         if let Some(window) = app.window.as_ref() {
             window.set_window_level(if always_on_top {
@@ -815,6 +816,19 @@ impl App {
         self.player.sync().set_audio_delay(self.audio_delay_ms);
         let sign = if self.audio_delay_ms >= 0 { "+" } else { "" };
         self.status = format!("Audio delay: {sign}{} ms", self.audio_delay_ms);
+    }
+
+    /// Limit how many pictures per second are presented; 0 means unlimited.
+    fn set_fps_limit(&mut self, limit: u32) {
+        let limit = limit.min(360);
+        self.settings.fps_limit = limit;
+        self.settings.save();
+        self.player.set_fps_limit(limit);
+        self.status = if limit == 0 {
+            "Frame rate: unlimited".to_string()
+        } else {
+            format!("Frame rate limit: {limit} fps")
+        };
     }
 
     fn set_audio_device(&mut self, device: Option<String>) {
@@ -1430,6 +1444,47 @@ impl App {
                             }
                         }
                         ui.separator();
+                        ui.menu_button("Frame rate limit", |ui| {
+                            if let Some(info) = info.as_ref() {
+                                ui.label(format!("Source: {:.2} fps", info.frame_rate));
+                            }
+                            if ui
+                                .selectable_label(self.settings.fps_limit == 0, "Unlimited")
+                                .clicked()
+                            {
+                                self.set_fps_limit(0);
+                            }
+                            for limit in [15u32, 24, 30, 48, 60, 90, 120, 144, 240] {
+                                if ui
+                                    .selectable_label(
+                                        self.settings.fps_limit == limit,
+                                        format!("{limit} fps"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.set_fps_limit(limit);
+                                }
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Custom");
+                                let mut custom = if self.settings.fps_limit == 0 {
+                                    60
+                                } else {
+                                    self.settings.fps_limit
+                                };
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut custom)
+                                            .range(1..=360)
+                                            .suffix(" fps"),
+                                    )
+                                    .changed()
+                                {
+                                    self.set_fps_limit(custom);
+                                }
+                            });
+                        });
                         ui.menu_button("Speed", |ui| {
                             for s in [0.25f32, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
                                 if ui
@@ -2014,12 +2069,19 @@ impl App {
                             } else {
                                 String::new()
                             };
+                            let fps_label = match self.settings.fps_limit {
+                                0 => format!("{} fps", info.frame_rate.round() as u32),
+                                limit => format!(
+                                    "{} fps (limit {limit})",
+                                    info.frame_rate.round() as u32
+                                ),
+                            };
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "{}{}  *  {} fps  *  {}{}",
+                                    "{}{}  *  {}  *  {}{}",
                                     queue,
                                     format_size(info.width, info.height),
-                                    info.frame_rate.round() as u32,
+                                    fps_label,
                                     frame,
                                     info.audio_codec
                                 ))
@@ -2271,6 +2333,13 @@ impl App {
                                     ("Resolution", format!("{}x{}", info.width, info.height)),
                                     ("Duration", format_time(info.duration)),
                                     ("FPS", format!("{:.3}", info.frame_rate)),
+                                    (
+                                        "Frame rate limit",
+                                        match self.settings.fps_limit {
+                                            0 => "Unlimited".to_string(),
+                                            limit => format!("{limit} fps"),
+                                        },
+                                    ),
                                     ("Video codec", info.video_codec.clone()),
                                     (
                                         "Audio codec",
@@ -2323,6 +2392,11 @@ impl App {
                 .map(|i| i.frame_rate)
                 .filter(|f| (1.0..=240.0).contains(f))
                 .unwrap_or(60.0);
+            let fps = fps.min(if self.settings.fps_limit > 0 {
+                f64::from(self.settings.fps_limit)
+            } else {
+                f64::INFINITY
+            });
             // Twice the frame rate: cheap next to spinning at the GPU's limit,
             // and fast enough that a repaint never lands just before the next
             // frame arrives and skips it.

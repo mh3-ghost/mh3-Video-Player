@@ -39,6 +39,8 @@ pub enum Command {
     /// Repeat the segment between two positions. `None` clears the loop.
     /// Handled by the decode thread so it also works while the UI is busy.
     SetAbLoop(Option<(Duration, Duration)>),
+    /// Cap the presented frame rate; 0 removes the cap.
+    SetFpsLimit(u32),
     Shutdown,
 }
 
@@ -74,6 +76,8 @@ pub struct Player {
     muted: bool,
     /// The rate the user last asked for, re-applied to the next file.
     speed_setting: f32,
+    /// Presentation cap in frames per second; 0 is unlimited.
+    fps_limit: u32,
     /// Prefer D3D11VA for the next file; the decoder falls back to software.
     hardware_decoding: bool,
     playlist: Vec<PathBuf>,
@@ -123,6 +127,7 @@ impl Player {
             volume: 0.8,
             muted: false,
             speed_setting: 1.0,
+            fps_limit: 0,
             hardware_decoding: true,
             playlist: Vec::new(),
             last_tick: Instant::now(),
@@ -290,6 +295,7 @@ impl Player {
         if start.ab_loop.is_some() {
             self.send(Command::SetAbLoop(start.ab_loop));
         }
+        self.send(Command::SetFpsLimit(self.fps_limit));
 
         self.thread = Some(std::thread::spawn(move || {
             decode_loop(
@@ -419,6 +425,12 @@ impl Player {
         self.send(Command::SetAbLoop(range));
     }
 
+    /// Cap presentation at `limit` frames per second; 0 removes the cap.
+    pub fn set_fps_limit(&mut self, limit: u32) {
+        self.fps_limit = limit.min(360);
+        self.send(Command::SetFpsLimit(self.fps_limit));
+    }
+
     /// Called by the UI once per frame: collects the newest decoded picture and
     /// advances the clock when there is no audio track.
     pub fn poll(&mut self) {
@@ -514,6 +526,17 @@ fn video_frame_is_late(pts: Duration, position: Duration, frame_duration: Durati
     position.saturating_sub(pts) > frame_duration + Duration::from_millis(8)
 }
 
+/// Whether a picture is too soon after the last one for the configured cap.
+/// The small tolerance keeps a 60 fps cap from rejecting every frame of a
+/// 59.94 fps source just because of timer granularity.
+fn fps_lock_holds(cap: Option<Duration>, last_shown: Option<Instant>, now: Instant) -> bool {
+    const TOLERANCE: Duration = Duration::from_millis(3);
+    match (cap, last_shown) {
+        (Some(cap), Some(last)) => now.saturating_duration_since(last) + TOLERANCE < cap,
+        _ => false,
+    }
+}
+
 /// Hand a picture to the renderer and publish its timestamp so the status bar
 /// can show which frame is on screen. Returns false when the UI is gone.
 fn emit(
@@ -586,6 +609,9 @@ fn decode_loop(
     // A-B repeat handled here so it works while the UI thread is busy: when
     // playback passes `ab_b`, the loop seeks back to `ab_a`.
     let mut ab_loop: Option<(Duration, Duration)> = None;
+    // Presentation cap and the wall-clock time of the last emitted picture.
+    let mut fps_cap: Option<Duration> = None;
+    let mut last_shown_at: Option<Instant> = None;
 
     let spawn_backfill =
         |subs: &Sender<SubtitleEvent>, info: &SharedInfo, ordinal: usize, target: Duration| {
@@ -857,6 +883,13 @@ fn decode_loop(
                         crate::utils::logger::info("A-B loop cleared");
                     }
                 }
+                Ok(Command::SetFpsLimit(limit)) => {
+                    fps_cap = (limit > 0)
+                        .then(|| Duration::from_secs_f64(1.0 / f64::from(limit.min(360))));
+                    // A new cap starts from a clean slate: the next picture is
+                    // due immediately instead of inheriting the old interval.
+                    last_shown_at = None;
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -1068,6 +1101,18 @@ fn decode_loop(
                     pending_video = None;
                     continue;
                 }
+                // The cap is wall-clock based: at 2x speed a 30 fps lock still
+                // shows at most 30 pictures per real second.
+                if playing {
+                    let now = Instant::now();
+                    if fps_lock_holds(fps_cap, last_shown_at, now) {
+                        pending_video = None;
+                        continue;
+                    }
+                    if fps_cap.is_some() {
+                        last_shown_at = Some(now);
+                    }
+                }
                 let frame = pending_video.take().unwrap();
                 if !emit(&out, &sync, frame) {
                     return;
@@ -1185,6 +1230,7 @@ mod tests {
             volume: 0.8,
             muted: false,
             speed_setting: 1.0,
+            fps_limit: 0,
             hardware_decoding: true,
             playlist: Vec::new(),
             last_tick: now,
@@ -1272,6 +1318,24 @@ mod tests {
 
         assert_eq!(player.sync.position(), duration);
         assert!(!player.sync.ended());
+    }
+
+    #[test]
+    fn fps_lock_drops_frames_that_arrive_inside_the_cap() {
+        let start = Instant::now();
+        let cap = Some(Duration::from_millis(16));
+        assert!(!fps_lock_holds(cap, None, start));
+        assert!(fps_lock_holds(
+            cap,
+            Some(start),
+            start + Duration::from_millis(10)
+        ));
+        assert!(!fps_lock_holds(
+            cap,
+            Some(start),
+            start + Duration::from_millis(20)
+        ));
+        assert!(!fps_lock_holds(None, Some(start), start));
     }
 
     #[test]

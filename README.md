@@ -34,6 +34,10 @@ deflate stream inside saved PNGs)
   and the segment between them repeats. The loop window is shaded on the timeline
   and the repeat is driven by the decode thread, so it holds even while the UI is
   busy. This is the tool for learning a passage or comparing two takes.
+- **Frame rate limit** — cap how many pictures per second are drawn, from
+  Playback → Frame rate limit (off, presets such as 24/30/60, or any value up to
+  360). Skipped pictures only affect the screen; audio keeps playing untouched,
+  and lower caps cut GPU/CPU load on fast panels and at high speed.
 - **On-screen display** — volume, mute, speed, seek, subtitle timing and picture
   changes flash briefly in the top-left corner of the picture, so feedback is
   visible without looking down at the status bar.

@@ -50,6 +50,8 @@ pub struct Settings {
     pub volume: f32,
     pub muted: bool,
     pub speed: f32,
+    /// Cap the presented frame rate; 0 means unlimited.
+    pub fps_limit: u32,
     pub looping: bool,
     /// Extra lift for subtitles, as a fraction of the video height above the
     /// default position (0.0 = bottom, higher moves the line up).
@@ -105,6 +107,7 @@ impl Default for Settings {
             volume: 0.8,
             muted: false,
             speed: 1.0,
+            fps_limit: 0,
             looping: false,
             subtitle_offset: 0.0,
             subtitle_delay_ms: 0,
@@ -185,6 +188,13 @@ impl Settings {
                 "volume" => settings.volume = parse_f32(value, settings.volume, 0.0, 3.0),
                 "muted" => settings.muted = value.eq_ignore_ascii_case("true"),
                 "speed" => settings.speed = parse_f32(value, settings.speed, 0.25, 4.0),
+                "fps_limit" => {
+                    settings.fps_limit = value
+                        .parse::<u32>()
+                        .ok()
+                        .unwrap_or(settings.fps_limit)
+                        .min(360)
+                }
                 "looping" => settings.looping = value.eq_ignore_ascii_case("true"),
                 "subtitle_offset" => {
                     settings.subtitle_offset = parse_f32(value, settings.subtitle_offset, 0.0, 0.7)
@@ -358,6 +368,7 @@ impl Settings {
         out.push_str(&format!("volume={:.3}\n", self.volume));
         out.push_str(&format!("muted={}\n", self.muted));
         out.push_str(&format!("speed={:.2}\n", self.speed));
+        out.push_str(&format!("fps_limit={}\n", self.fps_limit));
         out.push_str(&format!("looping={}\n", self.looping));
         out.push_str(&format!("subtitle_offset={:.3}\n", self.subtitle_offset));
         out.push_str(&format!("subtitle_delay_ms={}\n", self.subtitle_delay_ms));
@@ -519,6 +530,7 @@ mod tests {
             subtitle_background: 0.25,
             subtitle_outline: false,
             gamma: 1.7,
+            fps_limit: 60,
             ..Settings::default()
         };
         let loaded = Settings::parse(&settings.serialize());
@@ -527,6 +539,10 @@ mod tests {
         assert_eq!(loaded.subtitle_background, settings.subtitle_background);
         assert_eq!(loaded.subtitle_outline, settings.subtitle_outline);
         assert_eq!(loaded.gamma, settings.gamma);
+        assert_eq!(loaded.fps_limit, 60);
+
+        assert_eq!(Settings::parse("fps_limit=1000\n").fps_limit, 360);
+        assert_eq!(Settings::parse("fps_limit=nope\n").fps_limit, 0);
 
         for color in ["#aبcdefg", "#12345", "#nothex", "#fffffffff"] {
             let corrupt = Settings::parse(&format!("subtitle_color={color}\ngamma=NaN\n"));
