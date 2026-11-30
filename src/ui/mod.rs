@@ -847,6 +847,131 @@ impl App {
         self.flash(self.status.clone());
     }
 
+    /// Turn the picture by `degrees` (90, 180, 270) without leaving the menu.
+    fn rotate_by(&mut self, degrees: u16) {
+        self.rotation = (self.rotation + degrees) % 360;
+        self.settings.rotation = self.rotation;
+        self.settings.save();
+        self.flash(format!("Rotation {}°", self.rotation));
+    }
+
+    fn reset_orientation(&mut self) {
+        self.rotation = 0;
+        self.flip_h = false;
+        self.flip_v = false;
+        self.settings.rotation = 0;
+        self.settings.flip_h = false;
+        self.settings.flip_v = false;
+        self.settings.save();
+        self.flash("Picture orientation reset");
+    }
+
+    /// Shared by the View menu and the context menu: orientation controls.
+    fn orientation_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Rotate 90°").clicked() {
+            self.rotate_by(90);
+        }
+        if ui.button("Rotate 180°").clicked() {
+            self.rotate_by(180);
+        }
+        if ui.button("Rotate 270°").clicked() {
+            self.rotate_by(270);
+        }
+        ui.separator();
+        if ui.checkbox(&mut self.flip_h, "Flip horizontal").changed() {
+            self.settings.flip_h = self.flip_h;
+            self.settings.save();
+            self.flash(if self.flip_h {
+                "Flip horizontal on"
+            } else {
+                "Flip horizontal off"
+            });
+        }
+        if ui.checkbox(&mut self.flip_v, "Flip vertical").changed() {
+            self.settings.flip_v = self.flip_v;
+            self.settings.save();
+            self.flash(if self.flip_v {
+                "Flip vertical on"
+            } else {
+                "Flip vertical off"
+            });
+        }
+        if ui.button("Reset").clicked() {
+            self.reset_orientation();
+        }
+    }
+
+    /// Shared by the View menu and the context menu: picture sliders.
+    fn adjustments_menu(&mut self, ui: &mut egui::Ui) {
+        let brightness =
+            ui.add(egui::Slider::new(&mut self.brightness, -0.5..=0.5).text("Brightness"));
+        let contrast = ui.add(egui::Slider::new(&mut self.contrast, 0.5..=2.0).text("Contrast"));
+        let saturation =
+            ui.add(egui::Slider::new(&mut self.saturation, 0.0..=2.0).text("Saturation"));
+        let gamma = ui.add(egui::Slider::new(&mut self.settings.gamma, 0.4..=3.0).text("Gamma"));
+        let zoom = ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom"));
+        if brightness.changed()
+            || contrast.changed()
+            || saturation.changed()
+            || gamma.changed()
+            || zoom.changed()
+        {
+            self.flash("Picture adjustments updated");
+        }
+        if ui.button("Reset").clicked() {
+            self.brightness = 0.0;
+            self.contrast = 1.0;
+            self.saturation = 1.0;
+            self.settings.gamma = 1.0;
+            self.zoom = 1.0;
+            self.flash("Picture adjustments reset");
+        }
+        self.settings.brightness = self.brightness;
+        self.settings.contrast = self.contrast;
+        self.settings.saturation = self.saturation;
+        self.settings.zoom = self.zoom;
+    }
+
+    /// Shared by the Playback menu and the context menu: the fps cap list.
+    fn fps_limit_menu(&mut self, ui: &mut egui::Ui, source_fps: Option<f64>) {
+        if let Some(fps) = source_fps {
+            ui.label(format!("Source: {fps:.2} fps"));
+        }
+        if ui
+            .selectable_label(self.settings.fps_limit == 0, "Unlimited")
+            .clicked()
+        {
+            self.set_fps_limit(0);
+        }
+        for limit in [15u32, 24, 30, 48, 60, 90, 120, 144, 240] {
+            if ui
+                .selectable_label(self.settings.fps_limit == limit, format!("{limit} fps"))
+                .clicked()
+            {
+                self.set_fps_limit(limit);
+            }
+        }
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Custom");
+            let mut custom = if self.settings.fps_limit == 0 {
+                60
+            } else {
+                self.settings.fps_limit
+            };
+            if ui
+                .add(
+                    egui::DragValue::new(&mut custom)
+                        .range(1..=360)
+                        .suffix(" fps"),
+                )
+                .changed()
+            {
+                self.set_fps_limit(custom);
+            }
+        });
+    }
+
     fn set_always_on_top(&mut self, on: bool) {
         self.always_on_top = on;
         self.settings.always_on_top = on;
@@ -885,6 +1010,106 @@ impl App {
         } else {
             format!("Frame rate limit: {limit} fps")
         };
+    }
+
+    /// Right-click menu on the picture. Kept to actions that are useful in the
+    /// moment; the menu bar still holds the full set.
+    fn video_context_menu(&mut self, response: &egui::Response, has_file: bool, playing: bool) {
+        response.context_menu(|ui| {
+            if ui.button("Open...   Ctrl+O").clicked() {
+                ui.close_menu();
+                self.pick_file();
+            }
+            if ui.button("Open URL...").clicked() {
+                ui.close_menu();
+                self.open_url_dialog();
+            }
+            if ui.button("Add files to playlist...").clicked() {
+                ui.close_menu();
+                self.add_files();
+            }
+            ui.separator();
+            if !has_file {
+                ui.checkbox(&mut self.show_playlist, "Playlist panel   Ctrl+L");
+                ui.separator();
+                if ui.button("Fullscreen   F11").clicked() {
+                    ui.close_menu();
+                    self.toggle_fullscreen();
+                }
+                let mut aot = self.always_on_top;
+                if ui.checkbox(&mut aot, "Always on top").changed() {
+                    self.set_always_on_top(aot);
+                }
+                ui.separator();
+                ui.checkbox(&mut self.show_stats, "Playback statistics   S");
+                ui.checkbox(&mut self.show_media_info, "Media information");
+                if ui.button("Keyboard shortcuts   F1").clicked() {
+                    ui.close_menu();
+                    self.show_shortcuts = true;
+                }
+                return;
+            }
+
+            let play_label = if playing {
+                "Pause   Space"
+            } else {
+                "Play   Space"
+            };
+            if ui.button(play_label).clicked() {
+                ui.close_menu();
+                self.player.toggle_play();
+            }
+            if ui.button("Stop").clicked() {
+                ui.close_menu();
+                self.player.stop();
+            }
+            if ui.button("Save frame as PNG   P").clicked() {
+                ui.close_menu();
+                self.save_frame();
+            }
+            if ui.button("Add bookmark").clicked() {
+                ui.close_menu();
+                self.add_bookmark();
+            }
+            ui.separator();
+            if ui.button("Subtitles on / off   V").clicked() {
+                ui.close_menu();
+                self.toggle_subtitles();
+            }
+            ui.checkbox(&mut self.show_playlist, "Playlist panel   Ctrl+L");
+            ui.separator();
+            if ui.button("Fullscreen   F11").clicked() {
+                ui.close_menu();
+                self.toggle_fullscreen();
+            }
+            let mut aot = self.always_on_top;
+            if ui.checkbox(&mut aot, "Always on top").changed() {
+                self.set_always_on_top(aot);
+            }
+            ui.separator();
+            ui.menu_button("Video fit", |ui| {
+                for (label, fit) in [
+                    ("Fit (keep aspect)", VideoFit::Fit),
+                    ("Stretch", VideoFit::Stretch),
+                    ("Fill (crop)", VideoFit::Fill),
+                ] {
+                    if ui.selectable_label(self.video_fit == fit, label).clicked() {
+                        self.set_video_fit(fit);
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button("Rotation / Flip", |ui| self.orientation_menu(ui));
+            ui.menu_button("Adjustments", |ui| self.adjustments_menu(ui));
+            ui.menu_button("Frame rate limit", |ui| self.fps_limit_menu(ui, None));
+            ui.separator();
+            ui.checkbox(&mut self.show_stats, "Playback statistics   S");
+            ui.checkbox(&mut self.show_media_info, "Media information");
+            if ui.button("Keyboard shortcuts   F1").clicked() {
+                ui.close_menu();
+                self.show_shortcuts = true;
+            }
+        });
     }
 
     fn set_audio_device(&mut self, device: Option<String>) {
@@ -1666,45 +1891,7 @@ impl App {
                         }
                         ui.separator();
                         ui.menu_button("Frame rate limit", |ui| {
-                            if let Some(info) = info.as_ref() {
-                                ui.label(format!("Source: {:.2} fps", info.frame_rate));
-                            }
-                            if ui
-                                .selectable_label(self.settings.fps_limit == 0, "Unlimited")
-                                .clicked()
-                            {
-                                self.set_fps_limit(0);
-                            }
-                            for limit in [15u32, 24, 30, 48, 60, 90, 120, 144, 240] {
-                                if ui
-                                    .selectable_label(
-                                        self.settings.fps_limit == limit,
-                                        format!("{limit} fps"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.set_fps_limit(limit);
-                                }
-                            }
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label("Custom");
-                                let mut custom = if self.settings.fps_limit == 0 {
-                                    60
-                                } else {
-                                    self.settings.fps_limit
-                                };
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut custom)
-                                            .range(1..=360)
-                                            .suffix(" fps"),
-                                    )
-                                    .changed()
-                                {
-                                    self.set_fps_limit(custom);
-                                }
-                            });
+                            self.fps_limit_menu(ui, info.as_ref().map(|i| i.frame_rate))
                         });
                         ui.menu_button("Speed", |ui| {
                             for s in [0.25f32, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
@@ -1928,94 +2115,8 @@ impl App {
                                 }
                             }
                         });
-                        ui.menu_button("Rotation / Flip", |ui| {
-                            if ui.button("Rotate 90°").clicked() {
-                                self.rotation = (self.rotation + 90) % 360;
-                                self.settings.rotation = self.rotation;
-                                self.settings.save();
-                                self.flash(format!("Rotation {}°", self.rotation));
-                            }
-                            if ui.button("Rotate 180°").clicked() {
-                                self.rotation = (self.rotation + 180) % 360;
-                                self.settings.rotation = self.rotation;
-                                self.settings.save();
-                                self.flash(format!("Rotation {}°", self.rotation));
-                            }
-                            if ui.button("Rotate 270°").clicked() {
-                                self.rotation = (self.rotation + 270) % 360;
-                                self.settings.rotation = self.rotation;
-                                self.settings.save();
-                                self.flash(format!("Rotation {}°", self.rotation));
-                            }
-                            ui.separator();
-                            if ui.checkbox(&mut self.flip_h, "Flip horizontal").changed() {
-                                self.settings.flip_h = self.flip_h;
-                                self.settings.save();
-                                self.flash(if self.flip_h {
-                                    "Flip horizontal on"
-                                } else {
-                                    "Flip horizontal off"
-                                });
-                            }
-                            if ui.checkbox(&mut self.flip_v, "Flip vertical").changed() {
-                                self.settings.flip_v = self.flip_v;
-                                self.settings.save();
-                                self.flash(if self.flip_v {
-                                    "Flip vertical on"
-                                } else {
-                                    "Flip vertical off"
-                                });
-                            }
-                            if ui.button("Reset").clicked() {
-                                self.rotation = 0;
-                                self.flip_h = false;
-                                self.flip_v = false;
-                                self.settings.rotation = 0;
-                                self.settings.flip_h = false;
-                                self.settings.flip_v = false;
-                                self.settings.save();
-                                self.flash("Picture orientation reset");
-                            }
-                        });
-                        ui.menu_button("Adjustments", |ui| {
-                            let brightness = ui.add(
-                                egui::Slider::new(&mut self.brightness, -0.5..=0.5)
-                                    .text("Brightness"),
-                            );
-                            let contrast = ui.add(
-                                egui::Slider::new(&mut self.contrast, 0.5..=2.0).text("Contrast"),
-                            );
-                            let saturation = ui.add(
-                                egui::Slider::new(&mut self.saturation, 0.0..=2.0)
-                                    .text("Saturation"),
-                            );
-                            let gamma = ui.add(
-                                egui::Slider::new(&mut self.settings.gamma, 0.4..=3.0)
-                                    .text("Gamma"),
-                            );
-                            let zoom =
-                                ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom"));
-                            if brightness.changed()
-                                || contrast.changed()
-                                || saturation.changed()
-                                || gamma.changed()
-                                || zoom.changed()
-                            {
-                                self.flash("Picture adjustments updated");
-                            }
-                            if ui.button("Reset").clicked() {
-                                self.brightness = 0.0;
-                                self.contrast = 1.0;
-                                self.saturation = 1.0;
-                                self.settings.gamma = 1.0;
-                                self.zoom = 1.0;
-                                self.flash("Picture adjustments reset");
-                            }
-                            self.settings.brightness = self.brightness;
-                            self.settings.contrast = self.contrast;
-                            self.settings.saturation = self.saturation;
-                            self.settings.zoom = self.zoom;
-                        });
+                        ui.menu_button("Rotation / Flip", |ui| self.orientation_menu(ui));
+                        ui.menu_button("Adjustments", |ui| self.adjustments_menu(ui));
                         ui.separator();
                         ui.checkbox(&mut self.show_stats, "Playback statistics   S");
                         ui.checkbox(&mut self.show_media_info, "Media information");
@@ -2171,6 +2272,10 @@ impl App {
                 }
                 if response.double_clicked() {
                     self.toggle_fullscreen();
+                }
+                self.video_context_menu(&response, has_file, playing);
+                if response.secondary_clicked() {
+                    self.interaction.controls_until = self.started.elapsed().as_secs_f64() + 2.5;
                 }
                 if response.hovered() {
                     let cursor = response.hover_pos();

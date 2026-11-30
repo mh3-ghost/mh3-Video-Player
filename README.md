@@ -82,7 +82,9 @@ deflate stream inside saved PNGs)
 - **UI** — dark theme, auto-hiding control bar, loop toggle, inline volume,
   speed menu, status bar with resolution, fps, the frame on screen (number and
   pts) and codec, playback statistics window,
-  keyboard-shortcut window, fullscreen (F11), drag & drop, recent files.
+  keyboard-shortcut window, fullscreen (F11), drag & drop, recent files, and a
+  right-click context menu on the picture for play/stop, snapshots, bookmarks,
+  fit, rotation, adjustments and the fps cap.
 - **Stable GPU texture** — one video texture is created and then updated in
   place; no per-frame allocation.
 
@@ -177,6 +179,7 @@ Measured results and the test setup are in [the 4K benchmark report](docs/4k-ben
 | `Ctrl+O` | Open file |
 | `S` | Playback statistics |
 | `F1` | Shortcut list |
+| Right click | Context menu on the picture |
 | Double click | Fullscreen |
 
 ## Structure
