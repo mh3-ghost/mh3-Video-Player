@@ -36,7 +36,21 @@ struct Gfx {
 
 impl Gfx {
     fn new(window: &Arc<Window>) -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::default());
+        // D3D12 first: it is the best-supported path on Windows and the Vulkan
+        // driver can wedge after a GPU reset. Fall back to whatever else exists.
+        Self::new_with_backends(window, wgpu::Backends::DX12).or_else(|error| {
+            logger::warn(&format!(
+                "D3D12 unavailable ({error}); trying every backend"
+            ));
+            Self::new_with_backends(window, wgpu::Backends::all())
+        })
+    }
+
+    fn new_with_backends(window: &Arc<Window>, backends: wgpu::Backends) -> anyhow::Result<Self> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
         let surface = instance.create_surface(window.clone())?;
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
