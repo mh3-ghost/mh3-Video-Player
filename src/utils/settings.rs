@@ -11,6 +11,8 @@ use std::time::Duration;
 const MAX_RECENT: usize = 12;
 const MAX_FILE_HISTORY: usize = 100;
 const MAX_BOOKMARKS_PER_FILE: usize = 256;
+/// How many playlist entries are restored between runs.
+const MAX_PLAYLIST: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackHistory {
@@ -99,6 +101,12 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// Selected output device; `None` means the system default.
     pub audio_device: Option<String>,
+    /// Playlist restored on the next start, in order.
+    pub playlist: Vec<PathBuf>,
+    /// Row the playlist last played, restored with it.
+    pub playlist_index: usize,
+    /// Whether the playlist panel was visible.
+    pub playlist_panel: bool,
 }
 
 impl Default for Settings {
@@ -134,6 +142,9 @@ impl Default for Settings {
             last_dir: None,
             recent: Vec::new(),
             audio_device: None,
+            playlist: Vec::new(),
+            playlist_index: 0,
+            playlist_panel: false,
         }
     }
 }
@@ -276,6 +287,14 @@ impl Settings {
                         settings.audio_device = Some(value.to_string());
                     }
                 }
+                "playlist" => {
+                    let path = PathBuf::from(value);
+                    if !value.is_empty() && !settings.playlist.iter().any(|p| p == &path) {
+                        settings.playlist.push(path);
+                    }
+                }
+                "playlist_index" => settings.playlist_index = value.parse().unwrap_or(0),
+                "playlist_panel" => settings.playlist_panel = value.eq_ignore_ascii_case("true"),
                 "history" => {
                     if let Some(history) = parse_history(value) {
                         settings
@@ -304,6 +323,7 @@ impl Settings {
         }
         settings.recent.truncate(MAX_RECENT);
         settings.playback_history.truncate(MAX_FILE_HISTORY);
+        settings.playlist.truncate(MAX_PLAYLIST);
         settings
     }
 
@@ -413,6 +433,11 @@ impl Settings {
         if let Some(device) = &self.audio_device {
             out.push_str(&format!("audio_device={device}\n"));
         }
+        for path in self.playlist.iter().take(MAX_PLAYLIST) {
+            out.push_str(&format!("playlist={}\n", path.display()));
+        }
+        out.push_str(&format!("playlist_index={}\n", self.playlist_index));
+        out.push_str(&format!("playlist_panel={}\n", self.playlist_panel));
         for history in &self.playback_history {
             out.push_str("history=");
             out.push_str(&encode_path(&history.path));
@@ -553,6 +578,38 @@ mod tests {
             Settings::parse("subtitle_color=#12ab34").subtitle_color,
             [18, 171, 52, 255]
         );
+    }
+
+    #[test]
+    fn playlist_order_and_panel_visibility_round_trip() {
+        let settings = Settings {
+            playlist: vec![
+                PathBuf::from(r"C:\Videos\one.mkv"),
+                PathBuf::from("https://example.test/two.m3u8"),
+                PathBuf::from(r"D:\سریال\قسمت ۳.mp4"),
+            ],
+            playlist_index: 2,
+            playlist_panel: true,
+            ..Settings::default()
+        };
+        let loaded = Settings::parse(&settings.serialize());
+        assert_eq!(loaded.playlist, settings.playlist);
+        assert_eq!(loaded.playlist_index, 2);
+        assert!(loaded.playlist_panel);
+
+        // Duplicates collapse, a corrupt index falls back, and the list stops
+        // growing past its limit.
+        let duplicated = Settings::parse("playlist=a.mkv\nplaylist=a.mkv\nplaylist=b.mkv\n");
+        assert_eq!(
+            duplicated.playlist,
+            vec![PathBuf::from("a.mkv"), PathBuf::from("b.mkv")]
+        );
+        assert_eq!(Settings::parse("playlist_index=nope\n").playlist_index, 0);
+        let long = (0..600).fold(String::new(), |mut out, index| {
+            out.push_str(&format!("playlist={index}.mkv\n"));
+            out
+        });
+        assert_eq!(Settings::parse(&long).playlist.len(), 500);
     }
 
     #[test]

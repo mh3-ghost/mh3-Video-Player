@@ -153,6 +153,18 @@ struct Interaction {
     last_cursor: Option<egui::Pos2>,
 }
 
+/// A deferred change from the playlist panel, applied after the rows are drawn.
+enum PlaylistAction {
+    Play(usize),
+    Remove(usize),
+    MoveUp(usize),
+    MoveDown(usize),
+    Add,
+    Save,
+    Load,
+    Clear,
+}
+
 /// The top-level application.
 pub struct App {
     window: Option<Arc<Window>>,
@@ -221,6 +233,8 @@ pub struct App {
     show_shortcuts: bool,
     show_bookmarks: bool,
     show_media_info: bool,
+    /// Playlist side panel.
+    show_playlist: bool,
     exit_requested: bool,
     interaction: Interaction,
     last_repaint: std::time::Instant,
@@ -282,6 +296,7 @@ impl App {
         let recent = settings.recent.clone();
         let window_size = settings.window;
         let hardware_decoding = settings.hardware_decoding;
+        let playlist_panel = settings.playlist_panel;
         let player = Player::new_with_device(settings.audio_device.clone());
         let mut settings = settings;
         if settings.audio_device.is_some()
@@ -348,6 +363,7 @@ impl App {
             show_shortcuts: false,
             show_bookmarks: false,
             show_media_info: false,
+            show_playlist: playlist_panel,
             exit_requested: false,
             interaction: Interaction::default(),
             last_repaint: std::time::Instant::now(),
@@ -378,6 +394,26 @@ impl App {
             if let Some((w, h)) = window_size {
                 let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(w, h));
             }
+        }
+
+        // Bring back the last playlist without starting it. Missing files are
+        // dropped so a deleted or unplugged entry cannot break the panel.
+        app.queue = app
+            .settings
+            .playlist
+            .iter()
+            .filter(|path| is_remote_source(path) || path.is_file())
+            .cloned()
+            .collect();
+        app.queue_index = app
+            .settings
+            .playlist_index
+            .min(app.queue.len().saturating_sub(1));
+        if app.queue.len() > 1 && files.is_empty() {
+            app.status = format!(
+                "Playlist: {} file(s)  -  double-click an entry to play",
+                app.queue.len()
+            );
         }
 
         // Each argument is a playlist entry; the first one starts playing.
@@ -522,6 +558,12 @@ impl App {
             KeyCode::KeyM => {
                 self.player.toggle_mute();
                 self.flash(volume_label(self.player.muted(), self.player.volume()));
+            }
+            KeyCode::KeyL if self.egui_ctx.input(|i| i.modifiers.ctrl) => {
+                self.show_playlist = !self.show_playlist;
+                if self.show_playlist {
+                    self.status = format!("Playlist: {} file(s)", self.queue.len());
+                }
             }
             KeyCode::KeyL => self.toggle_loop(),
             KeyCode::KeyA => self.set_ab_a(),
@@ -1023,6 +1065,171 @@ impl App {
         self.queue_index -= 1;
         let path = self.queue[self.queue_index].clone();
         self.load_path(path);
+    }
+
+    /// Drop a playlist row. Removing the row that is playing moves on to the
+    /// next one so the player does not keep a file the list no longer has.
+    fn remove_queue_entry(&mut self, index: usize) {
+        if index >= self.queue.len() {
+            return;
+        }
+        let was_current = index == self.queue_index;
+        self.queue.remove(index);
+        if self.queue.is_empty() {
+            self.queue_index = 0;
+        } else if index < self.queue_index {
+            self.queue_index -= 1;
+        } else if was_current {
+            self.queue_index = self.queue_index.min(self.queue.len() - 1);
+            let path = self.queue[self.queue_index].clone();
+            self.load_path(path);
+            return;
+        }
+        self.status = format!("Playlist: {} file(s)", self.queue.len());
+    }
+
+    /// Swap a row with its neighbour, keeping the marker on the loaded file.
+    fn move_queue_entry(&mut self, from: usize, to: usize) {
+        if from >= self.queue.len() || to >= self.queue.len() || from == to {
+            return;
+        }
+        self.queue.swap(from, to);
+        if self.queue_index == from {
+            self.queue_index = to;
+        } else if self.queue_index == to {
+            self.queue_index = from;
+        }
+    }
+
+    fn apply_playlist_action(&mut self, action: PlaylistAction) {
+        match action {
+            PlaylistAction::Play(index) => {
+                if let Some(path) = self.queue.get(index).cloned() {
+                    self.queue_index = index;
+                    self.load_path(path);
+                }
+            }
+            PlaylistAction::Remove(index) => self.remove_queue_entry(index),
+            PlaylistAction::MoveUp(index) => {
+                if index > 0 {
+                    self.move_queue_entry(index, index - 1);
+                }
+            }
+            PlaylistAction::MoveDown(index) => self.move_queue_entry(index, index + 1),
+            PlaylistAction::Add => self.add_files(),
+            PlaylistAction::Save => self.save_playlist(),
+            PlaylistAction::Load => self.load_playlist(),
+            PlaylistAction::Clear => {
+                self.queue.clear();
+                self.queue_index = 0;
+                self.status = "Playlist cleared".to_string();
+            }
+        }
+    }
+
+    /// The playlist side panel. Every change is deferred so the rows can borrow
+    /// the queue while they are drawn.
+    fn playlist_panel(&mut self, ctx: &egui::Context) {
+        if !self.show_playlist {
+            return;
+        }
+        let entries = self.queue.clone();
+        let mut actions: Vec<PlaylistAction> = Vec::new();
+        let mut close = false;
+        egui::SidePanel::right("playlist_panel")
+            .resizable(true)
+            .default_width(280.0)
+            .min_width(210.0)
+            .frame(
+                egui::Frame::none()
+                    .fill(Color::PANEL.to_egui())
+                    .inner_margin(8.0),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Playlist ({})", entries.len()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                ui.separator();
+                if entries.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No files in the playlist.")
+                            .color(Color::MUTED.to_egui()),
+                    );
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (index, path) in entries.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                let name = crate::utils::text::for_ui(&source_name(path));
+                                let row = ui
+                                    .selectable_label(
+                                        index == self.queue_index,
+                                        format!("{}. {name}", index + 1),
+                                    )
+                                    .on_hover_text(path.display().to_string());
+                                if row.clicked() {
+                                    actions.push(PlaylistAction::Play(index));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("✕").on_hover_text("Remove").clicked()
+                                        {
+                                            actions.push(PlaylistAction::Remove(index));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                index + 1 < entries.len(),
+                                                egui::Button::new("↓").small(),
+                                            )
+                                            .on_hover_text("Move down")
+                                            .clicked()
+                                        {
+                                            actions.push(PlaylistAction::MoveDown(index));
+                                        }
+                                        if ui
+                                            .add_enabled(index > 0, egui::Button::new("↑").small())
+                                            .on_hover_text("Move up")
+                                            .clicked()
+                                        {
+                                            actions.push(PlaylistAction::MoveUp(index));
+                                        }
+                                    },
+                                );
+                            });
+                        }
+                    });
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Add files...").clicked() {
+                        actions.push(PlaylistAction::Add);
+                    }
+                    if ui.small_button("Save...").clicked() {
+                        actions.push(PlaylistAction::Save);
+                    }
+                    if ui.small_button("Load...").clicked() {
+                        actions.push(PlaylistAction::Load);
+                    }
+                    if ui
+                        .add_enabled(!entries.is_empty(), egui::Button::new("Clear").small())
+                        .clicked()
+                    {
+                        actions.push(PlaylistAction::Clear);
+                    }
+                });
+            });
+        if close {
+            self.show_playlist = false;
+        }
+        for action in actions {
+            self.apply_playlist_action(action);
+        }
     }
 
     /// Open a file or folder dropped onto the window.
@@ -1798,6 +2005,12 @@ impl App {
                         ui.separator();
                         ui.checkbox(&mut self.show_stats, "Playback statistics   S");
                         ui.checkbox(&mut self.show_media_info, "Media information");
+                        if ui
+                            .checkbox(&mut self.show_playlist, "Playlist panel   Ctrl+L")
+                            .changed()
+                        {
+                            self.status = format!("Playlist: {} file(s)", self.queue.len());
+                        }
                     });
 
                     ui.menu_button("Help", |ui| {
@@ -1817,6 +2030,9 @@ impl App {
                     });
                 });
             });
+
+        // ---- playlist panel ----
+        self.playlist_panel(ctx);
 
         // ---- video area ----
         egui::CentralPanel::default()
@@ -2214,6 +2430,7 @@ impl App {
                         ("G / H", "Subtitle delay − / +"),
                         ("Z / X", "Subtitle size − / +"),
                         ("PageUp / PageDown", "Previous / next file"),
+                        ("Ctrl+L", "Playlist panel"),
                         ("S", "Statistics"),
                         ("Double click", "Fullscreen"),
                     ];
@@ -2629,6 +2846,9 @@ impl Drop for App {
             }
         }
         self.settings.recent = self.player.playlist().to_vec();
+        self.settings.playlist = self.queue.clone();
+        self.settings.playlist_index = self.queue_index;
+        self.settings.playlist_panel = self.show_playlist;
         self.settings.save();
     }
 }

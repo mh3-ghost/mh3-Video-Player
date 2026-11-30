@@ -71,9 +71,12 @@ deflate stream inside saved PNGs)
   in the View menu; the choice applies to the next file opened.
 - **Playlist** — open one file, or add several; `PageDown` / `PageUp` walk the
   list and the next file starts by itself when one ends (unless looping is on).
+  `Ctrl+L` (or View → Playlist panel) shows a side panel where entries can be
+  played, reordered, removed or cleared, and the list is restored on the next
+  start. Missing files are dropped when it is restored.
 - **Remembers the session** — volume, mute, rate, looping, audio output, subtitle
-  appearance, picture adjustments, window size, the open-dialog folder and the
-  recent-file list are restored on the next start
+  appearance, picture adjustments, window size, the open-dialog folder, the
+  recent-file list and the playlist are restored on the next start
   (`%APPDATA%\mh3-video-player\settings.txt`). Existing settings from the
   former `video-player` directory are migrated automatically.
 - **UI** — dark theme, auto-hiding control bar, loop toggle, inline volume,
@@ -170,6 +173,7 @@ Measured results and the test setup are in [the 4K benchmark report](docs/4k-ben
 | `G` / `H` | Subtitle delay −100 ms / +100 ms |
 | `Z` / `X` | Subtitle size smaller / larger |
 | `PageUp` / `PageDown` | Previous / next file in the playlist |
+| `Ctrl+L` | Playlist panel |
 | `Ctrl+O` | Open file |
 | `S` | Playback statistics |
 | `F1` | Shortcut list |
