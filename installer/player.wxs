@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="MH3 Video Player" Language="1033" Version="$(var.ProductVersion)" Manufacturer="MH3 Video Player" UpgradeCode="{9B2D90E1-54C4-48D2-B16C-A57BDAA2C568}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Platform="x64" />
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="PlayerIcon" SourceFile="$(var.PayloadDir)\mh3-video-player-icon.ico" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="INSTALLFOLDER" Name="MH3 Video Player" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="ApplicationProgramsFolder" Name="MH3 Video Player" />
+      </Directory>
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="ApplicationFiles" Guid="{4D454D44-624A-43FD-A99C-A1FB72836196}" Win64="yes">
+        <File Id="PlayerExecutable" Source="$(var.PayloadDir)\mh3-video-player.exe" />
+        <File Id="AvcodecDll" Source="$(var.PayloadDir)\avcodec-63.dll" />
+        <File Id="AvdeviceDll" Source="$(var.PayloadDir)\avdevice-63.dll" />
+        <File Id="AvfilterDll" Source="$(var.PayloadDir)\avfilter-12.dll" />
+        <File Id="AvformatDll" Source="$(var.PayloadDir)\avformat-63.dll" />
+        <File Id="AvutilDll" Source="$(var.PayloadDir)\avutil-61.dll" />
+        <File Id="PkgconfDll" Source="$(var.PayloadDir)\pkgconf-8.dll" />
+        <File Id="SwresampleDll" Source="$(var.PayloadDir)\swresample-7.dll" />
+        <File Id="SwscaleDll" Source="$(var.PayloadDir)\swscale-10.dll" />
+        <File Id="Readme" Source="$(var.PayloadDir)\README.md" />
+        <File Id="License" Source="$(var.PayloadDir)\LICENSE" />
+        <File Id="FfmpegLicenses" Source="$(var.PayloadDir)\FFMPEG-LICENSES.txt" />
+        <Shortcut Id="PlayerStartMenuShortcut" Directory="ApplicationProgramsFolder" Name="MH3 Video Player" Description="Play video files" Target="[#PlayerExecutable]" WorkingDirectory="INSTALLFOLDER" Icon="PlayerIcon" IconIndex="0" />
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveApplicationProgramsFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\MH3 Video Player" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </DirectoryRef>
+
+    <Feature Id="ProductFeature" Title="MH3 Video Player" Level="1">
+      <ComponentRef Id="ApplicationFiles" />
+    </Feature>
+  </Product>
+</Wix>

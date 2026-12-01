@@ -1,0 +1,1415 @@
+//! The player: a decode thread that owns the media, plus the shared state the
+//! UI reads.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use crate::player::audio::{AudioBuffer, AudioOutput};
+use crate::player::decoder::{read_subtitle_window, Media, MediaInfo, SubtitleEvent};
+use crate::player::sync::{SharedSync, Sync};
+
+/// A decoded picture handed from the decode thread to the renderer.
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+/// What the UI asks the player to do.
+#[derive(Debug, Clone)]
+pub enum Command {
+    Play,
+    Pause,
+    Stop,
+    Seek(Duration),
+    SeekRelative(f64),
+    SetSpeed(f32),
+    /// Move by this many frames; negative steps back. Stepping pauses first.
+    Step(i32),
+    /// Open the audio stream at this position among the file's audio streams.
+    SetAudioTrack(usize),
+    /// Read cues from this subtitle stream, `None` to stop.
+    SetSubtitleTrack(Option<usize>),
+    /// Repeat the segment between two positions. `None` clears the loop.
+    /// Handled by the decode thread so it also works while the UI is busy.
+    SetAbLoop(Option<(Duration, Duration)>),
+    /// Cap the presented frame rate; 0 removes the cap.
+    SetFpsLimit(u32),
+    /// Blend interlaced lines before the picture is shown.
+    SetDeinterlace(bool),
+    /// Even out quiet and loud passages with FFmpeg's normalizer.
+    SetNormalize(bool),
+    Shutdown,
+}
+
+/// Loaded media metadata for the UI.
+pub type SharedInfo = Arc<Mutex<Option<MediaInfo>>>;
+
+struct PlaybackStart {
+    position: Duration,
+    playing: bool,
+    audio_track: usize,
+    subtitle_track: Option<usize>,
+    ab_loop: Option<(Duration, Duration)>,
+}
+
+pub struct Player {
+    sync: SharedSync,
+    info: SharedInfo,
+    frames: Option<Receiver<Frame>>,
+    subs: Option<Receiver<SubtitleEvent>>,
+    /// Cues collected from the decode thread, taken by the UI each frame.
+    pending_subs: Vec<SubtitleEvent>,
+    commands: Sender<Command>,
+    thread: Option<JoinHandle<()>>,
+    audio: Option<AudioOutput>,
+    audio_device: Option<String>,
+    subtitle_track: Option<usize>,
+    ab_loop: Option<(Duration, Duration)>,
+    /// Set when the current file is exhausted.
+    ended: Arc<AtomicBool>,
+    /// Latest decoded frame kept for repaint (so the picture survives a pause).
+    last_frame: Option<Frame>,
+    volume: f32,
+    muted: bool,
+    /// The rate the user last asked for, re-applied to the next file.
+    speed_setting: f32,
+    /// Presentation cap in frames per second; 0 is unlimited.
+    fps_limit: u32,
+    /// Blend interlaced lines in the decoder.
+    deinterlace: bool,
+    /// Apply the loudness filter in the audio graph.
+    normalize: bool,
+    /// Prefer D3D11VA for the next file; the decoder falls back to software.
+    hardware_decoding: bool,
+    playlist: Vec<PathBuf>,
+    /// Wall-clock anchor used when the file has no audio track.
+    last_tick: Instant,
+    /// Whether audio can drive this file; temporary fallback lives in `Sync`.
+    audio_clock_driven: bool,
+    /// Actual device activity, unaffected by seeks, speed, or audio delay.
+    last_watchdog_samples: u64,
+    last_watchdog_tick: Instant,
+}
+
+impl Player {
+    pub fn new() -> Self {
+        Self::new_with_device(None)
+    }
+
+    pub fn new_with_device(requested_device: Option<String>) -> Self {
+        let (tx, _rx) = mpsc::channel();
+        let audio = AudioOutput::start_with_device(requested_device.as_deref())
+            .or_else(|error| {
+                crate::utils::logger::warn(&format!("audio output: {error}"));
+                AudioOutput::start()
+            })
+            .ok();
+        let audio_device = audio.as_ref().map(|output| output.device_id.clone());
+        let sample_rate = audio.as_ref().map(|a| a.sample_rate).unwrap_or(48_000);
+        let sync = Arc::new(Sync::new(sample_rate));
+        if let Some(a) = audio.as_ref() {
+            sync.set_channels(a.channels);
+            a.buffer.set_sync(sync.clone());
+        }
+        Self {
+            sync,
+            info: Arc::new(Mutex::new(None)),
+            frames: None,
+            subs: None,
+            pending_subs: Vec::new(),
+            commands: tx,
+            thread: None,
+            audio,
+            audio_device,
+            subtitle_track: None,
+            ab_loop: None,
+            ended: Arc::new(AtomicBool::new(false)),
+            last_frame: None,
+            volume: 0.8,
+            muted: false,
+            speed_setting: 1.0,
+            fps_limit: 0,
+            deinterlace: false,
+            normalize: false,
+            hardware_decoding: true,
+            playlist: Vec::new(),
+            last_tick: Instant::now(),
+            audio_clock_driven: false,
+            last_watchdog_samples: 0,
+            last_watchdog_tick: Instant::now(),
+        }
+    }
+
+    pub fn sync(&self) -> SharedSync {
+        self.sync.clone()
+    }
+
+    pub fn info(&self) -> Option<MediaInfo> {
+        self.info.lock().unwrap().clone()
+    }
+
+    pub fn has_audio_device(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    pub fn audio_waveform(&self) -> [f32; crate::player::audio::WAVE_BINS] {
+        self.audio
+            .as_ref()
+            .map(|audio| audio.buffer.waveform())
+            .unwrap_or([0.0; crate::player::audio::WAVE_BINS])
+    }
+
+    pub fn audio_device_name(&self) -> Option<&str> {
+        self.audio.as_ref().map(|audio| audio.device_name.as_str())
+    }
+
+    pub fn audio_device_id(&self) -> Option<&str> {
+        self.audio_device.as_deref()
+    }
+
+    pub fn output_devices() -> Vec<crate::player::audio::OutputDevice> {
+        crate::player::audio::AudioOutput::output_devices()
+    }
+
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    pub fn set_volume(&mut self, v: f32) {
+        self.volume = v.clamp(0.0, 3.0);
+        if let Some(a) = self.audio.as_ref() {
+            a.buffer.set_volume(self.volume);
+        }
+    }
+
+    pub fn muted(&self) -> bool {
+        self.muted
+    }
+
+    pub fn set_muted(&mut self, m: bool) {
+        self.muted = m;
+        if let Some(a) = self.audio.as_ref() {
+            a.buffer.set_muted(m);
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.set_muted(!self.muted);
+    }
+
+    pub fn playlist(&self) -> &[PathBuf] {
+        &self.playlist
+    }
+
+    /// Open a file and start playing it.
+    pub fn open(&mut self, path: PathBuf) -> Result<()> {
+        self.open_from(
+            path,
+            PlaybackStart {
+                position: Duration::ZERO,
+                playing: true,
+                audio_track: 0,
+                subtitle_track: None,
+                ab_loop: None,
+            },
+        )
+    }
+
+    fn open_from(&mut self, path: PathBuf, start: PlaybackStart) -> Result<()> {
+        // Prepare every fallible part while the previous stream is still alive.
+        let audio_output = self.audio.as_ref().map(|a| (a.sample_rate, a.channels));
+        let (mut media, mut media_info) = Media::open(
+            path.to_string_lossy().as_ref(),
+            audio_output,
+            self.hardware_decoding,
+        )?;
+        media.set_speed(self.speed_setting)?;
+        if start.audio_track != 0 {
+            media_info.audio_codec = media
+                .set_audio_track(start.audio_track)?
+                .unwrap_or_default();
+            media_info.audio_track = start.audio_track;
+        }
+        media.set_subtitle_track(start.subtitle_track)?;
+        media.set_audio_suppressed(!start.playing);
+
+        self.stop_thread();
+        if let Some(audio) = self.audio.as_ref() {
+            audio.buffer.set_paused(true);
+            audio.buffer.with_clock_update(|| audio.buffer.clear());
+        }
+        self.sync.set_audio_clock_driven(false);
+        self.last_frame = None;
+        self.ended.store(false, Ordering::Relaxed);
+        self.sync.set_ended(false);
+        self.sync.reset_clock(start.position);
+        self.sync.set_frame_pts(None);
+        self.subtitle_track = start.subtitle_track;
+        self.ab_loop = start.ab_loop;
+        self.sync.set_duration(media_info.duration);
+        // The decode thread reads the same info the UI does: the frame rate for
+        // stepping and the audio-track list for the track menu.
+        let info_copy = media_info.clone();
+        *self.info.lock().unwrap() = Some(info_copy);
+
+        // (Re)build the audio buffer for this file.
+        if let Some(a) = self.audio.as_ref() {
+            a.buffer.clear();
+            a.buffer.set_paused(!start.playing);
+            a.buffer.set_volume(self.volume);
+            a.buffer.set_muted(self.muted);
+            self.sync.set_sample_rate(a.sample_rate);
+            self.sync.set_channels(a.channels);
+            a.buffer.set_sync(self.sync.clone());
+        }
+        // Only the audio device may drive the clock, and only when this file
+        // actually has a track to play. Otherwise the wall clock does it.
+        self.audio_clock_driven = media.has_audio();
+        self.sync.set_audio_clock_driven(self.audio_clock_driven);
+        self.last_watchdog_samples = self.sync.played_samples();
+        self.last_watchdog_tick = Instant::now();
+
+        if !self.playlist.iter().any(|p| p == &path) {
+            self.playlist.push(path.clone());
+        }
+
+        let (tx, rx) = mpsc::channel::<Frame>();
+        self.frames = Some(rx);
+        let (sub_tx, sub_rx) = mpsc::channel::<SubtitleEvent>();
+        self.subs = Some(sub_rx);
+        self.pending_subs.clear();
+
+        let sync = self.sync.clone();
+        let info = self.info.clone();
+        let commands_rx = self.spawn_commands();
+        let audio_buffer = self.audio.as_ref().map(|a| a.buffer.clone());
+        let ended = self.ended.clone();
+
+        // Queue restoration before the worker starts, so a device change never
+        // plays the beginning of the file or briefly resumes a paused session.
+        self.sync.set_speed(self.speed_setting);
+        self.sync.set_playing(start.playing);
+        if !start.position.is_zero() || !start.playing {
+            self.send(Command::Seek(start.position));
+        }
+        if start.subtitle_track.is_some() {
+            self.send(Command::SetSubtitleTrack(start.subtitle_track));
+        }
+        if start.ab_loop.is_some() {
+            self.send(Command::SetAbLoop(start.ab_loop));
+        }
+        self.send(Command::SetFpsLimit(self.fps_limit));
+        self.send(Command::SetDeinterlace(self.deinterlace));
+        self.send(Command::SetNormalize(self.normalize));
+
+        self.thread = Some(std::thread::spawn(move || {
+            decode_loop(
+                media,
+                sync,
+                info,
+                commands_rx,
+                tx,
+                sub_tx,
+                audio_buffer,
+                ended,
+            );
+        }));
+
+        self.last_tick = Instant::now();
+        Ok(())
+    }
+
+    fn spawn_commands(&mut self) -> Receiver<Command> {
+        let (tx, rx) = mpsc::channel();
+        self.commands = tx;
+        rx
+    }
+
+    pub fn send(&self, cmd: Command) {
+        let _ = self.commands.send(cmd);
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.sync.is_playing() {
+            self.send(Command::Pause);
+        } else {
+            if self.sync.ended() || self.ended.load(Ordering::Relaxed) {
+                self.send(Command::Seek(Duration::ZERO));
+                self.sync.set_ended(false);
+            }
+            self.send(Command::Play);
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.send(Command::Stop);
+    }
+
+    /// Pause when playing; does nothing when already stopped.
+    pub fn pause(&mut self) {
+        if self.sync.is_playing() {
+            self.send(Command::Pause);
+        }
+    }
+
+    pub fn seek(&self, target: Duration) {
+        self.send(Command::Seek(target));
+    }
+
+    pub fn seek_relative(&self, seconds: f64) {
+        self.send(Command::SeekRelative(seconds));
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed_setting = speed;
+        self.send(Command::SetSpeed(speed));
+    }
+
+    /// Prefer hardware decoding for files opened from now on.
+    pub fn set_hardware_decoding(&mut self, enabled: bool) {
+        self.hardware_decoding = enabled;
+    }
+
+    /// Replace the output stream and reopen the current file at its position.
+    /// This keeps device selection a live setting without sharing cpal objects
+    /// with the decode thread.
+    pub fn set_audio_device(&mut self, requested_device: Option<String>) -> Result<()> {
+        let requested_device = requested_device.filter(|name| !name.trim().is_empty());
+        let replacement = AudioOutput::start_with_device(requested_device.as_deref())?;
+        let device_id = replacement.device_id.clone();
+        let previous = self.audio.replace(replacement);
+        if let Some(info) = self.info() {
+            let start = PlaybackStart {
+                position: self.sync.position(),
+                playing: self.sync.is_playing(),
+                audio_track: info.audio_track,
+                subtitle_track: self.subtitle_track,
+                ab_loop: self.ab_loop,
+            };
+            let playing = start.playing;
+            if let Some(audio) = previous.as_ref() {
+                audio.buffer.set_paused(true);
+            }
+            if let Err(error) = self.open_from(PathBuf::from(info.path), start) {
+                if let Some(audio) = previous.as_ref() {
+                    audio.buffer.set_paused(!playing);
+                }
+                self.audio = previous;
+                return Err(error);
+            }
+        } else if let Some(audio) = self.audio.as_ref() {
+            self.sync.set_sample_rate(audio.sample_rate);
+            self.sync.set_channels(audio.channels);
+            audio.buffer.set_volume(self.volume);
+            audio.buffer.set_muted(self.muted);
+            audio.buffer.set_sync(self.sync.clone());
+        }
+        self.audio_device = Some(device_id);
+        Ok(())
+    }
+
+    /// Step `frames` frames; negative steps backwards. Always ends up paused.
+    pub fn step(&self, frames: i32) {
+        if frames != 0 {
+            self.send(Command::Step(frames));
+        }
+    }
+
+    /// Replace the recent-file list, e.g. with the one from saved settings.
+    pub fn set_recent(&mut self, paths: Vec<PathBuf>) {
+        self.playlist = paths;
+    }
+
+    /// Switch the audio stream by its position among the file's audio streams.
+    pub fn set_audio_track(&self, ordinal: usize) {
+        self.send(Command::SetAudioTrack(ordinal));
+    }
+
+    /// Read cues from a subtitle stream of the file, `None` to stop reading.
+    pub fn set_subtitle_track(&mut self, ordinal: Option<usize>) {
+        self.subtitle_track = ordinal;
+        self.send(Command::SetSubtitleTrack(ordinal));
+    }
+
+    /// Repeat the segment between two positions, or clear it with `None`.
+    pub fn set_ab_loop(&mut self, range: Option<(Duration, Duration)>) {
+        self.ab_loop = range;
+        self.send(Command::SetAbLoop(range));
+    }
+
+    /// Cap presentation at `limit` frames per second; 0 removes the cap.
+    pub fn set_fps_limit(&mut self, limit: u32) {
+        self.fps_limit = limit.min(360);
+        self.send(Command::SetFpsLimit(self.fps_limit));
+    }
+
+    /// Blend interlaced lines before the picture is shown.
+    pub fn set_deinterlace(&mut self, on: bool) {
+        self.deinterlace = on;
+        self.send(Command::SetDeinterlace(on));
+    }
+
+    /// Even out quiet and loud passages; rebuilds the audio graph in place.
+    pub fn set_normalize(&mut self, on: bool) {
+        self.normalize = on;
+        self.send(Command::SetNormalize(on));
+    }
+
+    /// Called by the UI once per frame: collects the newest decoded picture and
+    /// advances the clock when there is no audio track.
+    pub fn poll(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_tick);
+        self.last_tick = now;
+
+        // Keep only the freshest frame: dropping stale ones keeps A/V in sync.
+        if let Some(rx) = self.frames.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(frame) => self.last_frame = Some(frame),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+
+        self.update_clock(now, dt);
+    }
+
+    fn update_clock(&mut self, now: Instant, dt: Duration) {
+        let samples = self.sync.played_samples();
+        if !self.sync.is_playing() {
+            self.last_watchdog_samples = samples;
+            self.last_watchdog_tick = now;
+            return;
+        }
+
+        if !self.audio_clock_driven {
+            self.sync.set_audio_clock_driven(false);
+        } else if samples != self.last_watchdog_samples {
+            self.last_watchdog_samples = samples;
+            self.last_watchdog_tick = now;
+            // Samples consumed during fallback only signal recovery. Resume
+            // audio timing without counting that wall-time interval twice.
+            self.sync.set_audio_clock_driven(true);
+            return;
+        } else if self.sync.is_audio_clock_driven() {
+            const STALL_LIMIT: Duration = Duration::from_millis(500);
+            if now.duration_since(self.last_watchdog_tick) >= STALL_LIMIT {
+                crate::utils::logger::warn("audio clock stalled; falling back to wall clock");
+                self.sync.set_audio_clock_driven(false);
+            }
+            return;
+        }
+
+        let scaled = Duration::from_secs_f64(dt.as_secs_f64() * self.sync.speed() as f64);
+        self.sync.advance(scaled);
+    }
+
+    pub fn take_frame_owned(&mut self) -> Option<Frame> {
+        self.last_frame.take()
+    }
+
+    /// Cues decoded since the last call.
+    pub fn drain_subtitles(&mut self) -> Vec<SubtitleEvent> {
+        if let Some(rx) = self.subs.as_ref() {
+            while let Ok(event) = rx.try_recv() {
+                self.pending_subs.push(event);
+            }
+        }
+        std::mem::take(&mut self.pending_subs)
+    }
+
+    fn stop_thread(&mut self) {
+        let _ = self.commands.send(Command::Shutdown);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        self.frames = None;
+    }
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.stop_thread();
+    }
+}
+
+/// How far ahead of the audio clock we let the decoder run.
+const VIDEO_AHEAD: Duration = Duration::from_millis(120);
+
+fn video_frame_is_late(pts: Duration, position: Duration, frame_duration: Duration) -> bool {
+    // Wait for early frames at every speed. Only skip a picture once its whole
+    // display interval is behind the clock; do not discard on a fixed ratio.
+    position.saturating_sub(pts) > frame_duration + Duration::from_millis(8)
+}
+
+/// Whether a picture is too soon after the last one for the configured cap.
+/// The small tolerance keeps a 60 fps cap from rejecting every frame of a
+/// 59.94 fps source just because of timer granularity.
+fn fps_lock_holds(cap: Option<Duration>, last_shown: Option<Instant>, now: Instant) -> bool {
+    const TOLERANCE: Duration = Duration::from_millis(3);
+    match (cap, last_shown) {
+        (Some(cap), Some(last)) => now.saturating_duration_since(last) + TOLERANCE < cap,
+        _ => false,
+    }
+}
+
+/// Hand a picture to the renderer and publish its timestamp so the status bar
+/// can show which frame is on screen. Returns false when the UI is gone.
+fn emit(
+    out: &Sender<Frame>,
+    sync: &SharedSync,
+    frame: crate::player::decoder::DecodedVideo,
+) -> bool {
+    sync.set_frame_pts(frame.pts);
+    out.send(Frame {
+        width: frame.width,
+        height: frame.height,
+        data: frame.data,
+    })
+    .is_ok()
+}
+
+/// "frame 123 pts 5.125s", the shape of every frame log line.
+fn frame_line(pts: Option<Duration>, fps: f64) -> String {
+    match pts {
+        Some(pts) => format!(
+            "frame {} pts {:.3}s",
+            (pts.as_secs_f64() * fps).round() as u64,
+            pts.as_secs_f64()
+        ),
+        None => "frame ? pts ?".to_string(),
+    }
+}
+
+/// `m:ss.mmm`, used in the A-B loop log lines.
+fn format_clock(d: Duration) -> String {
+    let total_ms = d.as_millis();
+    let minutes = total_ms / 60_000;
+    let seconds = (total_ms % 60_000) / 1000;
+    let millis = total_ms % 1000;
+    format!("{minutes}:{seconds:02}.{millis:03}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_loop(
+    mut media: Media,
+    sync: SharedSync,
+    info: SharedInfo,
+    commands: Receiver<Command>,
+    out: Sender<Frame>,
+    subs: Sender<SubtitleEvent>,
+    audio: Option<Arc<AudioBuffer>>,
+    ended: Arc<AtomicBool>,
+) {
+    let mut pending_video: Option<crate::player::decoder::DecodedVideo> = None;
+    // After a seek, frames/samples older than this are decoded and thrown
+    // away. A keyframe seek lands *before* the target, so without this the
+    // picture would race forward through the pre-roll GOP until it catches up.
+    let mut hide_before: Option<Duration> = None;
+    let mut audio_eof = !media.has_audio();
+    let has_video = media.has_video();
+    let mut video_eof = !has_video;
+    let mut playing = sync.is_playing();
+    let mut wall_anchor = Instant::now();
+    // Frame length for stepping: the file's own rate, with a sane fallback.
+    let frame_dur = info
+        .lock()
+        .ok()
+        .and_then(|guard| guard.as_ref().map(|i| i.frame_rate))
+        .filter(|fps| *fps > 0.5)
+        .map(|fps| Duration::from_secs_f64(1.0 / fps))
+        .unwrap_or(Duration::from_millis(42));
+    let mut step_pending: i32 = 0;
+    let fps = 1.0 / frame_dur.as_secs_f64();
+    let mut active_sub: Option<usize> = None;
+    // A-B repeat handled here so it works while the UI thread is busy: when
+    // playback passes `ab_b`, the loop seeks back to `ab_a`.
+    let mut ab_loop: Option<(Duration, Duration)> = None;
+    // Presentation cap and the wall-clock time of the last emitted picture.
+    let mut fps_cap: Option<Duration> = None;
+    let mut last_shown_at: Option<Instant> = None;
+
+    let spawn_backfill =
+        |subs: &Sender<SubtitleEvent>, info: &SharedInfo, ordinal: usize, target: Duration| {
+            let path = info
+                .lock()
+                .ok()
+                .and_then(|guard| guard.as_ref().map(|entry| entry.path.clone()));
+            if let Some(path) = path {
+                let from = target.saturating_sub(Duration::from_secs(20));
+                let to = target + Duration::from_secs(10);
+                let tx = subs.clone();
+                std::thread::spawn(
+                    move || match read_subtitle_window(&path, ordinal, from, to) {
+                        Ok(cues) => {
+                            for cue in cues {
+                                if tx.send(cue).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) => crate::utils::logger::warn(&format!("subtitle backfill: {e}")),
+                    },
+                );
+            }
+        };
+
+    loop {
+        // ---- commands ----
+        loop {
+            match commands.try_recv() {
+                Ok(Command::Shutdown) => return,
+                Ok(Command::Play) => {
+                    playing = true;
+                    media.set_audio_suppressed(false);
+                    sync.set_playing(true);
+                    if let Some(a) = audio.as_ref() {
+                        a.set_paused(false);
+                    }
+                    wall_anchor = Instant::now();
+                }
+                Ok(Command::Pause) => {
+                    playing = false;
+                    sync.set_playing(false);
+                    // The device callback keeps draining the ring unless it is
+                    // told not to; with a 300 ms queue that is a third of a
+                    // second of sound running after the picture froze.
+                    if let Some(a) = audio.as_ref() {
+                        a.set_paused(true);
+                    }
+                }
+                Ok(Command::Stop) => {
+                    crate::utils::logger::info(&format!(
+                        "{} (stop)",
+                        frame_line(Some(sync.position()), fps)
+                    ));
+                    playing = false;
+                    sync.set_playing(false);
+                    if let Some(a) = audio.as_ref() {
+                        a.set_paused(true);
+                    }
+                    sync.reset_clock(Duration::ZERO);
+                    if let Some(a) = audio.as_ref() {
+                        a.clear();
+                    }
+                    let _ = media.seek(Duration::ZERO);
+                    pending_video = None;
+                    hide_before = None;
+                    ended.store(false, Ordering::Relaxed);
+                    sync.set_ended(false);
+                    audio_eof = !media.has_audio();
+                    video_eof = !has_video;
+                    if let Some(ord) = active_sub {
+                        spawn_backfill(&subs, &info, ord, Duration::ZERO);
+                    }
+                }
+                Ok(Command::Seek(target)) => {
+                    let target = clamp(target, sync.duration());
+                    let _ = media.seek(target);
+                    media.set_audio_suppressed(!playing);
+                    pending_video = None;
+                    hide_before = Some(target);
+                    if let Some(a) = audio.as_ref() {
+                        a.clear();
+                        a.set_eof(false);
+                        a.set_paused(!playing);
+                    }
+                    sync.reset_clock(target);
+                    sync.set_ended(false);
+                    ended.store(false, Ordering::Relaxed);
+                    audio_eof = !media.has_audio();
+                    video_eof = !has_video;
+                    wall_anchor = Instant::now();
+                    if let Some(ord) = active_sub {
+                        spawn_backfill(&subs, &info, ord, target);
+                    }
+                }
+                Ok(Command::SeekRelative(delta)) => {
+                    let pos = sync.position();
+                    let target = if delta >= 0.0 {
+                        pos + Duration::from_secs_f64(delta)
+                    } else {
+                        pos.saturating_sub(Duration::from_secs_f64(-delta))
+                    };
+                    let target = clamp(target, sync.duration());
+                    let _ = media.seek(target);
+                    media.set_audio_suppressed(!playing);
+                    pending_video = None;
+                    hide_before = Some(target);
+                    if let Some(a) = audio.as_ref() {
+                        a.clear();
+                        a.set_eof(false);
+                        a.set_paused(!playing);
+                    }
+                    sync.reset_clock(target);
+                    sync.set_ended(false);
+                    ended.store(false, Ordering::Relaxed);
+                    audio_eof = !media.has_audio();
+                    video_eof = !has_video;
+                    wall_anchor = Instant::now();
+                    if let Some(ord) = active_sub {
+                        spawn_backfill(&subs, &info, ord, target);
+                    }
+                }
+                Ok(Command::SetSpeed(speed)) => {
+                    let speed = speed.clamp(0.1, 4.0);
+                    let result = if let Some(buffer) = audio.as_ref() {
+                        buffer.with_clock_update(|| {
+                            let position = sync.position();
+                            media.set_speed(speed)?;
+                            buffer.clear();
+                            sync.set_speed(speed);
+                            sync.reset_clock(position);
+                            Ok(())
+                        })
+                    } else {
+                        media.set_speed(speed).map(|()| sync.set_speed(speed))
+                    };
+                    if let Err(e) = result {
+                        crate::utils::logger::warn(&format!("set_speed: {e}"));
+                        continue;
+                    }
+                    if let Some(a) = audio.as_ref() {
+                        a.set_eof(false);
+                        a.set_paused(!playing);
+                    }
+                    // Retimed lookahead was reset with the old audio queue.
+                    audio_eof = !media.has_audio();
+                    wall_anchor = Instant::now();
+                }
+                Ok(Command::Step(frames)) => {
+                    playing = false;
+                    sync.set_playing(false);
+                    if let Some(a) = audio.as_ref() {
+                        a.set_paused(true);
+                    }
+                    if frames > 0 {
+                        step_pending += frames;
+                    } else {
+                        // A decoder cannot walk backwards, so a backwards step
+                        // re-seeks to half a frame before the previous one and
+                        // lets the paused refresh draw that frame.
+                        let back = frame_dur.mul_f64((-frames) as f64 + 0.5);
+                        let target = clamp(sync.position().saturating_sub(back), sync.duration());
+                        let _ = media.seek(target);
+                        media.set_audio_suppressed(true);
+                        pending_video = None;
+                        hide_before = Some(target);
+                        if let Some(a) = audio.as_ref() {
+                            a.clear();
+                            a.set_eof(false);
+                        }
+                        sync.reset_clock(target);
+                        sync.set_ended(false);
+                        ended.store(false, Ordering::Relaxed);
+                        audio_eof = !media.has_audio();
+                        video_eof = !has_video;
+                        if let Some(ord) = active_sub {
+                            spawn_backfill(&subs, &info, ord, target);
+                        }
+                    }
+                }
+                Ok(Command::SetAudioTrack(ordinal)) => {
+                    let pos = sync.position();
+                    match media.set_audio_track(ordinal) {
+                        Ok(codec) => {
+                            crate::utils::logger::info(&format!(
+                                "audio track {ordinal}{}",
+                                codec
+                                    .as_deref()
+                                    .map(|name| format!(" ({name})"))
+                                    .unwrap_or_else(|| " (none)".to_string())
+                            ));
+                            if let Ok(mut guard) = info.lock() {
+                                if let Some(entry) = guard.as_mut() {
+                                    entry.audio_track = ordinal;
+                                    entry.has_audio = codec.is_some();
+                                    entry.audio_codec = codec.unwrap_or_default();
+                                }
+                            }
+                            if let Some(buffer) = audio.as_ref() {
+                                buffer.clear();
+                                buffer.set_eof(false);
+                                buffer.set_paused(!playing);
+                            }
+                            // The demuxer has to be moved to the new stream's
+                            // packets, so seek back to where we were.
+                            let _ = media.seek(pos);
+                            media.set_audio_suppressed(!playing);
+                            pending_video = None;
+                            hide_before = Some(pos);
+                            sync.reset_clock(pos);
+                            sync.set_ended(false);
+                            ended.store(false, Ordering::Relaxed);
+                            audio_eof = !media.has_audio();
+                            video_eof = !has_video;
+                            if let Some(ord) = active_sub {
+                                spawn_backfill(&subs, &info, ord, pos);
+                            }
+                        }
+                        Err(e) => {
+                            crate::utils::logger::warn(&format!("audio track {ordinal}: {e}"))
+                        }
+                    }
+                }
+                Ok(Command::SetSubtitleTrack(ordinal)) => {
+                    if let Err(e) = media.set_subtitle_track(ordinal) {
+                        crate::utils::logger::warn(&format!("subtitle track: {e}"));
+                    }
+                    active_sub = ordinal;
+                    // The demuxer only carries what is still ahead, so the lines
+                    // around the playhead are read from a second demuxer on its
+                    // own thread; playback keeps running meanwhile.
+                    if let Some(ordinal) = ordinal {
+                        spawn_backfill(&subs, &info, ordinal, sync.position());
+                    }
+                }
+                Ok(Command::SetAbLoop(range)) => {
+                    // A backwards range is meaningless; normalise by swapping.
+                    ab_loop = range.map(|(a, b)| if a <= b { (a, b) } else { (b, a) });
+                    if let Some((a, b)) = ab_loop {
+                        crate::utils::logger::info(&format!(
+                            "A-B loop set: {} - {}",
+                            format_clock(a),
+                            format_clock(b)
+                        ));
+                        // If the playhead is already outside the window, jump to
+                        // its start so the loop is heard from the beginning.
+                        let pos = sync.position();
+                        if pos < a || pos >= b {
+                            let _ = media.seek(a);
+                            media.set_audio_suppressed(!playing);
+                            pending_video = None;
+                            hide_before = Some(a);
+                            if let Some(buf) = audio.as_ref() {
+                                buf.clear();
+                                buf.set_eof(false);
+                                buf.set_paused(!playing);
+                            }
+                            sync.reset_clock(a);
+                            sync.set_ended(false);
+                            ended.store(false, Ordering::Relaxed);
+                            audio_eof = !media.has_audio();
+                            video_eof = !has_video;
+                            if let Some(ord) = active_sub {
+                                spawn_backfill(&subs, &info, ord, a);
+                            }
+                        }
+                    } else {
+                        crate::utils::logger::info("A-B loop cleared");
+                    }
+                }
+                Ok(Command::SetFpsLimit(limit)) => {
+                    fps_cap = (limit > 0)
+                        .then(|| Duration::from_secs_f64(1.0 / f64::from(limit.min(360))));
+                    // A new cap starts from a clean slate: the next picture is
+                    // due immediately instead of inheriting the old interval.
+                    last_shown_at = None;
+                }
+                Ok(Command::SetDeinterlace(on)) => media.set_deinterlace(on),
+                Ok(Command::SetNormalize(on)) => {
+                    if let Err(error) = media.set_normalize(on) {
+                        crate::utils::logger::warn(&format!("audio normalizer: {error}"));
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => return,
+            }
+        }
+
+        // Subtitle packets become cues as they arrive; the UI keeps them and
+        // only needs them just before they are shown.
+        while let Some(event) = media.next_subtitle_event() {
+            if subs.send(event).is_err() {
+                return;
+            }
+        }
+
+        if !playing {
+            // Frame stepping: hand out exactly one picture per queued step and
+            // move the clock with it, so the timeline follows the picture.
+            if step_pending > 0 {
+                step_pending -= 1;
+                if pending_video.is_none() && !video_eof {
+                    pending_video = media.next_video_frame();
+                    if pending_video.is_none() && media.is_eof() {
+                        video_eof = true;
+                    }
+                }
+                if let Some(frame) = pending_video.take() {
+                    let pts = frame.pts;
+                    if let Some(pts) = pts {
+                        sync.reset_clock(pts);
+                    }
+                    if !emit(&out, &sync, frame) {
+                        return;
+                    }
+                    crate::utils::logger::info(&format!("{} (step)", frame_line(pts, fps)));
+                }
+                std::thread::sleep(Duration::from_millis(8));
+                continue;
+            }
+            // A paused player still has to follow a seek: decode up to the
+            // target, throw the keyframe pre-roll away, and hand that single
+            // picture to the renderer instead of leaving the old one on screen.
+            if let Some(hide) = hide_before {
+                media.discard_audio_before_video_refresh(hide);
+                loop {
+                    if pending_video.is_none() {
+                        if video_eof {
+                            break;
+                        }
+                        pending_video = media.next_video_frame();
+                        if pending_video.is_none() {
+                            if media.is_eof() {
+                                video_eof = true;
+                            }
+                            break;
+                        }
+                    }
+                    // A frame without a timestamp cannot be compared, so it is
+                    // taken as "at the target" and shown.
+                    let pts = pending_video.as_ref().and_then(|f| f.pts).unwrap_or(hide);
+                    if pts < hide {
+                        pending_video = None;
+                        continue;
+                    }
+                    if let Some(frame) = pending_video.take() {
+                        hide_before = None;
+                        // Picture and clock must agree: the frame shown can be
+                        // up to one GOP past the requested target.
+                        let pts = frame.pts;
+                        if let Some(pts) = pts {
+                            sync.reset_clock(pts);
+                        }
+                        if !emit(&out, &sync, frame) {
+                            return;
+                        }
+                        crate::utils::logger::info(&format!("{} (seek)", frame_line(pts, fps)));
+                    }
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
+        }
+
+        // ---- position clock ----
+        let pos = sync.video_position();
+        let duration = sync.duration();
+        // A-B repeat: once the clock passes the end of the window, jump back to
+        // its start. Done here (not only in the UI) so it also holds while the
+        // UI thread is busy and for keyboard-driven playback.
+        if let Some((a, b)) = ab_loop {
+            if playing && pos >= b {
+                crate::utils::logger::info(&format!("{} (A-B loop)", frame_line(Some(b), fps)));
+                let _ = media.seek(a);
+                pending_video = None;
+                hide_before = Some(a);
+                if let Some(buf) = audio.as_ref() {
+                    buf.clear();
+                    buf.set_eof(false);
+                }
+                sync.reset_clock(a);
+                sync.set_ended(false);
+                ended.store(false, Ordering::Relaxed);
+                audio_eof = !media.has_audio();
+                video_eof = !has_video;
+                if let Some(ord) = active_sub {
+                    spawn_backfill(&subs, &info, ord, a);
+                }
+                continue;
+            }
+        }
+        // The container duration is an estimate. Keep playing until both
+        // decoders and the device queue are drained, then hold the final
+        // picture through its display interval.
+        if video_eof
+            && audio_eof
+            && audio.as_ref().is_none_or(|buf| buf.buffered() == 0)
+            && (pos >= duration || (!has_video && media.has_audio()))
+        {
+            if sync.is_looping() {
+                // Loop: start over instead of ending.
+                crate::utils::logger::info(&format!(
+                    "{} (loop)",
+                    frame_line(Some(Duration::ZERO), fps)
+                ));
+                let _ = media.seek(Duration::ZERO);
+                if let Some(a) = audio.as_ref() {
+                    a.clear();
+                    a.set_eof(false);
+                    a.set_paused(false);
+                }
+                sync.reset_clock(Duration::ZERO);
+                sync.set_ended(false);
+                ended.store(false, Ordering::Relaxed);
+                audio_eof = !media.has_audio();
+                video_eof = !has_video;
+                pending_video = None;
+                hide_before = None;
+                if let Some(ord) = active_sub {
+                    spawn_backfill(&subs, &info, ord, Duration::ZERO);
+                }
+                continue;
+            }
+            crate::utils::logger::info(&format!(
+                "{} (end of file)",
+                frame_line(Some(duration), fps)
+            ));
+            sync.set_ended(true);
+            ended.store(true, Ordering::Relaxed);
+            sync.set_playing(false);
+            playing = false;
+            if let Some(a) = audio.as_ref() {
+                a.set_eof(true);
+                a.set_paused(true);
+            }
+            continue;
+        }
+
+        // ---- audio: keep ~300ms queued ----
+        if let Some(buf) = audio.as_ref() {
+            // Sized from the device's own rate and channels, not from constants:
+            // a 44.1 kHz mono device queues less, a 96 kHz 5.1 device more.
+            let target = buf.target_samples();
+            let mut guard = 0;
+            while !audio_eof && buf.buffered() < target && guard < 64 {
+                guard += 1;
+                match media.next_audio_block() {
+                    Some(block) => {
+                        // Same pre-roll problem as video: samples that start
+                        // before the seek target must not reach the device.
+                        buf.push(&block.samples)
+                    }
+                    None => {
+                        if media.is_eof() {
+                            audio_eof = true;
+                            buf.set_eof(true);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // ---- video: decode until we are `VIDEO_AHEAD` past the clock ----
+        if pending_video.is_none() && !video_eof {
+            pending_video = media.next_video_frame();
+            // `None` also means "nothing ready right now", so only a real
+            // end-of-container ends the stream.
+            if pending_video.is_none() && media.is_eof() {
+                video_eof = true;
+            }
+        }
+
+        if let Some(frame) = pending_video.as_ref() {
+            // Frames are scheduled against their *own* timestamp. A container
+            // that gives a frame none at all (rare) leaves it due right away,
+            // which is the only sensible fallback.
+            let pts = frame.pts.unwrap_or(pos);
+            // Throw away the pre-roll between the seek's keyframe and the
+            // target, so playback resumes exactly where the seek asked for.
+            if let Some(hide) = hide_before {
+                if pts < hide {
+                    pending_video = None;
+                    continue;
+                }
+                hide_before = None;
+            }
+            let due = pts <= pos + Duration::from_millis(8);
+            if due {
+                if video_frame_is_late(pts, pos, frame_dur) {
+                    pending_video = None;
+                    continue;
+                }
+                // The cap is wall-clock based: at 2x speed a 30 fps lock still
+                // shows at most 30 pictures per real second.
+                if playing {
+                    let now = Instant::now();
+                    if fps_lock_holds(fps_cap, last_shown_at, now) {
+                        pending_video = None;
+                        continue;
+                    }
+                    if fps_cap.is_some() {
+                        last_shown_at = Some(now);
+                    }
+                }
+                let frame = pending_video.take().unwrap();
+                if !emit(&out, &sync, frame) {
+                    return;
+                }
+            } else if pts > pos + VIDEO_AHEAD {
+                // We are ahead of the clock: wait a little.
+                std::thread::sleep(Duration::from_millis(2));
+            } else {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // End of file is detected at the top of the loop, on the next pass.
+        let _ = wall_anchor;
+    }
+}
+
+fn clamp(d: Duration, max: Duration) -> Duration {
+    if max > Duration::ZERO && d > max {
+        max
+    } else {
+        d
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TestVideo(PathBuf);
+
+    impl TestVideo {
+        fn new() -> Self {
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "mh3-video-player-session-{}-{time}.y4m",
+                std::process::id()
+            ));
+            let mut data = b"YUV4MPEG2 W2 H2 F1:1 Ip A1:1 C420\n".to_vec();
+            for _ in 0..4 {
+                data.extend_from_slice(b"FRAME\n");
+                data.extend_from_slice(&[16, 16, 16, 16, 128, 128]);
+            }
+            std::fs::write(&path, data).expect("write Y4M fixture");
+            Self(path)
+        }
+    }
+
+    impl Drop for TestVideo {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn reopening_a_session_preserves_pause_position_and_preferences() -> Result<()> {
+        let video = TestVideo::new();
+        let mut player = test_player(false, Instant::now());
+        player.set_hardware_decoding(false);
+        player.set_speed(1.5);
+        player.set_muted(true);
+        player.set_volume(0.35);
+        player.sync.set_looping(true);
+        let range = (Duration::from_secs(1), Duration::from_secs(3));
+        player.open_from(
+            video.0.clone(),
+            PlaybackStart {
+                position: Duration::from_secs(2),
+                playing: false,
+                audio_track: 0,
+                subtitle_track: None,
+                ab_loop: Some(range),
+            },
+        )?;
+        assert!(!player.sync.is_playing());
+        assert_eq!(player.sync.position(), Duration::from_secs(2));
+        assert_eq!(player.sync.speed(), 1.5);
+        assert!(player.sync.is_looping());
+        assert!(player.muted());
+        assert_eq!(player.volume(), 0.35);
+        assert_eq!(player.ab_loop, Some(range));
+
+        // A failed reopen must leave the previous worker and session intact.
+        assert!(player.open(video.0.with_extension("missing")).is_err());
+        assert!(player.thread.is_some());
+        assert!(!player.sync.is_playing());
+        assert_eq!(player.info().unwrap().path, video.0.to_string_lossy());
+        Ok(())
+    }
+
+    fn test_player(audio_clock_driven: bool, now: Instant) -> Player {
+        let (commands, _) = mpsc::channel();
+        let sync = Arc::new(Sync::new(48_000));
+        sync.set_playing(true);
+        sync.set_audio_clock_driven(audio_clock_driven);
+        Player {
+            sync,
+            info: Arc::new(Mutex::new(None)),
+            frames: None,
+            subs: None,
+            pending_subs: Vec::new(),
+            commands,
+            thread: None,
+            audio: None,
+            audio_device: None,
+            subtitle_track: None,
+            ab_loop: None,
+            ended: Arc::new(AtomicBool::new(false)),
+            last_frame: None,
+            volume: 0.8,
+            muted: false,
+            speed_setting: 1.0,
+            fps_limit: 0,
+            deinterlace: false,
+            normalize: false,
+            hardware_decoding: true,
+            playlist: Vec::new(),
+            last_tick: now,
+            audio_clock_driven,
+            last_watchdog_samples: 0,
+            last_watchdog_tick: now,
+        }
+    }
+
+    #[test]
+    fn watchdog_recovers_audio_without_counting_wall_time_twice() {
+        let start = Instant::now();
+        let mut player = test_player(true, start);
+        player.sync.reset_clock(Duration::from_secs(30));
+        player.sync.set_audio_delay(250);
+        player.update_clock(
+            start + Duration::from_millis(500),
+            Duration::from_millis(500),
+        );
+        assert!(!player.sync.is_audio_clock_driven());
+        assert_eq!(player.sync.position(), Duration::from_millis(29_750));
+        player.update_clock(
+            start + Duration::from_millis(600),
+            Duration::from_millis(100),
+        );
+        player.sync.add_played_samples(4_800 * 2);
+        player.update_clock(
+            start + Duration::from_millis(700),
+            Duration::from_millis(100),
+        );
+        assert!(player.sync.is_audio_clock_driven());
+        assert_eq!(player.sync.position(), Duration::from_millis(29_850));
+        player.sync.add_played_samples(4_800 * 2);
+        player.update_clock(
+            start + Duration::from_millis(800),
+            Duration::from_millis(100),
+        );
+        assert_eq!(player.sync.position(), Duration::from_millis(29_950));
+    }
+
+    #[test]
+    fn audio_delay_does_not_look_like_a_stalled_device() {
+        let start = Instant::now();
+        let mut player = test_player(true, start);
+        player.sync.set_audio_delay(2_000);
+        for step in 1..=20 {
+            player.sync.add_played_samples(4_800 * 2);
+            player.update_clock(
+                start + Duration::from_millis(step * 100),
+                Duration::from_millis(100),
+            );
+            assert!(player.sync.is_audio_clock_driven());
+        }
+    }
+
+    #[test]
+    fn pause_resets_the_watchdog_and_silent_files_use_the_selected_speed() {
+        let start = Instant::now();
+        let mut player = test_player(true, start);
+        player.sync.set_playing(false);
+        player.update_clock(start + Duration::from_secs(10), Duration::from_secs(10));
+        player.sync.set_playing(true);
+        player.update_clock(
+            start + Duration::from_millis(10_100),
+            Duration::from_millis(100),
+        );
+        assert!(player.sync.is_audio_clock_driven());
+        player.audio_clock_driven = false;
+        player.sync.set_speed(0.5);
+        player.update_clock(
+            start + Duration::from_millis(10_200),
+            Duration::from_millis(100),
+        );
+        assert_eq!(player.sync.position(), Duration::from_millis(50));
+    }
+
+    #[test]
+    fn reaching_timeline_end_does_not_end_playback_before_the_decoder() {
+        let mut player = test_player(false, Instant::now());
+        let duration = Duration::from_secs(1);
+        player.sync.set_duration(duration);
+        player.sync.reset_clock(duration);
+
+        player.poll();
+
+        assert_eq!(player.sync.position(), duration);
+        assert!(!player.sync.ended());
+    }
+
+    #[test]
+    fn fps_lock_drops_frames_that_arrive_inside_the_cap() {
+        let start = Instant::now();
+        let cap = Some(Duration::from_millis(16));
+        assert!(!fps_lock_holds(cap, None, start));
+        assert!(fps_lock_holds(
+            cap,
+            Some(start),
+            start + Duration::from_millis(10)
+        ));
+        assert!(!fps_lock_holds(
+            cap,
+            Some(start),
+            start + Duration::from_millis(20)
+        ));
+        assert!(!fps_lock_holds(None, Some(start), start));
+    }
+
+    #[test]
+    fn late_frames_are_dropped_but_current_and_early_frames_are_kept() {
+        let frame_duration = Duration::from_millis(40);
+        let position = Duration::from_secs(10);
+        assert!(video_frame_is_late(
+            position - Duration::from_millis(80),
+            position,
+            frame_duration
+        ));
+        assert!(!video_frame_is_late(
+            position - frame_duration,
+            position,
+            frame_duration
+        ));
+        assert!(!video_frame_is_late(position, position, frame_duration));
+        assert!(!video_frame_is_late(
+            position + frame_duration,
+            position,
+            frame_duration
+        ));
+    }
+
+    #[test]
+    fn high_speed_backlog_skips_stale_frames_without_fixed_ratio_drops() {
+        let frame_duration = Duration::from_millis(40);
+        for speed in [1.25, 2.0, 3.0] {
+            let position = Duration::from_secs_f64(speed);
+            let stale = (0..100)
+                .map(|i| Duration::from_millis(i * 40))
+                .filter(|pts| video_frame_is_late(*pts, position, frame_duration))
+                .count();
+            assert!(stale > 0);
+            assert!(!video_frame_is_late(position, position, frame_duration));
+        }
+    }
+}
