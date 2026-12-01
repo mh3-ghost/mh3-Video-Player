@@ -107,6 +107,16 @@ pub struct Settings {
     pub playlist_index: usize,
     /// Whether the playlist panel was visible.
     pub playlist_panel: bool,
+    /// Folder for saved frames; `None` means next to the video.
+    pub screenshot_dir: Option<PathBuf>,
+    /// Deinterlace the picture while playing.
+    pub deinterlace: bool,
+    /// Even out quiet and loud passages with FFmpeg's loudness filter.
+    pub normalize_audio: bool,
+    /// Play the playlist in random order.
+    pub shuffle: bool,
+    /// Wrap around when the playlist ends.
+    pub repeat_all: bool,
 }
 
 impl Default for Settings {
@@ -145,6 +155,11 @@ impl Default for Settings {
             playlist: Vec::new(),
             playlist_index: 0,
             playlist_panel: false,
+            screenshot_dir: None,
+            deinterlace: false,
+            normalize_audio: false,
+            shuffle: false,
+            repeat_all: false,
         }
     }
 }
@@ -179,8 +194,16 @@ impl Settings {
     }
 
     pub fn load() -> Self {
-        let text = std::fs::read_to_string(Self::path())
-            .or_else(|_| std::fs::read_to_string(Self::legacy_path()));
+        let primary = Self::path();
+        let text = std::fs::read_to_string(&primary)
+            .ok()
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| {
+                std::fs::read_to_string(primary.with_extension("txt.bak"))
+                    .ok()
+                    .filter(|text| !text.trim().is_empty())
+            })
+            .or_else(|| std::fs::read_to_string(Self::legacy_path()).ok());
         Self::parse(&text.unwrap_or_default())
     }
 
@@ -295,6 +318,15 @@ impl Settings {
                 }
                 "playlist_index" => settings.playlist_index = value.parse().unwrap_or(0),
                 "playlist_panel" => settings.playlist_panel = value.eq_ignore_ascii_case("true"),
+                "screenshot_dir" => {
+                    if !value.is_empty() {
+                        settings.screenshot_dir = Some(PathBuf::from(value));
+                    }
+                }
+                "deinterlace" => settings.deinterlace = value.eq_ignore_ascii_case("true"),
+                "normalize_audio" => settings.normalize_audio = value.eq_ignore_ascii_case("true"),
+                "shuffle" => settings.shuffle = value.eq_ignore_ascii_case("true"),
+                "repeat_all" => settings.repeat_all = value.eq_ignore_ascii_case("true"),
                 "history" => {
                     if let Some(history) = parse_history(value) {
                         settings
@@ -370,17 +402,32 @@ impl Settings {
         }
     }
 
+    /// Write through a temporary file and a synced handle so a crash mid-save
+    /// leaves either the old file or the new one, never a half file. The
+    /// previous contents are kept as `.bak` for the same reason.
     pub fn save(&self) {
         let path = Self::path();
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         let pending = path.with_extension(format!("{}.tmp", std::process::id()));
-        if let Err(e) = std::fs::write(&pending, self.serialize())
-            .and_then(|()| std::fs::rename(&pending, &path))
-        {
+        let result = Self::write_synced(&pending, &self.serialize()).and_then(|()| {
+            if path.is_file() {
+                let _ = std::fs::copy(&path, path.with_extension("txt.bak"));
+            }
+            std::fs::rename(&pending, &path)
+        });
+        if let Err(e) = result {
+            let _ = std::fs::remove_file(&pending);
             crate::utils::logger::warn(&format!("settings save: {e}"));
         }
+    }
+
+    fn write_synced(path: &Path, text: &str) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::File::create(path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
     }
 
     fn serialize(&self) -> String {
@@ -438,6 +485,13 @@ impl Settings {
         }
         out.push_str(&format!("playlist_index={}\n", self.playlist_index));
         out.push_str(&format!("playlist_panel={}\n", self.playlist_panel));
+        if let Some(dir) = &self.screenshot_dir {
+            out.push_str(&format!("screenshot_dir={}\n", dir.display()));
+        }
+        out.push_str(&format!("deinterlace={}\n", self.deinterlace));
+        out.push_str(&format!("normalize_audio={}\n", self.normalize_audio));
+        out.push_str(&format!("shuffle={}\n", self.shuffle));
+        out.push_str(&format!("repeat_all={}\n", self.repeat_all));
         for history in &self.playback_history {
             out.push_str("history=");
             out.push_str(&encode_path(&history.path));
@@ -590,12 +644,22 @@ mod tests {
             ],
             playlist_index: 2,
             playlist_panel: true,
+            screenshot_dir: Some(PathBuf::from(r"D:\Snaps")),
+            deinterlace: true,
+            normalize_audio: true,
+            shuffle: true,
+            repeat_all: true,
             ..Settings::default()
         };
         let loaded = Settings::parse(&settings.serialize());
         assert_eq!(loaded.playlist, settings.playlist);
         assert_eq!(loaded.playlist_index, 2);
         assert!(loaded.playlist_panel);
+        assert_eq!(loaded.screenshot_dir, settings.screenshot_dir);
+        assert!(loaded.deinterlace);
+        assert!(loaded.normalize_audio);
+        assert!(loaded.shuffle);
+        assert!(loaded.repeat_all);
 
         // Duplicates collapse, a corrupt index falls back, and the list stops
         // growing past its limit.
@@ -610,6 +674,41 @@ mod tests {
             out
         });
         assert_eq!(Settings::parse(&long).playlist.len(), 500);
+    }
+
+    #[test]
+    fn save_falls_back_to_the_previous_file_when_the_new_one_is_broken() {
+        let dir = std::env::temp_dir().join(format!("mh3-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let previous = std::env::var_os("APPDATA");
+        std::env::set_var("APPDATA", &dir);
+
+        let settings = Settings {
+            fps_limit: 24,
+            ..Settings::default()
+        };
+        settings.save();
+        let settings = Settings {
+            fps_limit: 30,
+            ..settings
+        };
+        settings.save();
+        assert_eq!(Settings::load().fps_limit, 30);
+        let path = Settings::path();
+        std::fs::write(&path, "# truncated\nfps_limit=nope\n").unwrap();
+
+        // The main file still parses, so it wins; the backup has to carry the
+        // last good value when the main file cannot be read at all.
+        assert_eq!(Settings::load().fps_limit, 0);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(Settings::load().fps_limit, 24);
+
+        if let Some(previous) = previous {
+            std::env::set_var("APPDATA", previous);
+        } else {
+            std::env::remove_var("APPDATA");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

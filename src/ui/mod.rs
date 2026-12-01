@@ -249,6 +249,18 @@ pub struct App {
     show_media_info: bool,
     /// Playlist side panel.
     show_playlist: bool,
+    /// Wall-clock moment the sleep timer pauses playback.
+    sleep_at: Option<std::time::Instant>,
+    /// Pause when the current file ends instead of at a set time.
+    sleep_end_of_file: bool,
+    /// Advance the playlist in random order.
+    shuffle: bool,
+    /// Wrap around at the end of the playlist.
+    repeat_all: bool,
+    /// Blend interlaced lines.
+    deinterlace: bool,
+    /// Level out loudness.
+    normalize_audio: bool,
     exit_requested: bool,
     interaction: Interaction,
     last_repaint: std::time::Instant,
@@ -311,6 +323,10 @@ impl App {
         let window_size = settings.window;
         let hardware_decoding = settings.hardware_decoding;
         let playlist_panel = settings.playlist_panel;
+        let shuffle = settings.shuffle;
+        let repeat_all = settings.repeat_all;
+        let deinterlace = settings.deinterlace;
+        let normalize_audio = settings.normalize_audio;
         let player = Player::new_with_device(settings.audio_device.clone());
         let mut settings = settings;
         if settings.audio_device.is_some()
@@ -378,6 +394,12 @@ impl App {
             show_bookmarks: false,
             show_media_info: false,
             show_playlist: playlist_panel,
+            sleep_at: None,
+            sleep_end_of_file: false,
+            shuffle,
+            repeat_all,
+            deinterlace,
+            normalize_audio,
             exit_requested: false,
             interaction: Interaction::default(),
             last_repaint: std::time::Instant::now(),
@@ -398,6 +420,8 @@ impl App {
         app.player.sync().set_audio_delay(audio_delay_ms);
         app.player.set_hardware_decoding(hardware_decoding);
         app.player.set_fps_limit(app.settings.fps_limit);
+        app.player.set_deinterlace(app.settings.deinterlace);
+        app.player.set_normalize(app.settings.normalize_audio);
         app.player.set_recent(recent);
         if let Some(window) = app.window.as_ref() {
             window.set_window_level(if always_on_top {
@@ -542,14 +566,22 @@ impl App {
         match code {
             KeyCode::Space => self.player.toggle_play(),
             KeyCode::ArrowRight => {
-                self.player.seek_relative(5.0);
-                let pos = self.player.sync().position();
-                self.flash(format!("Seek {}", format_time(pos)));
+                if self.egui_ctx.input(|i| i.modifiers.ctrl) {
+                    self.jump_chapter(true);
+                } else {
+                    self.player.seek_relative(5.0);
+                    let pos = self.player.sync().position();
+                    self.flash(format!("Seek {}", format_time(pos)));
+                }
             }
             KeyCode::ArrowLeft => {
-                self.player.seek_relative(-5.0);
-                let pos = self.player.sync().position();
-                self.flash(format!("Seek {}", format_time(pos)));
+                if self.egui_ctx.input(|i| i.modifiers.ctrl) {
+                    self.jump_chapter(false);
+                } else {
+                    self.player.seek_relative(-5.0);
+                    let pos = self.player.sync().position();
+                    self.flash(format!("Seek {}", format_time(pos)));
+                }
             }
             KeyCode::ArrowUp => {
                 if self.egui_ctx.input(|i| i.modifiers.ctrl) {
@@ -697,13 +729,19 @@ impl App {
                     .map(|s| s.to_string_lossy().into_owned())
             })
             .unwrap_or_else(|| "frame".to_string());
-        let dir = info
-            .as_ref()
-            .filter(|info| !is_remote_source(std::path::Path::new(&info.path)))
-            .and_then(|i| {
-                std::path::Path::new(&i.path)
-                    .parent()
-                    .map(|p| p.to_path_buf())
+        let dir = self
+            .settings
+            .screenshot_dir
+            .clone()
+            .filter(|dir| dir.is_dir())
+            .or_else(|| {
+                info.as_ref()
+                    .filter(|info| !is_remote_source(std::path::Path::new(&info.path)))
+                    .and_then(|i| {
+                        std::path::Path::new(&i.path)
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                    })
             })
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
@@ -730,6 +768,30 @@ impl App {
     }
 
     // ------------------------------------------------------------- open file
+
+    /// Choose where saved frames go, or fall back to the video's folder.
+    fn pick_screenshot_dir(&mut self) {
+        let mut dialog = rfd::FileDialog::new();
+        if let Some(dir) = self.settings.screenshot_dir.clone().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(dir) = dialog.pick_folder() else {
+            return;
+        };
+        self.settings.screenshot_dir = Some(dir.clone());
+        self.settings.save();
+        self.status = format!("Screenshots: {}", dir.display());
+        let message = self.status.clone();
+        self.flash(message);
+    }
+
+    fn reset_screenshot_dir(&mut self) {
+        self.settings.screenshot_dir = None;
+        self.settings.save();
+        self.status = "Screenshots: next to the video".to_string();
+        let message = self.status.clone();
+        self.flash(message);
+    }
 
     fn pick_file(&mut self) {
         let mut dialog = rfd::FileDialog::new().add_filter("Video", VIDEO_EXTENSIONS);
@@ -1071,12 +1133,79 @@ impl App {
                 ui.close_menu();
                 self.add_bookmark();
             }
+            ui.menu_button("Screenshots", |ui| {
+                if ui.button("Choose folder...").clicked() {
+                    ui.close_menu();
+                    self.pick_screenshot_dir();
+                }
+                if ui
+                    .add_enabled(
+                        self.settings.screenshot_dir.is_some(),
+                        egui::Button::new("Save next to the video"),
+                    )
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.reset_screenshot_dir();
+                }
+            });
             ui.separator();
             if ui.button("Subtitles on / off   V").clicked() {
                 ui.close_menu();
                 self.toggle_subtitles();
             }
             ui.checkbox(&mut self.show_playlist, "Playlist panel   Ctrl+L");
+            let mut shuffle = self.shuffle;
+            if ui.checkbox(&mut shuffle, "Shuffle playlist").changed() {
+                self.set_shuffle(shuffle);
+            }
+            let mut repeat = self.repeat_all;
+            if ui.checkbox(&mut repeat, "Repeat playlist").changed() {
+                self.set_repeat_all(repeat);
+            }
+            ui.separator();
+            if let Some(info) = self.player.info() {
+                if !info.chapters.is_empty() {
+                    ui.menu_button("Chapters", |ui| {
+                        let position = self.player.sync().position();
+                        for chapter in &info.chapters {
+                            let title = if chapter.title.is_empty() {
+                                format_time(chapter.start)
+                            } else {
+                                crate::utils::text::for_ui(&chapter.title)
+                            };
+                            let current = position >= chapter.start
+                                && (chapter.end.is_zero() || position < chapter.end);
+                            if ui.selectable_label(current, title).clicked() {
+                                self.player.seek(chapter.start);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                }
+            }
+            ui.menu_button("Sleep timer", |ui| {
+                for minutes in [15u32, 30, 45, 60, 90] {
+                    if ui.button(format!("{minutes} minutes")).clicked() {
+                        self.set_sleep_minutes(minutes);
+                        ui.close_menu();
+                    }
+                }
+                if ui.button("At end of file").clicked() {
+                    self.sleep_at_end_of_file();
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        self.sleep_at.is_some() || self.sleep_end_of_file,
+                        egui::Button::new("Off"),
+                    )
+                    .clicked()
+                {
+                    self.cancel_sleep_timer();
+                    ui.close_menu();
+                }
+            });
             ui.separator();
             if ui.button("Fullscreen   F11").clicked() {
                 ui.close_menu();
@@ -1102,6 +1231,30 @@ impl App {
             ui.menu_button("Rotation / Flip", |ui| self.orientation_menu(ui));
             ui.menu_button("Adjustments", |ui| self.adjustments_menu(ui));
             ui.menu_button("Frame rate limit", |ui| self.fps_limit_menu(ui, None));
+            let mut deinterlace = self.deinterlace;
+            if ui.checkbox(&mut deinterlace, "Deinterlace").changed() {
+                self.deinterlace = deinterlace;
+                self.player.set_deinterlace(deinterlace);
+                self.settings.deinterlace = deinterlace;
+                self.settings.save();
+                self.flash(if deinterlace {
+                    "Deinterlace on"
+                } else {
+                    "Deinterlace off"
+                });
+            }
+            let mut normalize = self.normalize_audio;
+            if ui.checkbox(&mut normalize, "Audio normalization").changed() {
+                self.normalize_audio = normalize;
+                self.player.set_normalize(normalize);
+                self.settings.normalize_audio = normalize;
+                self.settings.save();
+                self.flash(if normalize {
+                    "Audio normalization on"
+                } else {
+                    "Audio normalization off"
+                });
+            }
             ui.separator();
             ui.checkbox(&mut self.show_stats, "Playback statistics   S");
             ui.checkbox(&mut self.show_media_info, "Media information");
@@ -1110,6 +1263,88 @@ impl App {
                 self.show_shortcuts = true;
             }
         });
+    }
+
+    fn set_sleep_minutes(&mut self, minutes: u32) {
+        self.sleep_at =
+            Some(std::time::Instant::now() + Duration::from_secs(u64::from(minutes) * 60));
+        self.sleep_end_of_file = false;
+        self.flash(format!("Sleep timer: {minutes} min"));
+    }
+
+    fn sleep_at_end_of_file(&mut self) {
+        self.sleep_at = None;
+        self.sleep_end_of_file = true;
+        self.flash("Sleep timer: pause at end of file");
+    }
+
+    fn cancel_sleep_timer(&mut self) {
+        self.sleep_at = None;
+        self.sleep_end_of_file = false;
+        self.status = "Sleep timer off".to_string();
+        let message = self.status.clone();
+        self.flash(message);
+    }
+
+    fn set_shuffle(&mut self, on: bool) {
+        self.shuffle = on;
+        self.settings.shuffle = on;
+        self.settings.save();
+        self.flash(if on {
+            "Playlist shuffle on"
+        } else {
+            "Playlist shuffle off"
+        });
+    }
+
+    fn set_repeat_all(&mut self, on: bool) {
+        self.repeat_all = on;
+        self.settings.repeat_all = on;
+        self.settings.save();
+        self.flash(if on {
+            "Repeat all on"
+        } else {
+            "Repeat all off"
+        });
+    }
+
+    /// Jump to the next or previous chapter start.
+    fn jump_chapter(&mut self, forward: bool) {
+        let Some(info) = self.player.info() else {
+            return;
+        };
+        if info.chapters.is_empty() {
+            self.status = "No chapters in this file".to_string();
+            return;
+        }
+        let position = self.player.sync().position();
+        let margin = Duration::from_millis(500);
+        let target = if forward {
+            info.chapters
+                .iter()
+                .map(|chapter| chapter.start)
+                .find(|start| *start > position + margin)
+        } else {
+            info.chapters
+                .iter()
+                .rev()
+                .map(|chapter| chapter.start)
+                .find(|start| *start + margin < position)
+        };
+        match target {
+            Some(start) => {
+                self.player.seek(start);
+                self.flash(format!("Chapter {}", format_time(start)));
+            }
+            None => {
+                self.status = if forward {
+                    "Last chapter"
+                } else {
+                    "First chapter"
+                }
+                .to_string();
+            }
+        }
     }
 
     fn set_audio_device(&mut self, device: Option<String>) {
@@ -1287,23 +1522,67 @@ impl App {
     }
 
     fn next_file(&mut self) {
-        if self.queue_index + 1 >= self.queue.len() {
+        if self.queue.is_empty() {
             self.status = "End of playlist".to_string();
             return;
         }
-        self.queue_index += 1;
-        let path = self.queue[self.queue_index].clone();
-        self.load_path(path);
+        let next = if self.shuffle && self.queue.len() > 1 {
+            Some(self.random_other_index())
+        } else if self.queue_index + 1 < self.queue.len() {
+            Some(self.queue_index + 1)
+        } else if self.repeat_all {
+            Some(0)
+        } else {
+            None
+        };
+        match next {
+            Some(index) => {
+                self.queue_index = index;
+                let path = self.queue[index].clone();
+                self.load_path(path);
+            }
+            None => self.status = "End of playlist".to_string(),
+        }
     }
 
     fn previous_file(&mut self) {
-        if self.queue_index == 0 {
+        if self.queue.is_empty() {
             self.status = "Start of playlist".to_string();
             return;
         }
-        self.queue_index -= 1;
-        let path = self.queue[self.queue_index].clone();
-        self.load_path(path);
+        let previous = if self.shuffle && self.queue.len() > 1 {
+            Some(self.random_other_index())
+        } else if self.queue_index > 0 {
+            Some(self.queue_index - 1)
+        } else if self.repeat_all {
+            Some(self.queue.len() - 1)
+        } else {
+            None
+        };
+        match previous {
+            Some(index) => {
+                self.queue_index = index;
+                let path = self.queue[index].clone();
+                self.load_path(path);
+            }
+            None => self.status = "Start of playlist".to_string(),
+        }
+    }
+
+    /// A random row that is not the current one.
+    fn random_other_index(&self) -> usize {
+        if self.queue.len() <= 1 {
+            return self.queue_index;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos() as usize)
+            .unwrap_or(0);
+        let mut index = nanos % self.queue.len();
+        if index == self.queue_index {
+            index = (index + 1) % self.queue.len();
+        }
+        index
     }
 
     /// Drop a playlist row. Removing the row that is playing moves on to the
@@ -1327,16 +1606,19 @@ impl App {
         self.status = format!("Playlist: {} file(s)", self.queue.len());
     }
 
-    /// Swap a row with its neighbour, keeping the marker on the loaded file.
+    /// Move a row, keeping the marker on the loaded file.
     fn move_queue_entry(&mut self, from: usize, to: usize) {
         if from >= self.queue.len() || to >= self.queue.len() || from == to {
             return;
         }
-        self.queue.swap(from, to);
+        let item = self.queue.remove(from);
+        self.queue.insert(to, item);
         if self.queue_index == from {
             self.queue_index = to;
-        } else if self.queue_index == to {
-            self.queue_index = from;
+        } else if from < self.queue_index && to >= self.queue_index {
+            self.queue_index -= 1;
+        } else if from > self.queue_index && to <= self.queue_index {
+            self.queue_index += 1;
         }
     }
 
@@ -1375,6 +1657,7 @@ impl App {
         let entries = self.queue.clone();
         let mut actions: Vec<PlaylistAction> = Vec::new();
         let mut close = false;
+        let mut drop_move: Option<(usize, usize)> = None;
         egui::SidePanel::right("playlist_panel")
             .resizable(true)
             .default_width(280.0)
@@ -1403,49 +1686,115 @@ impl App {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        for (index, path) in entries.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                let name = crate::utils::text::for_ui(&source_name(path));
-                                let row = ui
-                                    .selectable_label(
-                                        index == self.queue_index,
-                                        format!("{}. {name}", index + 1),
-                                    )
-                                    .on_hover_text(path.display().to_string());
-                                if row.clicked() {
-                                    actions.push(PlaylistAction::Play(index));
+                        let mut rows: Vec<egui::Rect> = Vec::new();
+                        let (_, dropped) =
+                            ui.dnd_drop_zone::<usize, _>(egui::Frame::none(), |ui| {
+                                for (index, path) in entries.iter().enumerate() {
+                                    let id = ui.id().with(("playlist_row", index));
+                                    let response = ui.dnd_drag_source(id, index, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let name =
+                                                crate::utils::text::for_ui(&source_name(path));
+                                            let row = ui
+                                                .selectable_label(
+                                                    index == self.queue_index,
+                                                    format!("{}. {name}", index + 1),
+                                                )
+                                                .on_hover_text(path.display().to_string());
+                                            if row.clicked() {
+                                                actions.push(PlaylistAction::Play(index));
+                                            }
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .small_button("✕")
+                                                        .on_hover_text("Remove")
+                                                        .clicked()
+                                                    {
+                                                        actions.push(PlaylistAction::Remove(index));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            index + 1 < entries.len(),
+                                                            egui::Button::new("↓").small(),
+                                                        )
+                                                        .on_hover_text("Move down")
+                                                        .clicked()
+                                                    {
+                                                        actions
+                                                            .push(PlaylistAction::MoveDown(index));
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            index > 0,
+                                                            egui::Button::new("↑").small(),
+                                                        )
+                                                        .on_hover_text("Move up")
+                                                        .clicked()
+                                                    {
+                                                        actions.push(PlaylistAction::MoveUp(index));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                    rows.push(response.response.rect);
                                 }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("✕").on_hover_text("Remove").clicked()
-                                        {
-                                            actions.push(PlaylistAction::Remove(index));
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                index + 1 < entries.len(),
-                                                egui::Button::new("↓").small(),
-                                            )
-                                            .on_hover_text("Move down")
-                                            .clicked()
-                                        {
-                                            actions.push(PlaylistAction::MoveDown(index));
-                                        }
-                                        if ui
-                                            .add_enabled(index > 0, egui::Button::new("↑").small())
-                                            .on_hover_text("Move up")
-                                            .clicked()
-                                        {
-                                            actions.push(PlaylistAction::MoveUp(index));
-                                        }
-                                    },
-                                );
+                                if egui::DragAndDrop::has_any_payload(ui.ctx()) {
+                                    if let Some(pos) = ui.ctx().pointer_interact_pos() {
+                                        let y = rows
+                                            .iter()
+                                            .find(|rect| pos.y < rect.center().y)
+                                            .map(|rect| rect.top())
+                                            .or_else(|| rows.last().map(|rect| rect.bottom()))
+                                            .unwrap_or(0.0);
+                                        let left = rows.first().map(|r| r.left()).unwrap_or(0.0);
+                                        let right = rows.first().map(|r| r.right()).unwrap_or(0.0);
+                                        ui.painter().hline(
+                                            left..=right,
+                                            y,
+                                            egui::Stroke::new(2.0_f32, Color::ACCENT.to_egui()),
+                                        );
+                                    }
+                                }
                             });
+                        if let (Some(dragged), Some(pos)) =
+                            (dropped, ui.ctx().pointer_interact_pos())
+                        {
+                            let mut target = rows.len();
+                            for (index, rect) in rows.iter().enumerate() {
+                                if pos.y < rect.center().y {
+                                    target = index;
+                                    break;
+                                }
+                            }
+                            if target > *dragged {
+                                target -= 1;
+                            }
+                            if target != *dragged {
+                                drop_move = Some((*dragged, target));
+                            }
                         }
                     });
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .selectable_label(self.shuffle, "Shuffle")
+                        .on_hover_text("Play the list in random order")
+                        .clicked()
+                    {
+                        let shuffle = !self.shuffle;
+                        self.set_shuffle(shuffle);
+                    }
+                    if ui
+                        .selectable_label(self.repeat_all, "Repeat all")
+                        .on_hover_text("Wrap around instead of stopping")
+                        .clicked()
+                    {
+                        let repeat = !self.repeat_all;
+                        self.set_repeat_all(repeat);
+                    }
                     if ui.small_button("Add files...").clicked() {
                         actions.push(PlaylistAction::Add);
                     }
@@ -1468,6 +1817,9 @@ impl App {
         }
         for action in actions {
             self.apply_playlist_action(action);
+        }
+        if let Some((from, to)) = drop_move {
+            self.move_queue_entry(from, to);
         }
     }
 
@@ -1638,6 +1990,27 @@ impl App {
         let has_file = info.is_some();
         let playing = snapshot.playing;
 
+        // Sleep timer: pause at the deadline or when the file ends.
+        if let Some(at) = self.sleep_at {
+            if std::time::Instant::now() >= at {
+                self.sleep_at = None;
+                self.player.pause();
+                // If the file happened to end at the same moment, remember it so
+                // the playlist does not start the next one after the timer fired.
+                if snapshot.ended {
+                    self.advanced_from = info.as_ref().map(|entry| entry.path.clone());
+                }
+                self.flash("Sleep timer: paused");
+            }
+        }
+        if self.sleep_end_of_file && snapshot.ended {
+            self.sleep_end_of_file = false;
+            self.player.pause();
+            // Keep the queue where it is: "at end of file" means stop here.
+            self.advanced_from = info.as_ref().map(|entry| entry.path.clone());
+            self.flash("Sleep timer: paused");
+        }
+
         // Periodic checkpoint: only while something actually moves, so a paused
         // player stops rewriting the settings file.
         if has_file
@@ -1668,10 +2041,13 @@ impl App {
             let current = info.as_ref().map(|entry| entry.path.clone());
             if current.is_some() && self.advanced_from != current {
                 self.advanced_from = current;
-                if self.queue_index + 1 < self.queue.len() {
-                    self.queue_index += 1;
-                    let next = self.queue[self.queue_index].clone();
-                    self.load_path(next);
+                if self.repeat_all && self.queue.len() == 1 {
+                    // Repeat-all with a single row restarts that file.
+                    if let Some(path) = self.queue.first().cloned() {
+                        self.load_path(path);
+                    }
+                } else if self.queue.len() > 1 {
+                    self.next_file();
                 }
             }
         }
@@ -1694,6 +2070,29 @@ impl App {
                             ui.close_menu();
                             self.open_url_dialog();
                         }
+                        ui.menu_button("Screenshots", |ui| {
+                            if ui.button("Choose folder...").clicked() {
+                                ui.close_menu();
+                                self.pick_screenshot_dir();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.settings.screenshot_dir.is_some(),
+                                    egui::Button::new("Save next to the video"),
+                                )
+                                .clicked()
+                            {
+                                ui.close_menu();
+                                self.reset_screenshot_dir();
+                            }
+                            if let Some(dir) = &self.settings.screenshot_dir {
+                                ui.label(
+                                    egui::RichText::new(dir.display().to_string())
+                                        .color(Color::MUTED.to_egui())
+                                        .small(),
+                                );
+                            }
+                        });
                         if ui.button("Add files to playlist...").clicked() {
                             ui.close_menu();
                             self.add_files();
@@ -1838,26 +2237,6 @@ impl App {
                         }
                         ui.checkbox(&mut self.show_bookmarks, "Bookmarks window");
                         if let Some(info) = info.as_ref() {
-                            if !info.chapters.is_empty() {
-                                ui.menu_button("Chapters", |ui| {
-                                    for (i, ch) in info.chapters.iter().enumerate() {
-                                        let t = if ch.title.is_empty() {
-                                            format!("Chapter {}", i + 1)
-                                        } else {
-                                            ch.title.clone()
-                                        };
-                                        if ui
-                                            .button(format!("{} - {}", format_time(ch.start), t))
-                                            .clicked()
-                                        {
-                                            self.player.seek(ch.start);
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        if let Some(info) = info.as_ref() {
                             if info.audio_tracks.len() > 1 {
                                 ui.menu_button("Audio track", |ui| {
                                     for track in &info.audio_tracks {
@@ -1910,6 +2289,61 @@ impl App {
                         if ui.button("Mute   M").clicked() {
                             self.player.toggle_mute();
                             ui.close_menu();
+                        }
+                        ui.separator();
+                        let has_chapters =
+                            info.as_ref().is_some_and(|info| !info.chapters.is_empty());
+                        ui.menu_button("Chapters   Ctrl+←/→", |ui| {
+                            if !has_chapters {
+                                ui.label("No chapters in this file");
+                            }
+                            if let Some(info) = info.as_ref() {
+                                let position = snapshot.position;
+                                for chapter in &info.chapters {
+                                    let title = if chapter.title.is_empty() {
+                                        format_time(chapter.start)
+                                    } else {
+                                        crate::utils::text::for_ui(&chapter.title)
+                                    };
+                                    let current = position >= chapter.start
+                                        && (chapter.end.is_zero() || position < chapter.end);
+                                    if ui.selectable_label(current, title).clicked() {
+                                        self.player.seek(chapter.start);
+                                        ui.close_menu();
+                                    }
+                                }
+                            }
+                        });
+                        ui.menu_button("Sleep timer", |ui| {
+                            for minutes in [15u32, 30, 45, 60, 90] {
+                                if ui.button(format!("{minutes} minutes")).clicked() {
+                                    self.set_sleep_minutes(minutes);
+                                    ui.close_menu();
+                                }
+                            }
+                            if ui.button("At end of file").clicked() {
+                                self.sleep_at_end_of_file();
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.sleep_at.is_some() || self.sleep_end_of_file,
+                                    egui::Button::new("Off"),
+                                )
+                                .clicked()
+                            {
+                                self.cancel_sleep_timer();
+                                ui.close_menu();
+                            }
+                        });
+                        ui.separator();
+                        let mut shuffle = self.shuffle;
+                        if ui.checkbox(&mut shuffle, "Shuffle playlist").changed() {
+                            self.set_shuffle(shuffle);
+                        }
+                        let mut repeat = self.repeat_all;
+                        if ui.checkbox(&mut repeat, "Repeat playlist").changed() {
+                            self.set_repeat_all(repeat);
                         }
                     });
 
@@ -2100,6 +2534,45 @@ impl App {
                                 "Hardware decoding: on (next file)"
                             } else {
                                 "Hardware decoding: off (next file)"
+                            });
+                        }
+                        ui.separator();
+                        let mut deinterlace = self.deinterlace;
+                        if ui
+                            .checkbox(&mut deinterlace, "Deinterlace")
+                            .on_hover_text(
+                                "Blend interlaced lines. Useful for DVD, TS and other \
+                                 interlaced sources; leave off for progressive video.",
+                            )
+                            .changed()
+                        {
+                            self.deinterlace = deinterlace;
+                            self.player.set_deinterlace(deinterlace);
+                            self.settings.deinterlace = deinterlace;
+                            self.settings.save();
+                            self.flash(if deinterlace {
+                                "Deinterlace on"
+                            } else {
+                                "Deinterlace off"
+                            });
+                        }
+                        let mut normalize = self.normalize_audio;
+                        if ui
+                            .checkbox(&mut normalize, "Audio normalization")
+                            .on_hover_text(
+                                "Even out quiet dialogue and loud passages. Takes a \
+                                 moment to settle after switching.",
+                            )
+                            .changed()
+                        {
+                            self.normalize_audio = normalize;
+                            self.player.set_normalize(normalize);
+                            self.settings.normalize_audio = normalize;
+                            self.settings.save();
+                            self.flash(if normalize {
+                                "Audio normalization on"
+                            } else {
+                                "Audio normalization off"
                             });
                         }
                         ui.separator();
@@ -2384,6 +2857,21 @@ impl App {
                             .color(Color::MUTED.to_egui())
                             .small(),
                     );
+                    if let Some(at) = self.sleep_at {
+                        let remaining = at.saturating_duration_since(std::time::Instant::now());
+                        let secs = remaining.as_secs();
+                        ui.label(
+                            egui::RichText::new(format!("Sleep {:02}:{:02}", secs / 60, secs % 60))
+                                .color(Color::ACCENT.to_egui())
+                                .small(),
+                        );
+                    } else if self.sleep_end_of_file {
+                        ui.label(
+                            egui::RichText::new("Sleep at end")
+                                .color(Color::ACCENT.to_egui())
+                                .small(),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(info) = info.as_ref() {
                             // The frame on screen, as a number and as a
@@ -2550,6 +3038,7 @@ impl App {
                         ("Z / X", "Subtitle size − / +"),
                         ("PageUp / PageDown", "Previous / next file"),
                         ("Ctrl+L", "Playlist panel"),
+                        ("Ctrl+← / Ctrl+→", "Previous / next chapter"),
                         ("S", "Statistics"),
                         ("Double click", "Fullscreen"),
                     ];
@@ -2968,6 +3457,10 @@ impl Drop for App {
         self.settings.playlist = self.queue.clone();
         self.settings.playlist_index = self.queue_index;
         self.settings.playlist_panel = self.show_playlist;
+        self.settings.deinterlace = self.deinterlace;
+        self.settings.normalize_audio = self.normalize_audio;
+        self.settings.shuffle = self.shuffle;
+        self.settings.repeat_all = self.repeat_all;
         self.settings.save();
     }
 }

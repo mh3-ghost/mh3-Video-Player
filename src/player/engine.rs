@@ -41,6 +41,10 @@ pub enum Command {
     SetAbLoop(Option<(Duration, Duration)>),
     /// Cap the presented frame rate; 0 removes the cap.
     SetFpsLimit(u32),
+    /// Blend interlaced lines before the picture is shown.
+    SetDeinterlace(bool),
+    /// Even out quiet and loud passages with FFmpeg's normalizer.
+    SetNormalize(bool),
     Shutdown,
 }
 
@@ -78,6 +82,10 @@ pub struct Player {
     speed_setting: f32,
     /// Presentation cap in frames per second; 0 is unlimited.
     fps_limit: u32,
+    /// Blend interlaced lines in the decoder.
+    deinterlace: bool,
+    /// Apply the loudness filter in the audio graph.
+    normalize: bool,
     /// Prefer D3D11VA for the next file; the decoder falls back to software.
     hardware_decoding: bool,
     playlist: Vec<PathBuf>,
@@ -128,6 +136,8 @@ impl Player {
             muted: false,
             speed_setting: 1.0,
             fps_limit: 0,
+            deinterlace: false,
+            normalize: false,
             hardware_decoding: true,
             playlist: Vec::new(),
             last_tick: Instant::now(),
@@ -296,6 +306,8 @@ impl Player {
             self.send(Command::SetAbLoop(start.ab_loop));
         }
         self.send(Command::SetFpsLimit(self.fps_limit));
+        self.send(Command::SetDeinterlace(self.deinterlace));
+        self.send(Command::SetNormalize(self.normalize));
 
         self.thread = Some(std::thread::spawn(move || {
             decode_loop(
@@ -338,6 +350,13 @@ impl Player {
 
     pub fn stop(&mut self) {
         self.send(Command::Stop);
+    }
+
+    /// Pause when playing; does nothing when already stopped.
+    pub fn pause(&mut self) {
+        if self.sync.is_playing() {
+            self.send(Command::Pause);
+        }
     }
 
     pub fn seek(&self, target: Duration) {
@@ -429,6 +448,18 @@ impl Player {
     pub fn set_fps_limit(&mut self, limit: u32) {
         self.fps_limit = limit.min(360);
         self.send(Command::SetFpsLimit(self.fps_limit));
+    }
+
+    /// Blend interlaced lines before the picture is shown.
+    pub fn set_deinterlace(&mut self, on: bool) {
+        self.deinterlace = on;
+        self.send(Command::SetDeinterlace(on));
+    }
+
+    /// Even out quiet and loud passages; rebuilds the audio graph in place.
+    pub fn set_normalize(&mut self, on: bool) {
+        self.normalize = on;
+        self.send(Command::SetNormalize(on));
     }
 
     /// Called by the UI once per frame: collects the newest decoded picture and
@@ -890,6 +921,12 @@ fn decode_loop(
                     // due immediately instead of inheriting the old interval.
                     last_shown_at = None;
                 }
+                Ok(Command::SetDeinterlace(on)) => media.set_deinterlace(on),
+                Ok(Command::SetNormalize(on)) => {
+                    if let Err(error) = media.set_normalize(on) {
+                        crate::utils::logger::warn(&format!("audio normalizer: {error}"));
+                    }
+                }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -1231,6 +1268,8 @@ mod tests {
             muted: false,
             speed_setting: 1.0,
             fps_limit: 0,
+            deinterlace: false,
+            normalize: false,
             hardware_decoding: true,
             playlist: Vec::new(),
             last_tick: now,

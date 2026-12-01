@@ -136,6 +136,8 @@ pub struct Media {
     held_audio: Option<DecodedAudio>,
     /// Playback rate, kept so a track switch rebuilds the resampler correctly.
     speed: f32,
+    /// Even out loud and quiet passages through the filter graph.
+    normalize: bool,
 }
 
 /// How many decoded frames we may take out of a decoder in one go while trying
@@ -167,6 +169,8 @@ struct VideoStream {
     _hardware: Option<HardwareDevice>,
     /// Logged once, the first time a GPU surface actually comes back.
     hardware_confirmed: bool,
+    /// Blend interlaced lines in the converted picture.
+    deinterlace: bool,
     #[cfg(test)]
     timings: VideoTimings,
 }
@@ -202,6 +206,9 @@ struct AudioStream {
     resampler: ResampleContext,
     tempo: Option<FilterGraph>,
     tempo_flushed: bool,
+    /// The tempo graph also contains the loudness normalizer, which buffers a
+    /// short window and does not pass timestamps through.
+    normalize: bool,
     /// `send_eof` is delivered to the decoder exactly once.
     decoder_eof: bool,
     codec: String,
@@ -277,6 +284,7 @@ impl Media {
                         time_base,
                         _hardware: device,
                         hardware_confirmed: false,
+                        deinterlace: false,
                         #[cfg(test)]
                         timings: VideoTimings::default(),
                     }),
@@ -291,7 +299,9 @@ impl Media {
         // The first track is the usual default; the UI offers the rest.
         let audio_track = 0usize;
         let audio = match audio_output {
-            Some((rate, channels)) => build_audio_stream(&input, audio_track, rate, channels, 1.0)?,
+            Some((rate, channels)) => {
+                build_audio_stream(&input, audio_track, rate, channels, 1.0, false)?
+            }
             None => None,
         };
         let has_audio = !audio_tracks.is_empty();
@@ -353,6 +363,7 @@ impl Media {
                 audio_suppressed: false,
                 held_audio: None,
                 speed: 1.0,
+                normalize: false,
             },
             info,
         ))
@@ -365,7 +376,8 @@ impl Media {
         let drain_filter = !self.audio_suppressed && self.audio_discard_before.is_none();
         if let Some(audio) = self.audio.as_mut() {
             if (self.speed - speed).abs() > 0.001 {
-                let tempo = build_tempo_filter(&audio.decoder, speed, audio.time_base)?;
+                let tempo =
+                    build_tempo_filter(&audio.decoder, speed, audio.time_base, self.normalize)?;
                 if drain_filter {
                     lookahead = flush_tempo_filter(audio);
                 }
@@ -380,6 +392,37 @@ impl Media {
         Ok(())
     }
 
+    /// Blend interlaced lines before the picture is shown.
+    pub fn set_deinterlace(&mut self, on: bool) {
+        if let Some(video) = self.video.as_mut() {
+            video.deinterlace = on;
+        }
+    }
+
+    /// Even out quiet and loud passages by rebuilding the audio graph.
+    pub fn set_normalize(&mut self, on: bool) -> Result<()> {
+        if self.normalize == on {
+            return Ok(());
+        }
+        self.normalize = on;
+        let mut lookahead = Vec::new();
+        let drain_filter = !self.audio_suppressed && self.audio_discard_before.is_none();
+        if let Some(audio) = self.audio.as_mut() {
+            audio.normalize = on;
+            let tempo =
+                build_tempo_filter(&audio.decoder, self.speed, audio.time_base, self.normalize)?;
+            if drain_filter {
+                lookahead = flush_tempo_filter(audio);
+            }
+            audio.tempo = tempo;
+            audio.tempo_flushed = false;
+        }
+        self.ready_audio.clear();
+        self.ready_audio.extend(lookahead);
+        self.held_audio = None;
+        Ok(())
+    }
+
     /// Switch to the audio stream at `ordinal` (0-based among audio streams).
     /// Returns the new codec name, even when audio output is unavailable.
     pub fn set_audio_track(&mut self, ordinal: usize) -> Result<Option<String>> {
@@ -388,7 +431,14 @@ impl Media {
                 .nth(ordinal)
                 .map(|stream| stream.parameters().id().name().to_string()));
         };
-        self.audio = build_audio_stream(&self.input, ordinal, rate, channels, self.speed)?;
+        self.audio = build_audio_stream(
+            &self.input,
+            ordinal,
+            rate,
+            channels,
+            self.speed,
+            self.normalize,
+        )?;
         self.ready_audio.clear();
         self.held_audio = None;
         Ok(self.audio.as_ref().map(|audio| audio.codec.clone()))
@@ -469,8 +519,8 @@ impl Media {
             // SAFETY: this resampler is exclusively owned by the decode thread.
             // swr_convert_frame reinitializes it on the next conversion.
             unsafe { swr_close(a.resampler.as_mut_ptr()) };
-            a.tempo = if (self.speed - 1.0).abs() > 0.001 {
-                build_tempo_filter(&a.decoder, self.speed, a.time_base)
+            a.tempo = if (self.speed - 1.0).abs() > 0.001 || self.normalize {
+                build_tempo_filter(&a.decoder, self.speed, a.time_base, self.normalize)
                     .ok()
                     .flatten()
             } else {
@@ -582,7 +632,10 @@ impl Media {
         }
         let mut attempts = 0;
         while self.ready_audio.len() < MAX_READY_AUDIO && attempts < MAX_MAKE_ROOM {
-            let block = self.audio.as_mut().and_then(decode_audio_block);
+            let block = match self.audio.as_mut() {
+                Some(audio) => decode_audio_block(audio, &mut self.audio_discard_before),
+                None => None,
+            };
             let Some(block) = block else {
                 break;
             };
@@ -656,7 +709,7 @@ impl Media {
             }
             // Without an audio stream there is nothing this can ever return.
             let audio = self.audio.as_mut()?;
-            if let Some(block) = decode_audio_block(audio) {
+            if let Some(block) = decode_audio_block(audio, &mut self.audio_discard_before) {
                 if let Some(block) = self.filter_audio_block(block) {
                     return Some(block);
                 }
@@ -670,7 +723,7 @@ impl Media {
                     audio.decoder_eof = true;
                     let _ = audio.decoder.send_eof();
                 }
-                if let Some(block) = decode_audio_block(audio) {
+                if let Some(block) = decode_audio_block(audio, &mut self.audio_discard_before) {
                     if let Some(block) = self.filter_audio_block(block) {
                         return Some(block);
                     }
@@ -779,12 +832,30 @@ fn atempo_filter_chain(speed: f32) -> String {
     filters.join(",")
 }
 
+/// Dynamic loudness leveling plus pitch-preserving speed changes. The
+/// normalizer goes first so the rate change works on an already even signal.
+fn audio_filter_chain(speed: f32, normalize: bool) -> String {
+    let mut chain = String::new();
+    if normalize {
+        chain.push_str("dynaudnorm=f=50:g=3");
+    }
+    let tempo = atempo_filter_chain(speed);
+    if !tempo.is_empty() {
+        if !chain.is_empty() {
+            chain.push(',');
+        }
+        chain.push_str(&tempo);
+    }
+    chain
+}
+
 fn build_tempo_filter(
     decoder: &AudioDecoder,
     speed: f32,
     time_base: Rational,
+    normalize: bool,
 ) -> Result<Option<FilterGraph>> {
-    if (speed - 1.0).abs() <= 0.001 {
+    if (speed - 1.0).abs() <= 0.001 && !normalize {
         return Ok(None);
     }
     let layout = {
@@ -795,17 +866,25 @@ fn build_tempo_filter(
             layout
         }
     };
-    let graph = build_tempo_graph(decoder.format(), layout, decoder.rate(), time_base, speed)?;
+    let graph = build_tempo_graph(
+        decoder.format(),
+        layout,
+        decoder.rate(),
+        time_base,
+        speed,
+        normalize,
+    )?;
     Ok(Some(graph))
 }
 
-/// Build an `abuffer -> atempo… -> abuffersink` graph for `speed`.
+/// Build an `abuffer -> [dynaudnorm,] atempo… -> abuffersink` graph.
 fn build_tempo_graph(
     format: Sample,
     layout: ChannelLayout,
     rate: u32,
     time_base: Rational,
     speed: f32,
+    normalize: bool,
 ) -> Result<FilterGraph> {
     let mut graph = FilterGraph::new();
     let args = format!(
@@ -820,15 +899,16 @@ fn build_tempo_graph(
         filter::find("abuffersink").ok_or_else(|| anyhow!("FFmpeg abuffersink unavailable"))?;
     graph.add(&source, "in", &args)?;
     graph.add(&sink, "out", "")?;
-    {
-        let mut output = graph
-            .get("out")
-            .ok_or_else(|| anyhow!("FFmpeg audio sink unavailable"))?;
-        output.set_sample_format(format);
-        output.set_channel_layout(layout);
-        output.set_sample_rate(rate);
-    }
-    let chain = atempo_filter_chain(speed);
+    let chain = audio_filter_chain(speed, normalize);
+    // FFmpeg 8's buffersink option names changed and the setters in
+    // ffmpeg-next 9 no longer take effect, so pin the output format with an
+    // explicit conversion instead. Without this, `dynaudnorm` hands out f64
+    // frames while the resampler was built for the decoder's format.
+    let chain = format!(
+        "{chain},aformat=sample_fmts={}:sample_rates={}",
+        format.name(),
+        rate
+    );
     graph.output("in", 0)?.input("out", 0)?.parse(&chain)?;
     graph.validate()?;
     Ok(graph)
@@ -881,6 +961,7 @@ fn build_audio_stream(
     device_rate: u32,
     device_channels: u16,
     speed: f32,
+    normalize: bool,
 ) -> Result<Option<AudioStream>> {
     let Some(stream) = audio_streams(input).nth(ordinal) else {
         return Ok(None);
@@ -917,7 +998,7 @@ fn build_audio_stream(
     let codec = ffmpeg_next::codec::decoder::find(decoder.id())
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| format!("{:?}", decoder.id()));
-    let tempo = build_tempo_filter(&decoder, speed, time_base)?;
+    let tempo = build_tempo_filter(&decoder, speed, time_base, normalize)?;
     Ok(Some(AudioStream {
         index,
         decoder,
@@ -925,6 +1006,7 @@ fn build_audio_stream(
         resampler,
         tempo,
         tempo_flushed: false,
+        normalize,
         decoder_eof: false,
         codec,
     }))
@@ -1177,7 +1259,10 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     #[cfg(test)]
     let copying = std::time::Instant::now();
 
-    let data = pack_rgba(rgba);
+    let mut data = pack_rgba(rgba);
+    if v.deinterlace {
+        blend_deinterlace(&mut data, width, height);
+    }
     #[cfg(test)]
     {
         v.timings.copy += copying.elapsed();
@@ -1190,8 +1275,32 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     })
 }
 
+/// Cheap blend deinterlacer: every other line becomes the average of its
+/// neighbours. It softens fine detail slightly but removes combing without the
+/// extra frame buffering a full motion-adaptive filter would need.
+fn blend_deinterlace(data: &mut [u8], width: u32, height: u32) {
+    let stride = width as usize * 4;
+    let rows = height as usize;
+    if stride == 0 || rows < 3 || data.len() < stride * rows {
+        return;
+    }
+    for y in (1..rows - 1).step_by(2) {
+        let (head, tail) = data.split_at_mut(y * stride);
+        let (row, below) = tail.split_at_mut(stride);
+        let above = &head[(y - 1) * stride..y * stride];
+        for x in 0..stride {
+            if x % 4 != 3 {
+                row[x] = ((u16::from(above[x]) + u16::from(below[x])) / 2) as u8;
+            }
+        }
+    }
+}
+
 /// Pull decoded audio until the resampler produces packed `f32` samples.
-fn decode_audio_block(a: &mut AudioStream) -> Option<DecodedAudio> {
+fn decode_audio_block(
+    a: &mut AudioStream,
+    discard_before: &mut Option<Duration>,
+) -> Option<DecodedAudio> {
     if a.tempo.is_some() {
         if let Some(block) = receive_tempo_audio(a) {
             return Some(block);
@@ -1205,11 +1314,22 @@ fn decode_audio_block(a: &mut AudioStream) -> Option<DecodedAudio> {
         // Taken before resampling: the timestamp belongs to the source frame.
         let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), a.time_base));
         if a.tempo.is_some() {
-            let pushed = a
-                .tempo
-                .as_mut()
-                .and_then(|graph| graph.get("in"))
-                .is_some_and(|mut input| input.source().add(&raw).is_ok());
+            // The normalizer buffers a short window and does not pass frame
+            // timestamps through, so drop seek preroll before it enters the
+            // graph; otherwise the first seconds after a seek would replay
+            // audio from before the requested position.
+            if a.normalize {
+                if let Some(target) = *discard_before {
+                    if pts.is_some_and(|pts| pts < target) {
+                        continue;
+                    }
+                    *discard_before = None;
+                }
+            }
+            let pushed = match a.tempo.as_mut().and_then(|graph| graph.get("in")) {
+                Some(mut input) => input.source().add(&raw).is_ok(),
+                None => false,
+            };
             if pushed {
                 if let Some(block) = receive_tempo_audio(a) {
                     return Some(block);
@@ -1392,6 +1512,159 @@ mod tests {
     }
 
     #[test]
+    fn normalizing_a_file_keeps_its_audio_and_survives_a_seek() -> Result<()> {
+        let file = TestFile::new("wav");
+        write_test_wav(&file.0);
+        let (mut media, _) = Media::open(file.path_str(), Some((48_000, 2)), false)?;
+        media.set_normalize(true)?;
+        for _ in 0..2 {
+            let mut frames = 0;
+            while let Some(block) = media.next_audio_block() {
+                assert_eq!(block.samples.len() % 2, 0);
+                frames += block.samples.len() / 2;
+            }
+            assert!(media.is_eof());
+            // The normalizer buffers a short window, so allow the same small
+            // tail tolerance as the atempo path.
+            let difference = frames.abs_diff(WAV_FRAMES);
+            assert!(
+                difference <= 4_800,
+                "normalizer changed the duration: {frames} frames"
+            );
+            media.seek(Duration::ZERO);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn blend_deinterlace_averages_odd_rows_and_keeps_even_rows() {
+        let (width, height) = (3u32, 4u32);
+        let mut data = vec![0u8; (width * height * 4) as usize];
+        for y in 0..4usize {
+            for x in 0..3usize {
+                let index = (y * width as usize + x) * 4;
+                let level = (y * 40) as u8;
+                data[index] = level;
+                data[index + 1] = level;
+                data[index + 2] = level;
+                data[index + 3] = 255;
+            }
+        }
+        blend_deinterlace(&mut data, width, height);
+        assert_eq!(data[0], 0);
+        assert_eq!(data[(width * 4) as usize], 40);
+        assert_eq!(data[(width * 8) as usize], 80);
+        assert_eq!(data[(width * 12) as usize], 120);
+        assert_eq!(data[(width * 4) as usize + 3], 255);
+    }
+
+    #[test]
+    fn audio_chain_places_the_normalizer_before_the_speed_change() {
+        assert_eq!(audio_filter_chain(1.0, false), "");
+        assert_eq!(audio_filter_chain(1.0, true), "dynaudnorm=f=50:g=3");
+        assert_eq!(
+            audio_filter_chain(2.0, true),
+            "dynaudnorm=f=50:g=3,atempo=2.00000"
+        );
+    }
+
+    #[test]
+    fn dynaudnorm_graph_keeps_the_decoder_sample_format() -> Result<()> {
+        // dynaudnorm works in f64 internally. Pin the output format with
+        // `aformat` so the resampler receives the decoder's sample format.
+        const RATE: u32 = 48_000;
+        const BLOCK: usize = 2048;
+        let format = Sample::F32(ffmpeg_next::util::format::sample::Type::Planar);
+        let mut graph = build_tempo_graph(
+            format,
+            ChannelLayout::STEREO,
+            RATE,
+            Rational(1, 1000),
+            1.0,
+            true,
+        )?;
+        let mut produced = 0usize;
+        for block in 0..10 {
+            let mut frame = AudioFrame::new(format, BLOCK, ChannelLayout::STEREO);
+            frame.set_rate(RATE);
+            frame.set_pts(Some(43 + (block * BLOCK * 1000 / RATE as usize) as i64));
+            let mut input = graph.get("in").expect("abuffer");
+            input.source().add(&frame)?;
+            loop {
+                let mut out = AudioFrame::empty();
+                let Ok(()) = graph
+                    .get("out")
+                    .expect("abuffersink")
+                    .sink()
+                    .frame(&mut out)
+                else {
+                    break;
+                };
+                assert_eq!(out.format(), format);
+                assert_eq!(out.rate(), RATE);
+                assert_eq!(out.channel_layout(), ChannelLayout::STEREO);
+                produced += out.samples();
+            }
+        }
+        assert!(produced > 0, "the normalizer produced no audio");
+        Ok(())
+    }
+
+    #[test]
+    fn dynaudnorm_graph_starts_promptly_and_keeps_the_whole_signal_duration() -> Result<()> {
+        const RATE: u32 = 48_000;
+        const FRAMES: usize = 48_000 * 4;
+        const BLOCK: usize = 480;
+        let mut graph = build_tempo_graph(
+            Sample::F32(ffmpeg_next::util::format::sample::Type::Planar),
+            ChannelLayout::STEREO,
+            RATE,
+            Rational(1, 1000),
+            1.0,
+            true,
+        )?;
+        let mut produced = 0usize;
+        let mut first_output_after = None;
+        let drain = |graph: &mut FilterGraph, produced: &mut usize| loop {
+            let mut frame = AudioFrame::empty();
+            match graph
+                .get("out")
+                .expect("abuffersink")
+                .sink()
+                .frame(&mut frame)
+            {
+                Ok(()) => *produced += frame.samples(),
+                Err(_) => break,
+            }
+        };
+        for block in 0..FRAMES / BLOCK {
+            let mut frame = AudioFrame::new(
+                Sample::F32(ffmpeg_next::util::format::sample::Type::Planar),
+                BLOCK,
+                ChannelLayout::STEREO,
+            );
+            frame.set_rate(RATE);
+            frame.set_pts(Some((block * BLOCK * 1000 / RATE as usize) as i64));
+            let mut input = graph.get("in").expect("abuffer");
+            input.source().add(&frame)?;
+            drain(&mut graph, &mut produced);
+            if produced > 0 && first_output_after.is_none() {
+                first_output_after = Some((block + 1) * BLOCK);
+            }
+        }
+        let mut input = graph.get("in").expect("abuffer");
+        let _ = input.source().flush();
+        drain(&mut graph, &mut produced);
+        assert_eq!(produced, FRAMES, "the normalizer must not change duration");
+        let delay = first_output_after.expect("normalizer produced no audio");
+        assert!(
+            delay <= RATE as usize / 4,
+            "normalizer start delay was {delay} samples"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn atempo_graph_keeps_the_whole_signal_duration() -> Result<()> {
         const RATE: u32 = 48_000;
         const FRAMES: usize = 48_000;
@@ -1404,6 +1677,7 @@ mod tests {
                 RATE,
                 Rational(1, RATE as i32),
                 speed,
+                false,
             )?;
             let mut produced = 0usize;
             let drain = |graph: &mut FilterGraph, produced: &mut usize| loop {

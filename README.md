@@ -30,6 +30,9 @@ deflate stream inside saved PNGs)
   speed 0.25×–3× (video is retimed by the clock, audio by FFmpeg's `atempo`
   filter, so speech keeps its pitch), volume slider, mute, and single-file
   looping that restarts at the end.
+- **Chapters** — chapter marks stored in the file are listed in Playback → Chapters;
+  `Ctrl+←` / `Ctrl+→` jump to the previous or next one and the current chapter is
+  highlighted in the list.
 - **A-B loop** — set two points from the Playback menu (or the `A` / `B` keys)
   and the segment between them repeats. The loop window is shaded on the timeline
   and the repeat is driven by the decode thread, so it holds even while the UI is
@@ -42,7 +45,7 @@ deflate stream inside saved PNGs)
   changes flash briefly in the top-left corner of the picture, so feedback is
   visible without looking down at the status bar.
 - **Frame capture** — `P` writes the picture on screen next to the video as
-  `<name>_frame_001.png`: a real PNG with per-row filtered scanlines, deflated
+  `<name>_frame_001.png` (File → Screenshots picks another folder): a real PNG with per-row filtered scanlines, deflated
   through `miniz_oxide`. The container, CRC and filters are written in
   `utils/screenshot.rs`, so no image codec stack is pulled in.
 - **Subtitles** — an `.srt`, `.ass`, `.ssa` or `.vtt` next to the video is
@@ -69,14 +72,22 @@ deflate stream inside saved PNGs)
 - **Hardware decoding** — the Windows build asks FFmpeg for D3D11VA and falls
   back to software automatically when the GPU or codec cannot use it. Toggle it
   in the View menu; the choice applies to the next file opened.
+- **Deinterlace** — View → Deinterlace blends odd lines for DVD, TS and other
+  interlaced sources; it is off by default so progressive video stays sharp.
+- **Audio normalization** — View → Audio normalization lifts quiet dialogue and
+  tames loud passages with FFmpeg's `dynaudnorm`, rebuilt on the fly without a seek.
+- **Sleep timer** — Playback → Sleep timer pauses after 15–90 minutes or at the
+  end of the current file, with the remaining time in the status bar.
 - **Playlist** — open one file, or add several; `PageDown` / `PageUp` walk the
   list and the next file starts by itself when one ends (unless looping is on).
   `Ctrl+L` (or View → Playlist panel) shows a side panel where entries can be
-  played, reordered, removed or cleared, and the list is restored on the next
-  start. Missing files are dropped when it is restored.
+  played, dragged into another order, removed or cleared, with Shuffle and
+  Repeat-all toggles; the list is restored on the next start. Missing files are
+  dropped when it is restored.
 - **Remembers the session** — volume, mute, rate, looping, audio output, subtitle
   appearance, picture adjustments, window size, the open-dialog folder, the
-  recent-file list and the playlist are restored on the next start
+  recent-file list, the screenshot folder and the playlist are restored on the
+  next start
   (`%APPDATA%\mh3-video-player\settings.txt`). Existing settings from the
   former `video-player` directory are migrated automatically.
 - **UI** — dark theme, auto-hiding control bar, loop toggle, inline volume,
@@ -175,6 +186,7 @@ Measured results and the test setup are in [the 4K benchmark report](docs/4k-ben
 | `G` / `H` | Subtitle delay −100 ms / +100 ms |
 | `Z` / `X` | Subtitle size smaller / larger |
 | `PageUp` / `PageDown` | Previous / next file in the playlist |
+| `Ctrl+←` / `Ctrl+→` | Previous / next chapter |
 | `Ctrl+L` | Playlist panel |
 | `Ctrl+O` | Open file |
 | `S` | Playback statistics |
