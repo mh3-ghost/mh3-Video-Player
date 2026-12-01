@@ -57,3 +57,10 @@ AMD/
 *.pdb
 *.d
 *.rlib
+
+# Local AI agent tooling (project skills and bot state)
+.agents/
+.claude/
+agent/
+.freebuff/
+.abacusai-bot/

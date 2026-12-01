@@ -1078,191 +1078,200 @@ impl App {
     /// moment; the menu bar still holds the full set.
     fn video_context_menu(&mut self, response: &egui::Response, has_file: bool, playing: bool) {
         response.context_menu(|ui| {
+            ui.set_min_width(280.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+
             if ui.button("Open...   Ctrl+O").clicked() {
                 ui.close_menu();
                 self.pick_file();
             }
-            if ui.button("Open URL...").clicked() {
-                ui.close_menu();
-                self.open_url_dialog();
+            if has_file {
+                ui.separator();
+                let play_label = if playing {
+                    "Pause   Space"
+                } else {
+                    "Play   Space"
+                };
+                if ui.button(play_label).clicked() {
+                    ui.close_menu();
+                    self.player.toggle_play();
+                }
+                if ui.button("Stop").clicked() {
+                    ui.close_menu();
+                    self.player.stop();
+                }
+                if ui.button("Save frame as PNG   P").clicked() {
+                    ui.close_menu();
+                    self.save_frame();
+                }
+                if let Some(info) = self.player.info() {
+                    if !info.chapters.is_empty() {
+                        ui.menu_button("Chapters", |ui| {
+                            let position = self.player.sync().position();
+                            for chapter in &info.chapters {
+                                let title = if chapter.title.is_empty() {
+                                    format_time(chapter.start)
+                                } else {
+                                    crate::utils::text::for_ui(&chapter.title)
+                                };
+                                let current = position >= chapter.start
+                                    && (chapter.end.is_zero() || position < chapter.end);
+                                if ui.selectable_label(current, title).clicked() {
+                                    self.player.seek(chapter.start);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                }
             }
-            if ui.button("Add files to playlist...").clicked() {
+
+            ui.separator();
+            self.playlist_context_menu(ui);
+            if has_file {
+                ui.menu_button("Picture", |ui| self.picture_context_menu(ui));
+                ui.menu_button("Playback options", |ui| self.playback_context_menu(ui));
+            } else if ui.button("Fullscreen   F11").clicked() {
+                ui.close_menu();
+                self.toggle_fullscreen();
+            }
+            ui.menu_button("More", |ui| self.more_context_menu(ui, has_file));
+        });
+    }
+
+    fn playlist_context_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Playlist", |ui| {
+            ui.checkbox(&mut self.show_playlist, "Show playlist panel   Ctrl+L");
+            if ui.button("Add files...").clicked() {
                 ui.close_menu();
                 self.add_files();
             }
             ui.separator();
-            if !has_file {
-                ui.checkbox(&mut self.show_playlist, "Playlist panel   Ctrl+L");
-                ui.separator();
-                if ui.button("Fullscreen   F11").clicked() {
-                    ui.close_menu();
-                    self.toggle_fullscreen();
-                }
-                let mut aot = self.always_on_top;
-                if ui.checkbox(&mut aot, "Always on top").changed() {
-                    self.set_always_on_top(aot);
-                }
-                ui.separator();
-                ui.checkbox(&mut self.show_stats, "Playback statistics   S");
-                ui.checkbox(&mut self.show_media_info, "Media information");
-                if ui.button("Keyboard shortcuts   F1").clicked() {
-                    ui.close_menu();
-                    self.show_shortcuts = true;
-                }
-                return;
+            let mut shuffle = self.shuffle;
+            if ui.checkbox(&mut shuffle, "Shuffle").changed() {
+                self.set_shuffle(shuffle);
             }
+            let mut repeat = self.repeat_all;
+            if ui.checkbox(&mut repeat, "Repeat all").changed() {
+                self.set_repeat_all(repeat);
+            }
+        });
+    }
 
-            let play_label = if playing {
-                "Pause   Space"
+    fn picture_context_menu(&mut self, ui: &mut egui::Ui) {
+        ui.menu_button("Video fit", |ui| {
+            for (label, fit) in [
+                ("Fit (keep aspect)", VideoFit::Fit),
+                ("Stretch", VideoFit::Stretch),
+                ("Fill (crop)", VideoFit::Fill),
+            ] {
+                if ui.selectable_label(self.video_fit == fit, label).clicked() {
+                    self.set_video_fit(fit);
+                    ui.close_menu();
+                }
+            }
+        });
+        ui.menu_button("Rotation / Flip", |ui| self.orientation_menu(ui));
+        ui.menu_button("Adjustments", |ui| self.adjustments_menu(ui));
+        ui.menu_button("Frame rate limit", |ui| self.fps_limit_menu(ui, None));
+
+        let mut deinterlace = self.deinterlace;
+        if ui.checkbox(&mut deinterlace, "Deinterlace").changed() {
+            self.deinterlace = deinterlace;
+            self.player.set_deinterlace(deinterlace);
+            self.settings.deinterlace = deinterlace;
+            self.settings.save();
+            self.flash(if deinterlace {
+                "Deinterlace on"
             } else {
-                "Play   Space"
-            };
-            if ui.button(play_label).clicked() {
-                ui.close_menu();
-                self.player.toggle_play();
-            }
-            if ui.button("Stop").clicked() {
-                ui.close_menu();
-                self.player.stop();
-            }
-            if ui.button("Save frame as PNG   P").clicked() {
-                ui.close_menu();
-                self.save_frame();
-            }
-            if ui.button("Add bookmark").clicked() {
-                ui.close_menu();
-                self.add_bookmark();
-            }
-            ui.menu_button("Screenshots", |ui| {
-                if ui.button("Choose folder...").clicked() {
-                    ui.close_menu();
-                    self.pick_screenshot_dir();
-                }
-                if ui
-                    .add_enabled(
-                        self.settings.screenshot_dir.is_some(),
-                        egui::Button::new("Save next to the video"),
-                    )
-                    .clicked()
-                {
-                    ui.close_menu();
-                    self.reset_screenshot_dir();
-                }
+                "Deinterlace off"
             });
-            ui.separator();
+        }
+    }
+
+    fn playback_context_menu(&mut self, ui: &mut egui::Ui) {
+        let mut normalize = self.normalize_audio;
+        if ui.checkbox(&mut normalize, "Audio normalization").changed() {
+            self.normalize_audio = normalize;
+            self.player.set_normalize(normalize);
+            self.settings.normalize_audio = normalize;
+            self.settings.save();
+            self.flash(if normalize {
+                "Audio normalization on"
+            } else {
+                "Audio normalization off"
+            });
+        }
+        ui.menu_button("Sleep timer", |ui| {
+            for minutes in [15u32, 30, 45, 60, 90] {
+                if ui.button(format!("{minutes} minutes")).clicked() {
+                    self.set_sleep_minutes(minutes);
+                    ui.close_menu();
+                }
+            }
+            if ui.button("At end of file").clicked() {
+                self.sleep_at_end_of_file();
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(
+                    self.sleep_at.is_some() || self.sleep_end_of_file,
+                    egui::Button::new("Off"),
+                )
+                .clicked()
+            {
+                self.cancel_sleep_timer();
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn more_context_menu(&mut self, ui: &mut egui::Ui, has_file: bool) {
+        if ui.button("Open URL...").clicked() {
+            ui.close_menu();
+            self.open_url_dialog();
+        }
+        if has_file && ui.button("Add bookmark").clicked() {
+            ui.close_menu();
+            self.add_bookmark();
+        }
+        ui.menu_button("Screenshots", |ui| {
+            if ui.button("Choose folder...").clicked() {
+                ui.close_menu();
+                self.pick_screenshot_dir();
+            }
+            if ui
+                .add_enabled(
+                    self.settings.screenshot_dir.is_some(),
+                    egui::Button::new("Save next to the video"),
+                )
+                .clicked()
+            {
+                ui.close_menu();
+                self.reset_screenshot_dir();
+            }
+        });
+        if has_file {
             if ui.button("Subtitles on / off   V").clicked() {
                 ui.close_menu();
                 self.toggle_subtitles();
             }
-            ui.checkbox(&mut self.show_playlist, "Playlist panel   Ctrl+L");
-            let mut shuffle = self.shuffle;
-            if ui.checkbox(&mut shuffle, "Shuffle playlist").changed() {
-                self.set_shuffle(shuffle);
-            }
-            let mut repeat = self.repeat_all;
-            if ui.checkbox(&mut repeat, "Repeat playlist").changed() {
-                self.set_repeat_all(repeat);
-            }
-            ui.separator();
-            if let Some(info) = self.player.info() {
-                if !info.chapters.is_empty() {
-                    ui.menu_button("Chapters", |ui| {
-                        let position = self.player.sync().position();
-                        for chapter in &info.chapters {
-                            let title = if chapter.title.is_empty() {
-                                format_time(chapter.start)
-                            } else {
-                                crate::utils::text::for_ui(&chapter.title)
-                            };
-                            let current = position >= chapter.start
-                                && (chapter.end.is_zero() || position < chapter.end);
-                            if ui.selectable_label(current, title).clicked() {
-                                self.player.seek(chapter.start);
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                }
-            }
-            ui.menu_button("Sleep timer", |ui| {
-                for minutes in [15u32, 30, 45, 60, 90] {
-                    if ui.button(format!("{minutes} minutes")).clicked() {
-                        self.set_sleep_minutes(minutes);
-                        ui.close_menu();
-                    }
-                }
-                if ui.button("At end of file").clicked() {
-                    self.sleep_at_end_of_file();
-                    ui.close_menu();
-                }
-                if ui
-                    .add_enabled(
-                        self.sleep_at.is_some() || self.sleep_end_of_file,
-                        egui::Button::new("Off"),
-                    )
-                    .clicked()
-                {
-                    self.cancel_sleep_timer();
-                    ui.close_menu();
-                }
-            });
-            ui.separator();
             if ui.button("Fullscreen   F11").clicked() {
                 ui.close_menu();
                 self.toggle_fullscreen();
             }
-            let mut aot = self.always_on_top;
-            if ui.checkbox(&mut aot, "Always on top").changed() {
-                self.set_always_on_top(aot);
-            }
-            ui.separator();
-            ui.menu_button("Video fit", |ui| {
-                for (label, fit) in [
-                    ("Fit (keep aspect)", VideoFit::Fit),
-                    ("Stretch", VideoFit::Stretch),
-                    ("Fill (crop)", VideoFit::Fill),
-                ] {
-                    if ui.selectable_label(self.video_fit == fit, label).clicked() {
-                        self.set_video_fit(fit);
-                        ui.close_menu();
-                    }
-                }
-            });
-            ui.menu_button("Rotation / Flip", |ui| self.orientation_menu(ui));
-            ui.menu_button("Adjustments", |ui| self.adjustments_menu(ui));
-            ui.menu_button("Frame rate limit", |ui| self.fps_limit_menu(ui, None));
-            let mut deinterlace = self.deinterlace;
-            if ui.checkbox(&mut deinterlace, "Deinterlace").changed() {
-                self.deinterlace = deinterlace;
-                self.player.set_deinterlace(deinterlace);
-                self.settings.deinterlace = deinterlace;
-                self.settings.save();
-                self.flash(if deinterlace {
-                    "Deinterlace on"
-                } else {
-                    "Deinterlace off"
-                });
-            }
-            let mut normalize = self.normalize_audio;
-            if ui.checkbox(&mut normalize, "Audio normalization").changed() {
-                self.normalize_audio = normalize;
-                self.player.set_normalize(normalize);
-                self.settings.normalize_audio = normalize;
-                self.settings.save();
-                self.flash(if normalize {
-                    "Audio normalization on"
-                } else {
-                    "Audio normalization off"
-                });
-            }
-            ui.separator();
-            ui.checkbox(&mut self.show_stats, "Playback statistics   S");
-            ui.checkbox(&mut self.show_media_info, "Media information");
-            if ui.button("Keyboard shortcuts   F1").clicked() {
-                ui.close_menu();
-                self.show_shortcuts = true;
-            }
-        });
+        }
+        let mut aot = self.always_on_top;
+        if ui.checkbox(&mut aot, "Always on top").changed() {
+            self.set_always_on_top(aot);
+        }
+        ui.separator();
+        ui.checkbox(&mut self.show_stats, "Playback statistics   S");
+        ui.checkbox(&mut self.show_media_info, "Media information");
+        if ui.button("Keyboard shortcuts   F1").clicked() {
+            ui.close_menu();
+            self.show_shortcuts = true;
+        }
     }
 
     fn set_sleep_minutes(&mut self, minutes: u32) {
