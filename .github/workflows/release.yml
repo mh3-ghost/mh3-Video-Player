@@ -51,5 +51,6 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: MH3 Video Player ${{ github.ref_name }}
+          body_path: .github/RELEASE_NOTES.md
           files: mh3-video-player-${{ github.ref_name }}-windows-x64.zip
