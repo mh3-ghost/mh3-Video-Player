@@ -1,11 +1,13 @@
 //! Minimal logger that writes structured messages to stderr and an optional file.
 
 use std::fs::OpenOptions;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-static LOG_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+type LogSink = BufWriter<std::fs::File>;
+
+static LOG_FILE: OnceLock<Mutex<Option<LogSink>>> = OnceLock::new();
 
 /// Start writing log lines to `path` as well as stderr.
 pub fn init_file(path: impl AsRef<Path>) {
@@ -13,7 +15,12 @@ pub fn init_file(path: impl AsRef<Path>) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let file = OpenOptions::new().create(true).append(true).open(path).ok();
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+        .map(BufWriter::new);
     let _ = LOG_FILE.set(Mutex::new(file));
 }
 
@@ -22,6 +29,7 @@ fn write(level: &str, msg: &str) {
     if let Some(lock) = LOG_FILE.get() {
         if let Ok(mut guard) = lock.lock() {
             if let Some(file) = guard.as_mut() {
+                // Buffered: a log line costs one memory copy, not a syscall.
                 let _ = writeln!(file, "[{level}] {msg}");
             }
         }

@@ -188,8 +188,10 @@ pub struct App {
     player: Player,
     audio_devices: Vec<crate::player::audio::OutputDevice>,
     /// Latest picture (RGBA), kept so it can be saved without decoding again.
-    last_frame: Option<(u32, u32, Vec<u8>)>,
     source_frame: Option<crate::player::engine::Frame>,
+    /// Scratch buffer for the current picture with colour adjustments applied;
+    /// only filled when the user changed brightness/contrast/saturation/gamma.
+    adjusted: Vec<u8>,
     applied_adjustments: [f32; 4],
     settings: Settings,
     subtitles: Subtitles,
@@ -264,6 +266,9 @@ pub struct App {
     exit_requested: bool,
     interaction: Interaction,
     last_repaint: std::time::Instant,
+    /// The window is fully covered or minimised, so presenting a frame spends
+    /// GPU time nobody can see.
+    occluded: bool,
     /// Delay egui asked for before its next frame (menu settling, animations,
     /// text cursor). The event loop uses it alongside the video cadence, so an
     /// idle player still reacts to the UI immediately.
@@ -279,7 +284,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(files: Vec<String>, window: Arc<Window>) -> anyhow::Result<Self> {
+    pub fn new(
+        files: Vec<String>,
+        window: Arc<Window>,
+        waker: winit::event_loop::EventLoopProxy<()>,
+    ) -> anyhow::Result<Self> {
         let gfx = Gfx::new(&window)?;
         let settings = Settings::load();
         let (
@@ -354,8 +363,8 @@ impl App {
             egui_state: Some(egui_state),
             player,
             audio_devices: Vec::new(),
-            last_frame: None,
             source_frame: None,
+            adjusted: Vec::new(),
             applied_adjustments: [0.0, 1.0, 1.0, 1.0],
             settings,
             subtitles: Subtitles::empty(),
@@ -410,6 +419,7 @@ impl App {
             appearance_settings_dirty: false,
             osd_text: String::new(),
             osd_until: std::time::Instant::now(),
+            occluded: false,
         };
 
         // Restore the session: level, rate, looping, recents, window size.
@@ -422,6 +432,7 @@ impl App {
         app.player.set_fps_limit(app.settings.fps_limit);
         app.player.set_deinterlace(app.settings.deinterlace);
         app.player.set_normalize(app.settings.normalize_audio);
+        app.player.set_waker(waker);
         app.player.set_recent(recent);
         if let Some(window) = app.window.as_ref() {
             window.set_window_level(if always_on_top {
@@ -511,6 +522,14 @@ impl App {
                         }
                     }
                     WindowEvent::RedrawRequested => self.render(),
+                    WindowEvent::Occluded(occluded) => {
+                        self.occluded = occluded;
+                        if !occluded {
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
+                        }
+                    }
                     WindowEvent::DroppedFile(path) => self.open_dropped(path),
                     WindowEvent::KeyboardInput { event, .. } => {
                         if event.state == ElementState::Pressed {
@@ -536,6 +555,17 @@ impl App {
                         }
                     }
                     _ => {}
+                }
+            }
+            Event::UserEvent(()) => {
+                // The decode thread queued a picture. Drain it here so the
+                // channel never backs up, and repaint only for a visible
+                // window; the heartbeat in `repaint_interval` covers the rest.
+                self.player.poll();
+                if !self.occluded {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
                 }
             }
             Event::AboutToWait => {
@@ -715,10 +745,10 @@ impl App {
 
     /// Save the picture currently on screen next to the video.
     fn save_frame(&mut self) {
-        let Some((width, height, rgba)) = self.last_frame.as_ref() else {
+        if self.source_frame.is_none() {
             self.status = "No picture to save yet".to_string();
             return;
-        };
+        }
         let info = self.player.info();
         let stem = info
             .as_ref()
@@ -755,7 +785,12 @@ impl App {
             (Some(pts), _) => format!(" at pts {:.3}s", pts.as_secs_f64()),
             _ => String::new(),
         };
-        match screenshot::save_frame(&dir, &stem, *width, *height, rgba) {
+        let outcome = {
+            // The adjusted copy is what the viewer sees, so save that.
+            let (width, height, rgba) = self.displayed_pixels().expect("frame checked above");
+            screenshot::save_frame(&dir, &stem, width, height, rgba)
+        };
+        match outcome {
             Ok(path) => {
                 logger::info(&format!("saved frame {}{note}", path.display()));
                 self.status = format!("Saved {}", path.display());
@@ -1882,9 +1917,11 @@ impl App {
         logger::info(&format!("opening {}", path.display()));
         match self.player.open(path.clone()) {
             Ok(()) => {
-                self.texture.clear();
-                self.last_frame = None;
+                if let Some(gfx) = self.gfx.as_mut() {
+                    self.texture.clear(&mut gfx.egui_renderer);
+                }
                 self.source_frame = None;
+                self.adjusted.clear();
                 if let Some(info) = self.player.info() {
                     logger::info(&format!(
                         "{}: {}x{} {}, {} audio track(s) {}, {} subtitle track(s), {:.2} fps",
@@ -3213,12 +3250,15 @@ impl App {
     /// when there is nothing to show. egui's own request (menus settling, text
     /// cursor, animations) can shorten any of these.
     fn repaint_interval(&self) -> Duration {
-        let video = if !self.player.sync().is_playing() {
-            if self.player.info().is_some() {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(100)
-            }
+        let video = if self.occluded {
+            // Nothing on screen is visible, but the frame channel must still be
+            // drained so the decode thread never queues megabytes behind us.
+            Duration::from_millis(250)
+        } else if !self.player.sync().is_playing() {
+            // Paused: pointer and key events repaint immediately, so the slow
+            // heartbeat only has to refresh derived UI such as the clock and
+            // the preview strip.
+            Duration::from_millis(100)
         } else {
             let fps = self
                 .player
@@ -3231,13 +3271,71 @@ impl App {
             } else {
                 f64::INFINITY
             });
-            // Twice the frame rate: cheap next to spinning at the GPU's limit,
-            // and fast enough that a repaint never lands just before the next
-            // frame arrives and skips it.
-            Duration::from_secs_f64(0.5 / fps)
+            // One repaint per frame. The decode thread wakes the event loop as
+            // soon as a picture is queued, so this interval is only a fallback
+            // for a missed wake-up.
+            Duration::from_secs_f64(1.0 / fps)
                 .clamp(Duration::from_millis(8), Duration::from_millis(100))
         };
         video.min(self.ui_repaint_delay)
+    }
+
+    /// Push the current picture to the GPU. The colour pass only runs when the
+    /// user actually changed brightness, contrast, saturation or gamma; the
+    /// common case uploads the decoded bytes without touching them.
+    fn upload_frame(&mut self, adjustments: [f32; 4]) {
+        let Self {
+            source_frame,
+            adjusted,
+            texture,
+            gfx,
+            applied_adjustments,
+            ..
+        } = self;
+        let Some(frame) = source_frame.as_ref() else {
+            return;
+        };
+        let identity = adjustments_are_identity(adjustments);
+        if !identity {
+            adjusted.clear();
+            adjusted.extend_from_slice(&frame.data);
+            adjust_frame_rgba(
+                adjusted,
+                adjustments[0],
+                adjustments[1],
+                adjustments[2],
+                adjustments[3],
+            );
+        }
+        let Some(gfx) = gfx.as_mut() else {
+            return;
+        };
+        let data: &[u8] = if identity { &frame.data } else { adjusted };
+        if texture.upload(
+            &gfx.device,
+            &gfx.queue,
+            &mut gfx.egui_renderer,
+            frame.width,
+            frame.height,
+            data,
+        ) {
+            *applied_adjustments = adjustments;
+        }
+    }
+
+    /// The pixels currently on screen: the decoded frame, or its adjusted copy.
+    fn displayed_pixels(&self) -> Option<(u32, u32, &[u8])> {
+        let frame = self.source_frame.as_ref()?;
+        let data: &[u8] = if adjustments_are_identity(self.applied_adjustments)
+            || self.adjusted.len() < frame.data.len()
+        {
+            // A failed upload leaves the scratch buffer stale, so fall back to
+            // the decoded pixels rather than reading short data.
+            &frame.data
+        } else {
+            &self.adjusted
+        };
+        Some((frame.width, frame.height, data))
     }
 
     fn render(&mut self) {
@@ -3250,46 +3348,26 @@ impl App {
         };
         let egui_ctx = self.egui_ctx.clone();
 
+        // Take the newest picture and upload it before the UI runs, so the
+        // first paint of this frame already samples the new texture.
+        self.player.poll();
+        let adjustments = [
+            self.brightness,
+            self.contrast,
+            self.saturation,
+            self.settings.gamma,
+        ];
+        let mut new_frame = false;
+        if let Some(frame) = self.player.take_frame_owned() {
+            self.source_frame = Some(frame);
+            new_frame = true;
+        }
+        if new_frame || adjustments != self.applied_adjustments {
+            self.upload_frame(adjustments);
+        }
+
         let raw_input = egui_state.take_egui_input(&window);
-        let full_output = egui_ctx.run(raw_input, |ctx| {
-            // Collect the newest decoded frame and push it to the texture
-            // *during* the egui frame so egui tracks it in textures_delta.
-            self.player.poll();
-            let adjustments = [
-                self.brightness,
-                self.contrast,
-                self.saturation,
-                self.settings.gamma,
-            ];
-            let mut new_frame = false;
-            if let Some(frame) = self.player.take_frame_owned() {
-                self.source_frame = Some(frame);
-                new_frame = true;
-            }
-            if new_frame || adjustments != self.applied_adjustments {
-                if let Some(frame) = self.source_frame.as_ref() {
-                    let mut pixels = self
-                        .last_frame
-                        .take()
-                        .map(|(_, _, data)| data)
-                        .unwrap_or_default();
-                    pixels.clear();
-                    pixels.extend_from_slice(&frame.data);
-                    adjust_frame_rgba(
-                        &mut pixels,
-                        self.brightness,
-                        self.contrast,
-                        self.saturation,
-                        self.settings.gamma,
-                    );
-                    self.texture.upload(ctx, frame.width, frame.height, &pixels);
-                    // Kept for "save frame" until the next picture replaces it.
-                    self.last_frame = Some((frame.width, frame.height, pixels));
-                }
-                self.applied_adjustments = adjustments;
-            }
-            self.build_ui(ctx);
-        });
+        let full_output = egui_ctx.run(raw_input, |ctx| self.build_ui(ctx));
         self.ui_repaint_delay = full_output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
@@ -3523,12 +3601,17 @@ fn draw_video_textured(
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// True when the colour controls are at their defaults, so the per-pixel pass
+/// can be skipped and the decoded bytes uploaded as they are.
+fn adjustments_are_identity(adjustments: [f32; 4]) -> bool {
+    adjustments[0].abs() < 0.001
+        && (adjustments[1] - 1.0).abs() < 0.001
+        && (adjustments[2] - 1.0).abs() < 0.001
+        && (adjustments[3] - 1.0).abs() < 0.001
+}
+
 fn adjust_frame_rgba(data: &mut [u8], brightness: f32, contrast: f32, saturation: f32, gamma: f32) {
-    if brightness.abs() < 0.001
-        && (contrast - 1.0).abs() < 0.001
-        && (saturation - 1.0).abs() < 0.001
-        && (gamma - 1.0).abs() < 0.001
-    {
+    if adjustments_are_identity([brightness, contrast, saturation, gamma]) {
         return;
     }
     // Compute the curve once per frame; avoid three powf calls per 4K pixel.

@@ -9,6 +9,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use winit::event_loop::EventLoopProxy;
 
 use crate::player::audio::{AudioBuffer, AudioOutput};
 use crate::player::decoder::{read_subtitle_window, Media, MediaInfo, SubtitleEvent};
@@ -45,6 +46,9 @@ pub enum Command {
     SetDeinterlace(bool),
     /// Even out quiet and loud passages with FFmpeg's normalizer.
     SetNormalize(bool),
+    /// Wake the event loop whenever a new picture is queued, so the window can
+    /// repaint once per frame instead of polling at twice the frame rate.
+    SetWaker(EventLoopProxy<()>),
     Shutdown,
 }
 
@@ -88,6 +92,8 @@ pub struct Player {
     normalize: bool,
     /// Prefer D3D11VA for the next file; the decoder falls back to software.
     hardware_decoding: bool,
+    /// Event-loop wake-up handed to each decode thread.
+    waker: Option<EventLoopProxy<()>>,
     playlist: Vec<PathBuf>,
     /// Wall-clock anchor used when the file has no audio track.
     last_tick: Instant,
@@ -139,6 +145,7 @@ impl Player {
             deinterlace: false,
             normalize: false,
             hardware_decoding: true,
+            waker: None,
             playlist: Vec::new(),
             last_tick: Instant::now(),
             audio_clock_driven: false,
@@ -308,6 +315,9 @@ impl Player {
         self.send(Command::SetFpsLimit(self.fps_limit));
         self.send(Command::SetDeinterlace(self.deinterlace));
         self.send(Command::SetNormalize(self.normalize));
+        if let Some(waker) = self.waker.clone() {
+            self.send(Command::SetWaker(waker));
+        }
 
         self.thread = Some(std::thread::spawn(move || {
             decode_loop(
@@ -462,6 +472,13 @@ impl Player {
         self.send(Command::SetNormalize(on));
     }
 
+    /// Let the decode thread wake the event loop when a picture is ready, so
+    /// the window repaints once per frame instead of polling ahead of it.
+    pub fn set_waker(&mut self, proxy: EventLoopProxy<()>) {
+        self.waker = Some(proxy.clone());
+        self.send(Command::SetWaker(proxy));
+    }
+
     /// Called by the UI once per frame: collects the newest decoded picture and
     /// advances the clock when there is no audio track.
     pub fn poll(&mut self) {
@@ -573,15 +590,23 @@ fn fps_lock_holds(cap: Option<Duration>, last_shown: Option<Instant>, now: Insta
 fn emit(
     out: &Sender<Frame>,
     sync: &SharedSync,
+    waker: Option<&EventLoopProxy<()>>,
     frame: crate::player::decoder::DecodedVideo,
 ) -> bool {
     sync.set_frame_pts(frame.pts);
-    out.send(Frame {
-        width: frame.width,
-        height: frame.height,
-        data: frame.data,
-    })
-    .is_ok()
+    let sent = out
+        .send(Frame {
+            width: frame.width,
+            height: frame.height,
+            data: frame.data,
+        })
+        .is_ok();
+    if sent {
+        if let Some(waker) = waker {
+            let _ = waker.send_event(());
+        }
+    }
+    sent
 }
 
 /// "frame 123 pts 5.125s", the shape of every frame log line.
@@ -617,6 +642,8 @@ fn decode_loop(
     ended: Arc<AtomicBool>,
 ) {
     let mut pending_video: Option<crate::player::decoder::DecodedVideo> = None;
+    // Set by the UI so every queued picture wakes the event loop for a repaint.
+    let mut waker: Option<EventLoopProxy<()>> = None;
     // After a seek, frames/samples older than this are decoded and thrown
     // away. A keyframe seek lands *before* the target, so without this the
     // picture would race forward through the pre-roll GOP until it catches up.
@@ -927,6 +954,7 @@ fn decode_loop(
                         crate::utils::logger::warn(&format!("audio normalizer: {error}"));
                     }
                 }
+                Ok(Command::SetWaker(proxy)) => waker = Some(proxy),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
@@ -956,7 +984,7 @@ fn decode_loop(
                     if let Some(pts) = pts {
                         sync.reset_clock(pts);
                     }
-                    if !emit(&out, &sync, frame) {
+                    if !emit(&out, &sync, waker.as_ref(), frame) {
                         return;
                     }
                     crate::utils::logger::info(&format!("{} (step)", frame_line(pts, fps)));
@@ -997,7 +1025,7 @@ fn decode_loop(
                         if let Some(pts) = pts {
                             sync.reset_clock(pts);
                         }
-                        if !emit(&out, &sync, frame) {
+                        if !emit(&out, &sync, waker.as_ref(), frame) {
                             return;
                         }
                         crate::utils::logger::info(&format!("{} (seek)", frame_line(pts, fps)));
@@ -1151,7 +1179,7 @@ fn decode_loop(
                     }
                 }
                 let frame = pending_video.take().unwrap();
-                if !emit(&out, &sync, frame) {
+                if !emit(&out, &sync, waker.as_ref(), frame) {
                     return;
                 }
             } else if pts > pos + VIDEO_AHEAD {
@@ -1271,6 +1299,7 @@ mod tests {
             deinterlace: false,
             normalize: false,
             hardware_decoding: true,
+            waker: None,
             playlist: Vec::new(),
             last_tick: now,
             audio_clock_driven,

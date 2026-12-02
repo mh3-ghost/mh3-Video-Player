@@ -43,7 +43,7 @@ fn main() -> anyhow::Result<()> {
             .build(&event_loop)?,
     );
 
-    let mut app = ui::App::new(files, window)?;
+    let mut app = ui::App::new(files, window, event_loop.create_proxy())?;
 
     // winit 0.29: `run` takes the handler only; control flow is set through the
     // event loop target (`elwt.exit()` / `elwt.set_control_flow(..)`).

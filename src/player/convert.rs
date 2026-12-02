@@ -113,6 +113,49 @@ pub(super) fn pack_rgba(frame: &Video) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// Compare the whole-plane copy with the row-by-row copy the function used
+    /// before. Manual run:
+    /// `cargo test --release -- --ignored --nocapture benchmark_pack_rgba`
+    #[test]
+    #[ignore = "manual benchmark"]
+    fn benchmark_pack_rgba() {
+        use std::time::Instant;
+        let (width, height) = (3840u32, 2160u32);
+        let Ok(mut frame) = allocate_frame(Pixel::RGBA, width, height) else {
+            return;
+        };
+        let row_bytes = width as usize * 4;
+        let stride = frame.stride(0);
+        for y in 0..height as usize {
+            frame.data_mut(0)[y * stride..y * stride + row_bytes].fill(0x40);
+        }
+
+        let passes = 20;
+        let started = Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..passes {
+            sink += pack_rgba(&frame).len();
+        }
+        let whole = started.elapsed().as_secs_f64() / passes as f64 * 1000.0;
+
+        let started = Instant::now();
+        for _ in 0..passes {
+            let mut data = Vec::with_capacity(row_bytes * height as usize);
+            for y in 0..height as usize {
+                // SAFETY: allocated by av_frame_get_buffer, rows initialized above.
+                let row = unsafe {
+                    std::slice::from_raw_parts((*frame.as_ptr()).data[0].add(y * stride), row_bytes)
+                };
+                data.extend_from_slice(row);
+            }
+            sink += data.len();
+        }
+        let rows = started.elapsed().as_secs_f64() / passes as f64 * 1000.0;
+        println!(
+            "4K RGBA pack, {passes} passes ({sink} bytes):\n  whole plane {whole:.2} ms/frame\n  row by row  {rows:.2} ms/frame"
+        );
+    }
+
     #[test]
     fn nv12_conversion_matches_planar_colors_and_reuses_buffers() -> Result<()> {
         for (width, height) in [(32, 18), (33, 19), (1, 1)] {

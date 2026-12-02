@@ -78,6 +78,53 @@ logged `hardware decoding active`; the software run did not. Neither log
 contained application warnings or errors. This confirms playback completion;
 displayed frame drops were not counted.
 
+## UI path — 2026-12-02
+
+The window used to repaint at twice the frame rate and to build an egui
+`ColorImage` for every picture: one 33 MB copy of the decoded bytes, one
+per-pixel conversion to `Color32`, and one 33 MB texture upload. Measured on the
+same machine with `benchmark_4k_upload` (three runs, 3840×2160 RGBA frame):
+
+| Path | Run 1 | Run 2 | Run 3 | Median |
+|---|---:|---:|---:|---:|
+| `ColorImage::from_rgba_unmultiplied` | 10.21 | 12.00 | 8.67 | **10.21 ms/frame** |
+| Direct texture upload (`write_texture`) | 17.82 | 6.38 | 6.50 | **6.50 ms/frame** |
+
+The direct path is faster on the median but has a wide spread: one run was
+slower than the old path, so treat the win as roughly 3–4 ms per 4K frame, not
+as a guaranteed constant. The larger saving is the removed 33 MB
+`extend_from_slice` copy and the eliminated 33 MB `ColorImage` allocation per
+frame; those no longer exist in the render path.
+
+The frames are uploaded as tightly packed rows. Widths whose row length is not a
+multiple of wgpu's 256-byte copy pitch (for example 1366 px) are repacked by wgpu
+itself; the upload test covers that case.
+
+`pack_rgba` was also tried as a single whole-plane copy instead of one copy per
+row. It is slower, so the row loop stays:
+
+| Variant | Time per 4K RGBA frame |
+|---|---:|
+| Whole plane in one `extend_from_slice` | 12.11 ms |
+| Row by row (kept) | **7.00 ms** |
+
+Repaint scheduling now asks for one frame per picture instead of two: the decode
+thread wakes the event loop with an `EventLoopProxy` as soon as a picture is
+queued, the heartbeat interval is `1/fps` while playing, 100 ms while paused and
+250 ms while the window is occluded. Both `benchmark_4k_upload` and
+`benchmark_pack_rgba` are ignored tests; run them with `--ignored --nocapture`.
+
+### Not done yet
+
+Two deeper changes were measured for, not shipped:
+
+- Uploading Y and UV planes and converting to RGB in a shader (removes the
+  remaining swscale pass, cuts the upload from 33 MB to 12.4 MB per 4K frame).
+- Keeping the D3D11VA surface as an external wgpu texture (removes the ~16 ms
+  per-frame download). This needs shared NT handles through `wgpu-hal`; it is a
+  separate project from the UI work above and cannot be checked without a
+  display.
+
 ## Reproduce
 
 Run in PowerShell from the repository root:
