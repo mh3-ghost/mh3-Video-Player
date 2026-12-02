@@ -1,6 +1,6 @@
 [package]
 name = "mh3-video-player"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "MH3 Video Player - Windows video player built with Rust, winit, wgpu, and FFmpeg"
 license = "MIT"

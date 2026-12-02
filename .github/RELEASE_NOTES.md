@@ -1,4 +1,4 @@
-# MH3 Video Player 0.1.0 (Windows x64)
+# MH3 Video Player 0.1.1 (Windows x64)
 
 A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpeg).
 
@@ -20,16 +20,21 @@ A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpe
 
 ## Download and install
 
-`mh3-video-player-v0.1.0-windows-x64.zip` — unzip it anywhere and run
+`mh3-video-player-v0.1.1-windows-x64.zip` — unzip it anywhere and run
 `mh3-video-player.exe`. Windows 10 or 11, 64-bit. The FFmpeg DLLs and their
 license file are inside the zip.
+
+`mh3-video-player-0.1.1-windows-x64.msi` — installer for a single user: no
+administrator rights, installs under your local app data, adds a Start menu
+shortcut, and uninstalls from Settings › Apps. The MSI is validated with the
+Windows Installer ICE checks when it is built.
 
 Windows SmartScreen may warn about an unsigned executable: choose **More info**
 then **Run anyway**.
 
 ---
 
-# پخش‌کننده ویدیو MH3 نسخه ۰.۱.۰ (ویندوز ۶۴ بیتی)
+# پخش‌کننده ویدیو MH3 نسخه ۰.۱.۱ (ویندوز ۶۴ بیتی)
 
 یک پخش‌کننده‌ی ویدیوی دسکتاپ برای ویندوز، نوشته‌شده با Rust (winit + wgpu + egui + FFmpeg).
 
@@ -50,9 +55,14 @@ then **Run anyway**.
 
 ## دانلود و نصب
 
-فایل `mh3-video-player-v0.1.0-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
+فایل `mh3-video-player-v0.1.1-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
 خارج کنید و `mh3-video-player.exe` را اجرا کنید. ویندوز ۱۰ یا ۱۱، نسخه ۶۴ بیتی.
 فایل‌های DLL مربوط به FFmpeg و فایل مجوز آن داخل zip هستند.
+
+فایل `mh3-video-player-0.1.1-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
+مدیر نیاز ندارد، زیر پوشه‌ی داده‌های محلی نصب می‌شود، میان‌بر منوی Start می‌سازد و
+از Settings › Apps حذف می‌شود. هنگام ساخت، MSI با بررسی‌های ICE ویندوز اعتبارسنجی
+می‌شود.
 
 ممکن است Windows SmartScreen درباره‌ی اجرای بدون امضا هشدار بدهد: **More info**
 و سپس **Run anyway** را انتخاب کنید.

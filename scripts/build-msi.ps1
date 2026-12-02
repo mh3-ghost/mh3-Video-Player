@@ -17,12 +17,21 @@ if ([string]::IsNullOrWhiteSpace($OutputDirectory)) {
 if ([string]::IsNullOrWhiteSpace($WixBinPath)) {
     $WixBinPath = @(
         (Join-Path ${env:ProgramFiles(x86)} 'WiX Toolset v3.14\bin'),
-        (Join-Path $env:ProgramFiles 'WiX Toolset v3.14\bin')
+        (Join-Path $env:ProgramFiles 'WiX Toolset v3.14\bin'),
+        (Join-Path $root 'target\wix314\bin')
     ) | Where-Object { Test-Path (Join-Path $_ 'candle.exe') } | Select-Object -First 1
 }
 
 if ([string]::IsNullOrWhiteSpace($WixBinPath)) {
-    throw 'WiX Toolset 3.14.1 is required. Set WIX3_BIN or pass -WixBinPath.'
+    $WixVersion = '3.14.1'
+    $WixDownload = "https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip"
+    $WixDirectory = Join-Path $root 'target\wix314'
+    $WixArchive = Join-Path $WixDirectory 'wix314-binaries.zip'
+    Write-Output "WiX Toolset $WixVersion was not found; downloading it into $WixDirectory"
+    New-Item -ItemType Directory -Path $WixDirectory -Force | Out-Null
+    Invoke-WebRequest -Uri $WixDownload -OutFile $WixArchive -UseBasicParsing
+    Expand-Archive -LiteralPath $WixArchive -DestinationPath (Join-Path $WixDirectory 'bin') -Force
+    $WixBinPath = Join-Path $WixDirectory 'bin'
 }
 
 $candle = Join-Path $WixBinPath 'candle.exe'

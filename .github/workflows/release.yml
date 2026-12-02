@@ -35,6 +35,17 @@ jobs:
           cargo test --locked
       - name: Build release
         run: cargo build --release --locked
+      - name: Stage FFmpeg runtime beside the executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nativeBin = Join-Path $env:VCPKG_INSTALLED_DIR "$env:VCPKG_DEFAULT_TRIPLET/bin"
+          Copy-Item (Join-Path $nativeBin '*.dll') 'target/release'
+      - name: Build and validate MSI installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/build-msi.ps1 -OutputDirectory dist
       - name: Package application
         shell: pwsh
         run: |
@@ -53,4 +64,6 @@ jobs:
         with:
           name: MH3 Video Player ${{ github.ref_name }}
           body_path: .github/RELEASE_NOTES.md
-          files: mh3-video-player-${{ github.ref_name }}-windows-x64.zip
+          files: |
+            mh3-video-player-${{ github.ref_name }}-windows-x64.zip
+            dist/*.msi

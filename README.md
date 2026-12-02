@@ -119,13 +119,17 @@ or distribute it, place the DLLs from `C:/vcpkg/installed/x64-windows/bin`
 next to the executable. `cargo run` locates the build's DLLs automatically.
 
 For a distributable Windows package, use the `Release` GitHub Actions workflow
-by pushing a tag such as `v0.1.0`. It creates a ZIP containing the EXE, FFmpeg
-DLLs, README, MIT license and FFmpeg's LGPL notice.
+by pushing a tag such as `v0.1.1`. It creates a ZIP containing the EXE, FFmpeg
+DLLs, README, MIT license and FFmpeg's LGPL notice, builds the MSI, and attaches
+both files to the GitHub release.
 
-To build a per-user MSI, install WiX Toolset 3.14.1 and set `WIX3_BIN` to its
-`bin` directory, then run `scripts\build-msi.ps1`. The MSI installs under
-`%LOCALAPPDATA%\MH3 Video Player` and creates a Start Menu shortcut; it does not
-require administrator access. The output is written to `target\installer\`.
+To build a per-user MSI, run `scripts\build-msi.ps1`. If WiX Toolset 3.14.1 is
+not installed, the script downloads it into `target\wix314`; set `WIX3_BIN` or
+pass `-WixBinPath` to reuse an existing copy. `light.exe` runs with ICE
+validation enabled, so the service behind Windows Installer must be running.
+The MSI installs under `%LOCALAPPDATA%\MH3 Video Player` and creates a Start
+Menu shortcut; it does not require administrator access. Pass
+`-OutputDirectory dist` to write it somewhere other than `target\installer\`.
 The app icon sources are in `assets/`; regenerate the PNG and multi-size ICO with
 `python assets/generate-icon.py` (requires Pillow). Windows builds embed the ICO
 using the Windows SDK resource compiler.
