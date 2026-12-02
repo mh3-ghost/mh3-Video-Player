@@ -2,6 +2,9 @@
 target/
 **/*.rs.bk
 
+# Build output: installers and portable bundles
+dist/
+
 # Cargo registry cache (downloaded crate sources)
 .cargo/registry/
 .cargo/git/
