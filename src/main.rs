@@ -26,6 +26,14 @@ fn app_icon() -> anyhow::Result<Icon> {
 
 fn main() -> anyhow::Result<()> {
     utils::logger::init_file(utils::settings::Settings::log_path());
+    // A release build aborts on a panic instead of unwinding, so this hook is
+    // the only chance to write down what went wrong and where.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        utils::logger::error(&format!("panic: {info}"));
+        utils::logger::flush();
+        previous_hook(info);
+    }));
     utils::logger::info(&format!(
         "video-player {} starting",
         env!("CARGO_PKG_VERSION")

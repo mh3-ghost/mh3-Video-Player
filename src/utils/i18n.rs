@@ -685,6 +685,78 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "Copy frame to clipboard   Ctrl+C",
+        [
+            "Copy frame to clipboard   Ctrl+C",
+            "کپی تصویر در کلیپ‌بورد   Ctrl+C",
+            "Bild in die Zwischenablage   Ctrl+C",
+            "Copiar imagen al portapapeles   Ctrl+C",
+        ],
+    ),
+    (
+        "Burst: 10 frames every 2 s",
+        [
+            "Burst: 10 frames every 2 s",
+            "عکس‌برداری پیاپی: ۱۰ فریم هر ۲ ثانیه",
+            "Serie: 10 Bilder alle 2 s",
+            "Ráfaga: 10 imágenes cada 2 s",
+        ],
+    ),
+    (
+        "Frame copied to the clipboard",
+        [
+            "Frame copied to the clipboard",
+            "تصویر در کلیپ‌بورد کپی شد",
+            "Bild in die Zwischenablage kopiert",
+            "Imagen copiada al portapapeles",
+        ],
+    ),
+    (
+        "Cannot copy frame: {}",
+        [
+            "Cannot copy frame: {}",
+            "کپی تصویر ممکن نشد: {}",
+            "Bild konnte nicht kopiert werden: {}",
+            "No se pudo copiar la imagen: {}",
+        ],
+    ),
+    (
+        "Burst capture started",
+        [
+            "Burst capture started",
+            "عکس‌برداری پیاپی آغاز شد",
+            "Serienaufnahme gestartet",
+            "Ráfaga iniciada",
+        ],
+    ),
+    (
+        "Burst capture finished",
+        [
+            "Burst capture finished",
+            "عکس‌برداری پیاپی تمام شد",
+            "Serienaufnahme beendet",
+            "Ráfaga terminada",
+        ],
+    ),
+    (
+        "Keyboard media keys: on",
+        [
+            "Keyboard media keys: on",
+            "کلیدهای رسانهٔ کیبورد: روشن",
+            "Medientasten der Tastatur: an",
+            "Teclas multimedia del teclado: activadas",
+        ],
+    ),
+    (
+        "Keyboard media keys: off",
+        [
+            "Keyboard media keys: off",
+            "کلیدهای رسانهٔ کیبورد: خاموش",
+            "Medientasten der Tastatur: aus",
+            "Teclas multimedia del teclado: desactivadas",
+        ],
+    ),
+    (
         "At end of file",
         [
             "At end of file",

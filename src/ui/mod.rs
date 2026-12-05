@@ -24,6 +24,7 @@ use crate::utils::format::{
 };
 use crate::utils::i18n::Language;
 use crate::utils::logger;
+use crate::utils::media_keys::{MediaKey, MediaKeys};
 use crate::utils::screenshot;
 use crate::utils::settings::{Equalizer, Settings, VideoFit};
 use crate::utils::subtitle::Subtitles;
@@ -42,6 +43,13 @@ const NEON_COLORS: [(&str, [u8; 4]); 8] = [
     ("Neon emerald", [0, 255, 160, 255]),
     ("Neon ice", [0, 200, 255, 255]),
 ];
+
+/// A burst capture in progress: pictures left and when the next one is due.
+struct BurstCapture {
+    remaining: u32,
+    interval: std::time::Duration,
+    next: std::time::Instant,
+}
 
 /// wgpu graphics state + egui renderer.
 struct Gfx {
@@ -282,6 +290,11 @@ pub struct App {
     show_media_info: bool,
     /// Playlist side panel.
     show_playlist: bool,
+    /// A running burst capture: how many pictures are left and when the next
+    /// one is due.
+    burst: Option<BurstCapture>,
+    /// System-wide media buttons: play/pause, next, previous, stop.
+    media_keys: MediaKeys,
     /// Where that panel ended up last frame, so the mouse wheel over it scrolls
     /// the list instead of turning the volume down.
     playlist_rect: egui::Rect,
@@ -470,6 +483,8 @@ impl App {
             mini_size: None,
             show_media_info: false,
             show_playlist: playlist_panel,
+            burst: None,
+            media_keys: MediaKeys::new(),
             playlist_rect: egui::Rect::NOTHING,
             sleep_at: None,
             sleep_end_of_file: false,
@@ -507,6 +522,7 @@ impl App {
         app.player.set_equalizer(app.settings.equalizer);
         app.player.set_night_mode(app.settings.night_mode);
         app.player.set_waker(waker);
+        app.media_keys.set_enabled(app.settings.media_keys);
         app.player.set_recent(recent);
         if let Some(window) = app.window.as_ref() {
             window.set_window_level(if always_on_top {
@@ -676,6 +692,22 @@ impl App {
                         window.request_redraw();
                     }
                 }
+                if self.poll_burst() {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+                while let Some(key) = self.media_keys.pressed() {
+                    match key {
+                        MediaKey::PlayPause => self.player.toggle_play(),
+                        MediaKey::Stop => self.player.stop(),
+                        MediaKey::Next => self.next_file(),
+                        MediaKey::Previous => self.previous_file(),
+                    }
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
             }
             _ => {}
         }
@@ -685,11 +717,12 @@ impl App {
         let sync = self.player.sync();
         match code {
             KeyCode::Space => self.player.toggle_play(),
+            KeyCode::KeyC if self.egui_ctx.input(|i| i.modifiers.ctrl) => self.copy_frame(),
             KeyCode::ArrowRight => {
                 if self.egui_ctx.input(|i| i.modifiers.ctrl) {
                     self.jump_chapter(true);
                 } else {
-                    self.player.seek_relative(5.0);
+                    self.player.seek_relative(self.seek_step());
                     let pos = self.player.sync().position();
                     self.flash(format!("Seek {}", format_time(pos)));
                 }
@@ -698,7 +731,7 @@ impl App {
                 if self.egui_ctx.input(|i| i.modifiers.ctrl) {
                     self.jump_chapter(false);
                 } else {
-                    self.player.seek_relative(-5.0);
+                    self.player.seek_relative(-self.seek_step());
                     let pos = self.player.sync().position();
                     self.flash(format!("Seek {}", format_time(pos)));
                 }
@@ -946,6 +979,69 @@ impl App {
                 self.status = crate::utils::i18n::fill("Cannot save frame: {}", &[&e.to_string()]);
             }
         }
+    }
+
+    /// Seconds the arrow keys jump: the configured step, times four with Shift.
+    fn seek_step(&self) -> f64 {
+        let shift = self.egui_ctx.input(|i| i.modifiers.shift);
+        if shift {
+            (self.settings.seek_step * 4.0).min(120.0) as f64
+        } else {
+            self.settings.seek_step as f64
+        }
+    }
+
+    /// Put the picture on screen on the clipboard, ready to paste elsewhere.
+    fn copy_frame(&mut self) {
+        let Some((width, height, rgba)) = self.displayed_pixels() else {
+            self.status = tr!("Open a video first");
+            return;
+        };
+        match crate::utils::clipboard::copy_rgba(width, height, rgba) {
+            Ok(()) => {
+                let label = tr!("Frame copied to the clipboard");
+                self.status = label.clone();
+                self.flash(label);
+            }
+            Err(e) => {
+                logger::error(&format!("copy frame failed: {e}"));
+                self.status = crate::utils::i18n::fill("Cannot copy frame: {}", &[&e.to_string()]);
+            }
+        }
+    }
+
+    /// Save ten pictures, two seconds apart, starting with the current one.
+    fn start_burst(&mut self) {
+        if self.displayed_pixels().is_none() {
+            self.status = tr!("Open a video first");
+            return;
+        }
+        self.burst = Some(BurstCapture {
+            remaining: 10,
+            interval: std::time::Duration::from_secs(2),
+            next: std::time::Instant::now(),
+        });
+        self.status = tr!("Burst capture started");
+    }
+
+    /// Save the next burst picture when it is due; true while one is running.
+    fn poll_burst(&mut self) -> bool {
+        let Some(burst) = self.burst.as_mut() else {
+            return false;
+        };
+        if std::time::Instant::now() < burst.next {
+            return true;
+        }
+        burst.remaining = burst.remaining.saturating_sub(1);
+        burst.next = std::time::Instant::now() + burst.interval;
+        let finished = burst.remaining == 0;
+        self.save_frame();
+        if finished {
+            self.burst = None;
+            self.status = tr!("Burst capture finished");
+            return false;
+        }
+        true
     }
 
     /// Export the marked A-B range as an animated GIF, off the UI thread.
@@ -1431,6 +1527,36 @@ impl App {
                     ui.close_menu();
                     self.save_frame();
                 }
+                if ui.button(tr!("Copy frame to clipboard   Ctrl+C")).clicked() {
+                    ui.close_menu();
+                    self.copy_frame();
+                }
+                if ui.button(tr!("Burst: 10 frames every 2 s")).clicked() {
+                    ui.close_menu();
+                    self.start_burst();
+                }
+                let media_label = if self.settings.media_keys {
+                    tr!("Keyboard media keys: on")
+                } else {
+                    tr!("Keyboard media keys: off")
+                };
+                if ui.button(media_label).clicked() {
+                    ui.close_menu();
+                    self.settings.media_keys = !self.settings.media_keys;
+                    self.media_keys.set_enabled(self.settings.media_keys);
+                    self.settings.save();
+                }
+                ui.rtl_menu(tr!("Seek step"), |ui| {
+                    for step in [2.0f32, 5.0, 10.0, 30.0] {
+                        let label = format!("{} s", step as u32);
+                        let current = (self.settings.seek_step - step).abs() < 0.01;
+                        if ui.selectable_label(current, label).clicked() {
+                            ui.close_menu();
+                            self.settings.seek_step = step;
+                            self.settings.save();
+                        }
+                    }
+                });
                 if ui.button(tr!("Export A-B range as GIF…")).clicked() {
                     ui.close_menu();
                     self.export_clip();

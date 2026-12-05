@@ -47,3 +47,16 @@ pub fn warn(msg: &str) {
 pub fn error(msg: &str) {
     write("error", msg);
 }
+
+/// Push buffered lines to disk. A crash hook calls this before the process
+/// aborts; `try_lock` keeps a panic that happened while the log was locked
+/// from deadlocking here.
+pub fn flush() {
+    if let Some(lock) = LOG_FILE.get() {
+        if let Ok(mut guard) = lock.try_lock() {
+            if let Some(file) = guard.as_mut() {
+                let _ = file.flush();
+            }
+        }
+    }
+}

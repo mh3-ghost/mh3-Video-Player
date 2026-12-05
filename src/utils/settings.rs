@@ -100,6 +100,10 @@ pub struct Settings {
     /// Cap the presented frame rate; 0 means unlimited.
     pub fps_limit: u32,
     pub looping: bool,
+    /// Seconds the arrow keys jump when seeking.
+    pub seek_step: f32,
+    /// Register the keyboard's media keys while the player runs.
+    pub media_keys: bool,
     /// Extra lift for subtitles, as a fraction of the video height above the
     /// default position (0.0 = bottom, higher moves the line up).
     pub subtitle_offset: f32,
@@ -187,6 +191,8 @@ impl Default for Settings {
             speed: 1.0,
             fps_limit: 0,
             looping: false,
+            seek_step: 5.0,
+            media_keys: false,
             subtitle_offset: 0.0,
             subtitle_delay_ms: 0,
             subtitle_scale: 1.0,
@@ -297,6 +303,8 @@ impl Settings {
                         .min(360)
                 }
                 "looping" => settings.looping = value.eq_ignore_ascii_case("true"),
+                "seek_step" => settings.seek_step = parse_f32(value, settings.seek_step, 1.0, 60.0),
+                "media_keys" => settings.media_keys = value.eq_ignore_ascii_case("true"),
                 "subtitle_offset" => {
                     settings.subtitle_offset = parse_f32(value, settings.subtitle_offset, 0.0, 0.7)
                 }
@@ -533,6 +541,8 @@ impl Settings {
         out.push_str(&format!("speed={:.2}\n", self.speed));
         out.push_str(&format!("fps_limit={}\n", self.fps_limit));
         out.push_str(&format!("looping={}\n", self.looping));
+        out.push_str(&format!("seek_step={}\n", self.seek_step));
+        out.push_str(&format!("media_keys={}\n", self.media_keys));
         out.push_str(&format!("subtitle_offset={:.3}\n", self.subtitle_offset));
         out.push_str(&format!("subtitle_delay_ms={}\n", self.subtitle_delay_ms));
         out.push_str(&format!("subtitle_scale={:.3}\n", self.subtitle_scale));
