@@ -1,7 +1,10 @@
+pub mod caption;
 pub mod color;
 pub mod format;
+pub mod i18n;
 pub mod logger;
 pub mod screenshot;
 pub mod settings;
 pub mod subtitle;
 pub mod text;
+pub mod theme;

@@ -181,11 +181,7 @@ impl AudioBuffer {
         }
         let gain = if self.is_muted() { 0.0 } else { self.volume() };
         let written = self.ring.pop_into(out);
-        if gain != 1.0 {
-            for slot in out.iter_mut() {
-                *slot *= gain;
-            }
-        }
+        apply_gain(out, gain);
         let peak = out
             .iter()
             .map(|sample| sample.abs())
@@ -195,6 +191,18 @@ impl AudioBuffer {
         if let Some(sync) = guard.as_ref() {
             sync.add_played_samples(written as u64);
         }
+    }
+}
+
+/// Apply the output gain. Above unity a soft clip rounds the boosted peaks off
+/// instead of letting them hard-clip at the device.
+fn apply_gain(samples: &mut [f32], gain: f32) {
+    if gain == 1.0 {
+        return;
+    }
+    for sample in samples.iter_mut() {
+        let value = *sample * gain;
+        *sample = if gain > 1.0 { value.tanh() } else { value };
     }
 }
 
@@ -352,6 +360,21 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn gain_above_unity_soft_clips_instead_of_hard_clipping() {
+        let mut out = [0.5, -0.5, 1.0, 0.0];
+        apply_gain(&mut out, 2.0);
+        assert!((out[0] - 1.0_f32.tanh()).abs() < 1e-6);
+        assert!((out[1] + 1.0_f32.tanh()).abs() < 1e-6);
+        // A full-scale sample boosted to 2.0 lands near 0.96, not clipped at 1.0.
+        assert!(out[2] > 0.95 && out[2] < 0.97);
+        assert_eq!(out[3], 0.0);
+        // At unity the samples pass through untouched.
+        let mut unity = [0.3, -0.7];
+        apply_gain(&mut unity, 1.0);
+        assert_eq!(unity, [0.3, -0.7]);
+    }
+
+    #[test]
     fn waveform_reports_the_output_gain_and_clears_for_silence() {
         let buffer = AudioBuffer::with_rate(48_000, 2);
         let mut out = [0.0; 4];
@@ -372,7 +395,8 @@ mod tests {
         buffer.set_volume(3.0);
         buffer.push(&[0.75; 4]);
         buffer.fill(&mut out);
-        assert_eq!(newest(&buffer), 1.0);
+        // Boosting above unity soft-clips: 0.75 x 3 = 2.25 lands at tanh(2.25).
+        assert!((newest(&buffer) - 2.25f32.tanh()).abs() < 1e-6);
         buffer.set_paused(true);
         buffer.fill(&mut out);
         assert_eq!(newest(&buffer), 0.0);

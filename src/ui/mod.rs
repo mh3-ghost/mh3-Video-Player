@@ -3,6 +3,7 @@
 pub mod controls;
 
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,18 +12,36 @@ use winit::event_loop::ControlFlow;
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowLevel};
 
+use crate::player::clip;
 use crate::player::engine::Player;
 use crate::player::preview::PreviewManager;
 use crate::player::video::VideoTexture;
-use crate::utils::color::{self, Color};
+use crate::tr;
+use crate::utils::caption;
+use crate::utils::color;
 use crate::utils::format::{
-    file_name, format_bytes, format_size, format_time, is_remote_source, source_name,
+    file_name, format_bytes, format_size, format_time, is_remote_source, parse_time, source_name,
 };
+use crate::utils::i18n::Language;
 use crate::utils::logger;
 use crate::utils::screenshot;
-use crate::utils::settings::{Settings, VideoFit};
+use crate::utils::settings::{Equalizer, Settings, VideoFit};
 use crate::utils::subtitle::Subtitles;
-use controls::{ControlAction, ControlBar, ControlState};
+use crate::utils::theme::{self, Theme};
+use controls::{ControlAction, ControlBar, ControlState, RtlMenu};
+
+/// Neon swatches offered next to the free color picker in the Appearance
+/// window. They are plain accents, so the same hue tints the whole chrome.
+const NEON_COLORS: [(&str, [u8; 4]); 8] = [
+    ("Neon cyan", [0, 255, 255, 255]),
+    ("Neon magenta", [255, 0, 255, 255]),
+    ("Neon lime", [57, 255, 20, 255]),
+    ("Neon pink", [255, 20, 147, 255]),
+    ("Neon violet", [155, 48, 255, 255]),
+    ("Neon amber", [255, 191, 0, 255]),
+    ("Neon emerald", [0, 255, 160, 255]),
+    ("Neon ice", [0, 200, 255, 255]),
+];
 
 /// wgpu graphics state + egui renderer.
 struct Gfx {
@@ -216,6 +235,9 @@ pub struct App {
     subtitle_delay_ms: i32,
     /// Subtitle text scale relative to the default size.
     subtitle_scale: f32,
+    /// A second subtitle file drawn above the primary one (e.g. translation).
+    secondary_subtitles: Subtitles,
+    secondary_delay_ms: i32,
     /// How the picture fits the window.
     video_fit: VideoFit,
     /// Keep window above others.
@@ -247,10 +269,31 @@ pub struct App {
     show_about: bool,
     show_stats: bool,
     show_shortcuts: bool,
+    /// The appearance window (accent color picker) is open. It is a window
+    /// rather than a menu entry because egui closes a menu as soon as the
+    /// color popup takes the click.
+    show_appearance: bool,
+    /// Theme and accent last handed to egui; styling only reruns on change.
+    style_key: Option<(Theme, egui::Color32)>,
+    /// Theme last painted into the Windows title bar. It follows the skin, not
+    /// the animated accent, so it is a separate key and reruns rarely.
+    caption_theme: Option<Theme>,
     show_bookmarks: bool,
     show_media_info: bool,
     /// Playlist side panel.
     show_playlist: bool,
+    /// Where that panel ended up last frame, so the mouse wheel over it scrolls
+    /// the list instead of turning the volume down.
+    playlist_rect: egui::Rect,
+    /// "Go to time" dialog and its typed text.
+    show_jump: bool,
+    jump_text: String,
+    jump_focus: bool,
+    show_history: bool,
+    /// Windows Manage: the compact always-on-top layout and the size to
+    /// restore when it is switched off.
+    mini: bool,
+    mini_size: Option<winit::dpi::PhysicalSize<u32>>,
     /// Wall-clock moment the sleep timer pauses playback.
     sleep_at: Option<std::time::Instant>,
     /// Pause when the current file ends instead of at a set time.
@@ -263,7 +306,12 @@ pub struct App {
     deinterlace: bool,
     /// Level out loudness.
     normalize_audio: bool,
+    equalizer: Equalizer,
+    night_mode: bool,
     exit_requested: bool,
+    /// Started from the command line with nothing else queued: close the
+    /// window when that playback ends, the way a command-line player does.
+    close_when_finished: bool,
     interaction: Interaction,
     last_repaint: std::time::Instant,
     /// The window is fully covered or minimised, so presenting a frame spends
@@ -281,6 +329,8 @@ pub struct App {
     /// Text for the on-screen display (volume, speed, ...) and when it was set.
     osd_text: String,
     osd_until: std::time::Instant,
+    /// Receiver for a GIF export running on a worker thread.
+    clip_export: Option<Receiver<anyhow::Result<clip::GifInfo>>>,
 }
 
 impl App {
@@ -291,6 +341,7 @@ impl App {
     ) -> anyhow::Result<Self> {
         let gfx = Gfx::new(&window)?;
         let settings = Settings::load();
+        crate::utils::i18n::set(settings.language);
         let (
             volume,
             muted,
@@ -336,6 +387,11 @@ impl App {
         let repeat_all = settings.repeat_all;
         let deinterlace = settings.deinterlace;
         let normalize_audio = settings.normalize_audio;
+        let equalizer = settings.equalizer;
+        let night_mode = settings.night_mode;
+        // A file handed over on the command line is a one-shot session; opening
+        // anything from inside the window clears this.
+        let launched_with_files = !files.is_empty();
         let player = Player::new_with_device(settings.audio_device.clone());
         let mut settings = settings;
         if settings.audio_device.is_some()
@@ -345,7 +401,7 @@ impl App {
             settings.audio_device = None;
         }
         let egui_ctx = egui::Context::default();
-        color::apply_theme(&egui_ctx);
+        theme::apply(&egui_ctx, settings.theme, accent_of(&settings));
         install_subtitle_font(&egui_ctx);
 
         let egui_state = egui_winit::State::new(
@@ -377,6 +433,8 @@ impl App {
             subtitle_offset,
             subtitle_delay_ms,
             subtitle_scale,
+            secondary_subtitles: Subtitles::empty(),
+            secondary_delay_ms: 0,
             video_fit,
             always_on_top,
             audio_delay_ms,
@@ -400,16 +458,29 @@ impl App {
             show_about: false,
             show_stats: false,
             show_shortcuts: false,
+            show_appearance: false,
+            style_key: None,
+            caption_theme: None,
             show_bookmarks: false,
+            show_jump: false,
+            jump_text: String::new(),
+            jump_focus: false,
+            show_history: false,
+            mini: false,
+            mini_size: None,
             show_media_info: false,
             show_playlist: playlist_panel,
+            playlist_rect: egui::Rect::NOTHING,
             sleep_at: None,
             sleep_end_of_file: false,
             shuffle,
             repeat_all,
             deinterlace,
             normalize_audio,
+            equalizer,
+            night_mode,
             exit_requested: false,
+            close_when_finished: launched_with_files,
             interaction: Interaction::default(),
             last_repaint: std::time::Instant::now(),
             ui_repaint_delay: Duration::from_millis(16),
@@ -419,6 +490,7 @@ impl App {
             appearance_settings_dirty: false,
             osd_text: String::new(),
             osd_until: std::time::Instant::now(),
+            clip_export: None,
             occluded: false,
         };
 
@@ -432,6 +504,8 @@ impl App {
         app.player.set_fps_limit(app.settings.fps_limit);
         app.player.set_deinterlace(app.settings.deinterlace);
         app.player.set_normalize(app.settings.normalize_audio);
+        app.player.set_equalizer(app.settings.equalizer);
+        app.player.set_night_mode(app.settings.night_mode);
         app.player.set_waker(waker);
         app.player.set_recent(recent);
         if let Some(window) = app.window.as_ref() {
@@ -469,6 +543,9 @@ impl App {
         let mut rest = files.into_iter().map(PathBuf::from);
         if let Some(first) = rest.next() {
             app.open_path(first);
+            // open_path clears the flag; the command line still wants the
+            // one-shot behaviour.
+            app.close_when_finished = launched_with_files;
             app.queue.extend(rest);
             if app.queue.len() > 1 {
                 app.status = format!("Playlist: {} file(s)", app.queue.len());
@@ -549,9 +626,15 @@ impl App {
                             winit::event::MouseScrollDelta::LineDelta(_, y) => y as f64,
                             winit::event::MouseScrollDelta::PixelDelta(p) => p.y / 60.0,
                         };
-                        if dy.abs() > 0.01 && self.egui_ctx.input(|i| i.modifiers.ctrl) {
-                            let v = (self.player.volume() + dy as f32 * 0.05).clamp(0.0, 3.0);
+                        // The wheel turns the volume, except where a list of the
+                        // player wants it: an open window, a menu or the playlist.
+                        if dy.abs() > 0.01 && !self.wheel_belongs_to_panel() {
+                            let v = volume_after_wheel(self.player.volume(), dy);
                             self.player.set_volume(v);
+                            self.flash(volume_label(self.player.muted(), v));
+                            if let Some(window) = &self.window {
+                                window.request_redraw();
+                            }
                         }
                     }
                     _ => {}
@@ -582,6 +665,13 @@ impl App {
                 let interval = self.repaint_interval();
                 *control_flow = ControlFlow::WaitUntil(now + interval);
                 if now.duration_since(self.last_repaint) >= interval {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+                // A background GIF export reports progress through the status
+                // line; keep the loop awake until it finishes.
+                if self.poll_clip_export() {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -631,6 +721,13 @@ impl App {
                     self.flash(volume_label(self.player.muted(), v));
                 }
             }
+            KeyCode::KeyM
+                if self
+                    .egui_ctx
+                    .input(|i| i.modifiers.ctrl && i.modifiers.shift) =>
+            {
+                self.toggle_mini()
+            }
             KeyCode::KeyM => {
                 self.player.toggle_mute();
                 self.flash(volume_label(self.player.muted(), self.player.volume()));
@@ -638,7 +735,10 @@ impl App {
             KeyCode::KeyL if self.egui_ctx.input(|i| i.modifiers.ctrl) => {
                 self.show_playlist = !self.show_playlist;
                 if self.show_playlist {
-                    self.status = format!("Playlist: {} file(s)", self.queue.len());
+                    self.status = crate::utils::i18n::fill(
+                        "Playlist: {} file(s)",
+                        &[&self.queue.len().to_string()],
+                    );
                 }
             }
             KeyCode::KeyL => self.toggle_loop(),
@@ -646,6 +746,7 @@ impl App {
             KeyCode::KeyB => self.set_ab_b(),
             KeyCode::KeyP => self.save_frame(),
             KeyCode::KeyV => self.toggle_subtitles(),
+            KeyCode::KeyG if self.egui_ctx.input(|i| i.modifiers.ctrl) => self.open_jump(),
             KeyCode::KeyG => self.set_subtitle_delay(self.subtitle_delay_ms - 100),
             KeyCode::KeyH => self.set_subtitle_delay(self.subtitle_delay_ms + 100),
             KeyCode::KeyZ => self.set_subtitle_scale(self.subtitle_scale - 0.1),
@@ -678,6 +779,20 @@ impl App {
         }
     }
 
+    /// Whether the mouse wheel is over something in the window that scrolls on
+    /// its own — an open popup or menu, or the playlist — so it must not turn
+    /// the volume.
+    fn wheel_belongs_to_panel(&self) -> bool {
+        if controls::pointer_over_floating(&self.egui_ctx) {
+            return true;
+        }
+        self.show_playlist
+            && self
+                .egui_ctx
+                .input(|i| i.pointer.hover_pos())
+                .is_some_and(|pos| self.playlist_rect.contains(pos))
+    }
+
     /// Show a short on-screen message (volume, speed, ...) for a moment.
     fn flash(&mut self, text: impl Into<String>) {
         self.osd_text = text.into();
@@ -689,11 +804,34 @@ impl App {
         if self.interaction.fullscreen {
             window.set_fullscreen(None);
             self.interaction.fullscreen = false;
-            self.flash("Fullscreen off");
+            self.flash(tr!("Fullscreen off"));
         } else {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
             self.interaction.fullscreen = true;
-            self.flash("Fullscreen");
+            self.flash(tr!("Fullscreen on"));
+        }
+    }
+
+    /// Shrink the window into a small always-on-top player, or restore it.
+    fn toggle_mini(&mut self) {
+        let Some(window) = &self.window else { return };
+        if self.mini {
+            if let Some(size) = self.mini_size {
+                let _ = window.request_inner_size(size);
+            }
+            window.set_window_level(if self.always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            });
+            self.mini = false;
+            self.flash(tr!("Mini player off"));
+        } else {
+            self.mini_size = Some(window.inner_size());
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+            let _ = window.request_inner_size(winit::dpi::LogicalSize::new(420.0_f32, 260.0_f32));
+            self.mini = true;
+            self.flash(tr!("Mini player: press the pin to restore"));
         }
     }
 
@@ -710,7 +848,10 @@ impl App {
             let speed = SPEEDS[next];
             self.player.set_speed(speed);
             self.settings.speed = speed;
-            self.flash(format!("Speed {:.2}x", speed));
+            self.flash(crate::utils::i18n::fill(
+                "Speed {}x",
+                &[&format!("{:.2}", speed)],
+            ));
         }
     }
 
@@ -720,13 +861,13 @@ impl App {
             self.player.toggle_play();
         }
         self.player.step(frames);
-        self.flash(format!(
+        self.flash(crate::utils::i18n::fill(
             "Step {} frame(s)",
-            if frames > 0 {
+            &[&if frames > 0 {
                 format!("+{frames}")
             } else {
                 format!("{frames}")
-            }
+            }],
         ));
     }
 
@@ -735,18 +876,19 @@ impl App {
         let looping = !sync.is_looping();
         sync.set_looping(looping);
         self.settings.looping = looping;
-        self.status = if looping {
-            "Loop on".to_string()
+        let label = if looping {
+            tr!("Loop on")
         } else {
-            "Loop off".to_string()
+            tr!("Loop off")
         };
-        self.flash(if looping { "Loop on" } else { "Loop off" });
+        self.status = label.clone();
+        self.flash(label);
     }
 
     /// Save the picture currently on screen next to the video.
     fn save_frame(&mut self) {
         if self.source_frame.is_none() {
-            self.status = "No picture to save yet".to_string();
+            self.status = tr!("No picture to save yet");
             return;
         }
         let info = self.player.info();
@@ -777,12 +919,16 @@ impl App {
             .unwrap_or_default();
         let fps = info.as_ref().map(|i| i.frame_rate).unwrap_or(0.0);
         let note = match (self.player.sync().frame_pts(), fps) {
-            (Some(pts), fps) if fps > 0.5 => format!(
-                " at frame {} pts {:.3}s",
-                (pts.as_secs_f64() * fps).round() as u64,
-                pts.as_secs_f64()
+            (Some(pts), fps) if fps > 0.5 => crate::utils::i18n::fill(
+                " at frame {} pts {}s",
+                &[
+                    &((pts.as_secs_f64() * fps).round() as u64).to_string(),
+                    &format!("{:.3}", pts.as_secs_f64()),
+                ],
             ),
-            (Some(pts), _) => format!(" at pts {:.3}s", pts.as_secs_f64()),
+            (Some(pts), _) => {
+                crate::utils::i18n::fill(" at pts {}s", &[&format!("{:.3}", pts.as_secs_f64())])
+            }
             _ => String::new(),
         };
         let outcome = {
@@ -793,13 +939,99 @@ impl App {
         match outcome {
             Ok(path) => {
                 logger::info(&format!("saved frame {}{note}", path.display()));
-                self.status = format!("Saved {}", path.display());
+                self.status = crate::utils::i18n::fill("Saved {}", &[&path.display().to_string()]);
             }
             Err(e) => {
                 logger::error(&format!("save frame failed: {e}"));
-                self.status = format!("Cannot save frame: {e}");
+                self.status = crate::utils::i18n::fill("Cannot save frame: {}", &[&e.to_string()]);
             }
         }
+    }
+
+    /// Export the marked A-B range as an animated GIF, off the UI thread.
+    fn export_clip(&mut self) {
+        let Some(info) = self.player.info() else {
+            self.status = tr!("Open a video first");
+            return;
+        };
+        let (Some(a), Some(b)) = (self.ab_a, self.ab_b) else {
+            self.status = tr!("Mark A and B first (A and B keys)");
+            return;
+        };
+        let (start, end) = (a.min(b), a.max(b));
+        if is_remote_source(std::path::Path::new(&info.path)) {
+            self.status = tr!("Clips need a local file");
+            return;
+        }
+        let stem = std::path::Path::new(&source_name(std::path::Path::new(&info.path)))
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "clip".to_string());
+        let dir = std::path::Path::new(&info.path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let suggested =
+            format!("{stem} {} - {}.gif", format_time(start), format_time(end)).replace(':', "-");
+        let Some(mut path) = rfd::FileDialog::new()
+            .set_file_name(suggested)
+            .add_filter("GIF", &["gif"])
+            .set_directory(&dir)
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension("gif");
+        }
+        let input = info.path.clone();
+        let out = path.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = clip::export_range(&input, &out, start, end);
+            let _ = tx.send(result);
+        });
+        self.clip_export = Some(rx);
+        self.status =
+            crate::utils::i18n::fill("Exporting GIF {} …", &[&path.display().to_string()]);
+    }
+
+    /// Pick up the result of a background GIF export, if it finished.
+    fn poll_clip_export(&mut self) -> bool {
+        let Some(rx) = self.clip_export.as_ref() else {
+            return false;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("cancelled")),
+        };
+        self.clip_export = None;
+        match outcome {
+            Ok(info) => {
+                logger::info(&format!(
+                    "exported {} frames to {}",
+                    info.frames,
+                    info.path.display()
+                ));
+                self.status = crate::utils::i18n::fill(
+                    "Saved {} ({} frames, {}x{})",
+                    &[
+                        &info.path.display().to_string(),
+                        &info.frames.to_string(),
+                        &info.width.to_string(),
+                        &info.height.to_string(),
+                    ],
+                );
+            }
+            Err(error) => {
+                logger::warn(&format!("clip export failed: {error}"));
+                self.status =
+                    crate::utils::i18n::fill("Clip export failed: {}", &[&error.to_string()]);
+            }
+        }
+        false
     }
 
     // ------------------------------------------------------------- open file
@@ -815,7 +1047,7 @@ impl App {
         };
         self.settings.screenshot_dir = Some(dir.clone());
         self.settings.save();
-        self.status = format!("Screenshots: {}", dir.display());
+        self.status = crate::utils::i18n::fill("Screenshots: {}", &[&dir.display().to_string()]);
         let message = self.status.clone();
         self.flash(message);
     }
@@ -823,7 +1055,7 @@ impl App {
     fn reset_screenshot_dir(&mut self) {
         self.settings.screenshot_dir = None;
         self.settings.save();
-        self.status = "Screenshots: next to the video".to_string();
+        self.status = tr!("Screenshots: next to the video").to_string();
         let message = self.status.clone();
         self.flash(message);
     }
@@ -857,12 +1089,13 @@ impl App {
                     subtitles.len(),
                     path.display()
                 ));
-                self.status = format!("Subtitles: {}", file_name(path));
+                self.status = crate::utils::i18n::fill("Subtitles: {}", &[&file_name(path)]);
                 self.subtitles = subtitles;
             }
             Err(e) => {
                 logger::warn(&format!("subtitles {}: {e}", path.display()));
-                self.status = format!("Cannot load subtitles: {e}");
+                self.status =
+                    crate::utils::i18n::fill("Cannot load subtitles: {}", &[&e.to_string()]);
                 self.subtitles = Subtitles::empty();
             }
         }
@@ -881,17 +1114,50 @@ impl App {
         }
     }
 
+    /// Load a second subtitle file shown above the main one, so a translation
+    /// and the original can be read together.
+    fn pick_secondary_subtitles(&mut self) {
+        let mut dialog = rfd::FileDialog::new()
+            .add_filter("SubRip (.srt)", &["srt"])
+            .add_filter("ASS/SSA (.ass, .ssa)", &["ass", "ssa"])
+            .add_filter("WebVTT (.vtt)", &["vtt"]);
+        if let Some(dir) = self.settings.last_dir.clone().filter(|d| d.is_dir()) {
+            dialog = dialog.set_directory(dir);
+        }
+        let Some(path) = dialog.pick_file() else {
+            return;
+        };
+        match Subtitles::load(&path) {
+            Ok(subs) => {
+                let mut subs = subs;
+                subs.enabled = true;
+                self.secondary_subtitles = subs;
+                self.status =
+                    crate::utils::i18n::fill("Second subtitles: {}", &[&file_name(&path)]);
+                self.flash(self.status.clone());
+            }
+            Err(error) => {
+                self.secondary_subtitles = Subtitles::empty();
+                self.status = crate::utils::i18n::fill(
+                    "Cannot load second subtitles: {}",
+                    &[&error.to_string()],
+                );
+                self.flash(self.status.clone());
+            }
+        }
+    }
+
     fn toggle_subtitles(&mut self) {
         if self.subtitles.is_empty() {
-            self.status = "No subtitles loaded".to_string();
-            self.flash("No subtitles loaded");
+            self.status = tr!("No subtitles loaded");
+            self.flash(tr!("No subtitles loaded"));
             return;
         }
         self.subtitles.enabled = !self.subtitles.enabled;
         self.status = if self.subtitles.enabled {
-            "Subtitles on".to_string()
+            tr!("Subtitles on")
         } else {
-            "Subtitles off".to_string()
+            tr!("Subtitles off")
         };
         let message = self.status.clone();
         self.flash(message);
@@ -902,7 +1168,10 @@ impl App {
         self.subtitle_offset = offset.clamp(0.0, 0.7);
         self.settings.subtitle_offset = self.subtitle_offset;
         self.settings.save();
-        self.status = format!("Subtitle position: {:.0}%", self.subtitle_offset * 100.0);
+        self.status = crate::utils::i18n::fill(
+            "Subtitle position: {}%",
+            &[&format!("{:.0}", self.subtitle_offset * 100.0)],
+        );
         let message = self.status.clone();
         self.flash(message);
     }
@@ -913,7 +1182,10 @@ impl App {
         self.settings.subtitle_delay_ms = self.subtitle_delay_ms;
         self.settings.save();
         let sign = if self.subtitle_delay_ms >= 0 { "+" } else { "" };
-        self.status = format!("Subtitle delay: {sign}{} ms", self.subtitle_delay_ms);
+        self.status = crate::utils::i18n::fill(
+            "Subtitle delay: {} ms",
+            &[&format!("{sign}{}", self.subtitle_delay_ms)],
+        );
         let message = self.status.clone();
         self.flash(message);
     }
@@ -923,7 +1195,10 @@ impl App {
         self.subtitle_scale = scale.clamp(0.5, 2.5);
         self.settings.subtitle_scale = self.subtitle_scale;
         self.settings.save();
-        self.status = format!("Subtitle size: {:.0}%", self.subtitle_scale * 100.0);
+        self.status = crate::utils::i18n::fill(
+            "Subtitle size: {}%",
+            &[&format!("{:.0}", self.subtitle_scale * 100.0)],
+        );
         let message = self.status.clone();
         self.flash(message);
     }
@@ -933,13 +1208,13 @@ impl App {
         self.video_fit = fit;
         self.settings.video_fit = fit;
         self.settings.save();
-        self.status = format!(
+        self.status = crate::utils::i18n::fill(
             "Video: {}",
-            match fit {
+            &[crate::utils::i18n::raw(match fit {
                 VideoFit::Fit => "Fit",
                 VideoFit::Stretch => "Stretch",
                 VideoFit::Fill => "Fill",
-            }
+            })],
         );
         self.flash(self.status.clone());
     }
@@ -949,7 +1224,10 @@ impl App {
         self.rotation = (self.rotation + degrees) % 360;
         self.settings.rotation = self.rotation;
         self.settings.save();
-        self.flash(format!("Rotation {}°", self.rotation));
+        self.flash(crate::utils::i18n::fill(
+            "Rotation {}°",
+            &[&self.rotation.to_string()],
+        ));
     }
 
     fn reset_orientation(&mut self) {
@@ -965,35 +1243,41 @@ impl App {
 
     /// Shared by the View menu and the context menu: orientation controls.
     fn orientation_menu(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Rotate 90°").clicked() {
+        if ui.button(tr!("Rotate 90°")).clicked() {
             self.rotate_by(90);
         }
-        if ui.button("Rotate 180°").clicked() {
+        if ui.button(tr!("Rotate 180°")).clicked() {
             self.rotate_by(180);
         }
-        if ui.button("Rotate 270°").clicked() {
+        if ui.button(tr!("Rotate 270°")).clicked() {
             self.rotate_by(270);
         }
         ui.separator();
-        if ui.checkbox(&mut self.flip_h, "Flip horizontal").changed() {
+        if ui
+            .checkbox(&mut self.flip_h, tr!("Flip horizontal"))
+            .changed()
+        {
             self.settings.flip_h = self.flip_h;
             self.settings.save();
             self.flash(if self.flip_h {
-                "Flip horizontal on"
+                tr!("Flip horizontal on")
             } else {
-                "Flip horizontal off"
+                tr!("Flip horizontal off")
             });
         }
-        if ui.checkbox(&mut self.flip_v, "Flip vertical").changed() {
+        if ui
+            .checkbox(&mut self.flip_v, tr!("Flip vertical"))
+            .changed()
+        {
             self.settings.flip_v = self.flip_v;
             self.settings.save();
             self.flash(if self.flip_v {
-                "Flip vertical on"
+                tr!("Flip vertical on")
             } else {
-                "Flip vertical off"
+                tr!("Flip vertical off")
             });
         }
-        if ui.button("Reset").clicked() {
+        if ui.button(tr!("Reset")).clicked() {
             self.reset_orientation();
         }
     }
@@ -1001,27 +1285,29 @@ impl App {
     /// Shared by the View menu and the context menu: picture sliders.
     fn adjustments_menu(&mut self, ui: &mut egui::Ui) {
         let brightness =
-            ui.add(egui::Slider::new(&mut self.brightness, -0.5..=0.5).text("Brightness"));
-        let contrast = ui.add(egui::Slider::new(&mut self.contrast, 0.5..=2.0).text("Contrast"));
+            ui.add(egui::Slider::new(&mut self.brightness, -0.5..=0.5).text(tr!("Brightness")));
+        let contrast =
+            ui.add(egui::Slider::new(&mut self.contrast, 0.5..=2.0).text(tr!("Contrast")));
         let saturation =
-            ui.add(egui::Slider::new(&mut self.saturation, 0.0..=2.0).text("Saturation"));
-        let gamma = ui.add(egui::Slider::new(&mut self.settings.gamma, 0.4..=3.0).text("Gamma"));
-        let zoom = ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text("Zoom"));
+            ui.add(egui::Slider::new(&mut self.saturation, 0.0..=2.0).text(tr!("Saturation")));
+        let gamma =
+            ui.add(egui::Slider::new(&mut self.settings.gamma, 0.4..=3.0).text(tr!("Gamma")));
+        let zoom = ui.add(egui::Slider::new(&mut self.zoom, 0.5..=4.0).text(tr!("Zoom")));
         if brightness.changed()
             || contrast.changed()
             || saturation.changed()
             || gamma.changed()
             || zoom.changed()
         {
-            self.flash("Picture adjustments updated");
+            self.flash(tr!("Picture adjustments updated"));
         }
-        if ui.button("Reset").clicked() {
+        if ui.button(tr!("Reset")).clicked() {
             self.brightness = 0.0;
             self.contrast = 1.0;
             self.saturation = 1.0;
             self.settings.gamma = 1.0;
             self.zoom = 1.0;
-            self.flash("Picture adjustments reset");
+            self.flash(tr!("Picture adjustments reset"));
         }
         self.settings.brightness = self.brightness;
         self.settings.contrast = self.contrast;
@@ -1032,10 +1318,13 @@ impl App {
     /// Shared by the Playback menu and the context menu: the fps cap list.
     fn fps_limit_menu(&mut self, ui: &mut egui::Ui, source_fps: Option<f64>) {
         if let Some(fps) = source_fps {
-            ui.label(format!("Source: {fps:.2} fps"));
+            ui.label(crate::utils::i18n::fill(
+                "Source: {} fps",
+                &[&format!("{fps:.2}")],
+            ));
         }
         if ui
-            .selectable_label(self.settings.fps_limit == 0, "Unlimited")
+            .selectable_label(self.settings.fps_limit == 0, tr!("Unlimited"))
             .clicked()
         {
             self.set_fps_limit(0);
@@ -1050,7 +1339,7 @@ impl App {
         }
         ui.separator();
         ui.horizontal(|ui| {
-            ui.label("Custom");
+            ui.label(tr!("Custom"));
             let mut custom = if self.settings.fps_limit == 0 {
                 60
             } else {
@@ -1081,9 +1370,9 @@ impl App {
             });
         }
         self.status = if on {
-            "Always on top: on".into()
+            tr!("Always on top: on")
         } else {
-            "Always on top: off".into()
+            tr!("Always on top: off")
         };
     }
 
@@ -1093,7 +1382,10 @@ impl App {
         self.settings.save();
         self.player.sync().set_audio_delay(self.audio_delay_ms);
         let sign = if self.audio_delay_ms >= 0 { "+" } else { "" };
-        self.status = format!("Audio delay: {sign}{} ms", self.audio_delay_ms);
+        self.status = crate::utils::i18n::fill(
+            "Audio delay: {} ms",
+            &[&format!("{sign}{}", self.audio_delay_ms)],
+        );
     }
 
     /// Limit how many pictures per second are presented; 0 means unlimited.
@@ -1103,9 +1395,9 @@ impl App {
         self.settings.save();
         self.player.set_fps_limit(limit);
         self.status = if limit == 0 {
-            "Frame rate: unlimited".to_string()
+            tr!("Frame rate: unlimited")
         } else {
-            format!("Frame rate limit: {limit} fps")
+            crate::utils::i18n::fill("Frame rate limit: {} fps", &[&limit.to_string()])
         };
     }
 
@@ -1116,32 +1408,36 @@ impl App {
             ui.set_min_width(280.0);
             ui.spacing_mut().item_spacing.y = 4.0;
 
-            if ui.button("Open...   Ctrl+O").clicked() {
+            if ui.button(tr!("Open...   Ctrl+O")).clicked() {
                 ui.close_menu();
                 self.pick_file();
             }
             if has_file {
                 ui.separator();
                 let play_label = if playing {
-                    "Pause   Space"
+                    tr!("Pause   Space")
                 } else {
-                    "Play   Space"
+                    tr!("Play   Space")
                 };
                 if ui.button(play_label).clicked() {
                     ui.close_menu();
                     self.player.toggle_play();
                 }
-                if ui.button("Stop").clicked() {
+                if ui.button(tr!("Stop")).clicked() {
                     ui.close_menu();
                     self.player.stop();
                 }
-                if ui.button("Save frame as PNG   P").clicked() {
+                if ui.button(tr!("Save frame as image   P")).clicked() {
                     ui.close_menu();
                     self.save_frame();
                 }
+                if ui.button(tr!("Export A-B range as GIF…")).clicked() {
+                    ui.close_menu();
+                    self.export_clip();
+                }
                 if let Some(info) = self.player.info() {
                     if !info.chapters.is_empty() {
-                        ui.menu_button("Chapters", |ui| {
+                        ui.rtl_menu(tr!("Chapters"), |ui| {
                             let position = self.player.sync().position();
                             for chapter in &info.chapters {
                                 let title = if chapter.title.is_empty() {
@@ -1164,94 +1460,126 @@ impl App {
             ui.separator();
             self.playlist_context_menu(ui);
             if has_file {
-                ui.menu_button("Picture", |ui| self.picture_context_menu(ui));
-                ui.menu_button("Playback options", |ui| self.playback_context_menu(ui));
-            } else if ui.button("Fullscreen   F11").clicked() {
+                ui.rtl_menu(tr!("Video"), |ui| self.picture_context_menu(ui));
+                ui.rtl_menu(tr!("Playback"), |ui| self.playback_context_menu(ui));
+            } else if ui.button(tr!("Fullscreen   F11")).clicked() {
                 ui.close_menu();
                 self.toggle_fullscreen();
             }
-            ui.menu_button("More", |ui| self.more_context_menu(ui, has_file));
+            ui.rtl_menu(tr!("More"), |ui| self.more_context_menu(ui, has_file));
         });
     }
 
     fn playlist_context_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Playlist", |ui| {
-            ui.checkbox(&mut self.show_playlist, "Show playlist panel   Ctrl+L");
-            if ui.button("Add files...").clicked() {
+        ui.rtl_menu(tr!("Playlist"), |ui| {
+            ui.checkbox(&mut self.show_playlist, tr!("Playlist panel   Ctrl+L"));
+            if ui.button(tr!("Add files...")).clicked() {
                 ui.close_menu();
                 self.add_files();
             }
             ui.separator();
             let mut shuffle = self.shuffle;
-            if ui.checkbox(&mut shuffle, "Shuffle").changed() {
+            if ui.checkbox(&mut shuffle, tr!("Shuffle playlist")).changed() {
                 self.set_shuffle(shuffle);
             }
             let mut repeat = self.repeat_all;
-            if ui.checkbox(&mut repeat, "Repeat all").changed() {
+            if ui.checkbox(&mut repeat, tr!("Repeat playlist")).changed() {
                 self.set_repeat_all(repeat);
             }
         });
     }
 
     fn picture_context_menu(&mut self, ui: &mut egui::Ui) {
-        ui.menu_button("Video fit", |ui| {
+        ui.rtl_menu(tr!("Video fit"), |ui| {
             for (label, fit) in [
                 ("Fit (keep aspect)", VideoFit::Fit),
                 ("Stretch", VideoFit::Stretch),
                 ("Fill (crop)", VideoFit::Fill),
             ] {
-                if ui.selectable_label(self.video_fit == fit, label).clicked() {
+                if ui
+                    .selectable_label(self.video_fit == fit, tr!(label))
+                    .clicked()
+                {
                     self.set_video_fit(fit);
                     ui.close_menu();
                 }
             }
         });
-        ui.menu_button("Rotation / Flip", |ui| self.orientation_menu(ui));
-        ui.menu_button("Adjustments", |ui| self.adjustments_menu(ui));
-        ui.menu_button("Frame rate limit", |ui| self.fps_limit_menu(ui, None));
+        ui.rtl_menu(tr!("Rotation / Flip"), |ui| self.orientation_menu(ui));
+        ui.rtl_menu(tr!("Adjustments"), |ui| self.adjustments_menu(ui));
+        ui.rtl_menu(tr!("Frame rate limit"), |ui| self.fps_limit_menu(ui, None));
 
         let mut deinterlace = self.deinterlace;
-        if ui.checkbox(&mut deinterlace, "Deinterlace").changed() {
+        if ui.checkbox(&mut deinterlace, tr!("Deinterlace")).changed() {
             self.deinterlace = deinterlace;
             self.player.set_deinterlace(deinterlace);
             self.settings.deinterlace = deinterlace;
             self.settings.save();
             self.flash(if deinterlace {
-                "Deinterlace on"
+                tr!("Deinterlace on")
             } else {
-                "Deinterlace off"
+                tr!("Deinterlace off")
             });
         }
     }
 
     fn playback_context_menu(&mut self, ui: &mut egui::Ui) {
         let mut normalize = self.normalize_audio;
-        if ui.checkbox(&mut normalize, "Audio normalization").changed() {
+        if ui
+            .checkbox(&mut normalize, tr!("Audio normalization"))
+            .changed()
+        {
             self.normalize_audio = normalize;
             self.player.set_normalize(normalize);
             self.settings.normalize_audio = normalize;
             self.settings.save();
             self.flash(if normalize {
-                "Audio normalization on"
+                tr!("Audio normalization on")
             } else {
-                "Audio normalization off"
+                tr!("Audio normalization off")
             });
         }
-        ui.menu_button("Sleep timer", |ui| {
+        ui.rtl_menu(tr!("Audio tone"), |ui| {
+            for preset in Equalizer::ALL {
+                if ui
+                    .radio(self.equalizer == preset, tr!(preset.label()))
+                    .clicked()
+                {
+                    self.set_equalizer(preset);
+                }
+            }
+            ui.separator();
+            let mut night = self.night_mode;
+            if ui
+                .checkbox(&mut night, tr!("Night mode"))
+                .on_hover_text(tr!("Compress loud peaks so quiet dialogue stays audible"))
+                .changed()
+            {
+                self.set_night_mode(night);
+            }
+        });
+        if ui.button(tr!("Go to time…  (Ctrl+G)")).clicked() {
+            self.open_jump();
+            ui.close_menu();
+        }
+        ui.rtl_menu(tr!("Sleep timer"), |ui| {
             for minutes in [15u32, 30, 45, 60, 90] {
-                if ui.button(format!("{minutes} minutes")).clicked() {
+                if ui
+                    .button(format!("{} {}", minutes, tr!("minutes")))
+                    .clicked()
+                {
                     self.set_sleep_minutes(minutes);
                     ui.close_menu();
                 }
             }
-            if ui.button("At end of file").clicked() {
+            if ui.button(tr!("At end of file")).clicked() {
                 self.sleep_at_end_of_file();
                 ui.close_menu();
             }
             if ui
                 .add_enabled(
                     self.sleep_at.is_some() || self.sleep_end_of_file,
-                    egui::Button::new("Off"),
+                    egui::Button::new(tr!("Off")),
                 )
                 .clicked()
             {
@@ -1262,23 +1590,23 @@ impl App {
     }
 
     fn more_context_menu(&mut self, ui: &mut egui::Ui, has_file: bool) {
-        if ui.button("Open URL...").clicked() {
+        if ui.button(tr!("Open URL...")).clicked() {
             ui.close_menu();
             self.open_url_dialog();
         }
-        if has_file && ui.button("Add bookmark").clicked() {
+        if has_file && ui.button(tr!("Add bookmark")).clicked() {
             ui.close_menu();
             self.add_bookmark();
         }
-        ui.menu_button("Screenshots", |ui| {
-            if ui.button("Choose folder...").clicked() {
+        ui.rtl_menu(tr!("Screenshots"), |ui| {
+            if ui.button(tr!("Choose folder...")).clicked() {
                 ui.close_menu();
                 self.pick_screenshot_dir();
             }
             if ui
                 .add_enabled(
                     self.settings.screenshot_dir.is_some(),
-                    egui::Button::new("Save next to the video"),
+                    egui::Button::new(tr!("Save next to the video")),
                 )
                 .clicked()
             {
@@ -1287,23 +1615,23 @@ impl App {
             }
         });
         if has_file {
-            if ui.button("Subtitles on / off   V").clicked() {
+            if ui.button(tr!("Subtitles on / off   V")).clicked() {
                 ui.close_menu();
                 self.toggle_subtitles();
             }
-            if ui.button("Fullscreen   F11").clicked() {
+            if ui.button(tr!("Fullscreen   F11")).clicked() {
                 ui.close_menu();
                 self.toggle_fullscreen();
             }
         }
         let mut aot = self.always_on_top;
-        if ui.checkbox(&mut aot, "Always on top").changed() {
+        if ui.checkbox(&mut aot, tr!("Always on top")).changed() {
             self.set_always_on_top(aot);
         }
         ui.separator();
-        ui.checkbox(&mut self.show_stats, "Playback statistics   S");
-        ui.checkbox(&mut self.show_media_info, "Media information");
-        if ui.button("Keyboard shortcuts   F1").clicked() {
+        ui.checkbox(&mut self.show_stats, tr!("Playback statistics   S"));
+        ui.checkbox(&mut self.show_media_info, tr!("Media information"));
+        if ui.button(tr!("Keyboard shortcuts   F1")).clicked() {
             ui.close_menu();
             self.show_shortcuts = true;
         }
@@ -1316,16 +1644,79 @@ impl App {
         self.flash(format!("Sleep timer: {minutes} min"));
     }
 
+    fn set_equalizer(&mut self, preset: Equalizer) {
+        self.equalizer = preset;
+        self.player.set_equalizer(preset);
+        self.settings.equalizer = preset;
+        self.settings.save();
+        self.flash(crate::utils::i18n::fill(
+            "Audio tone: {}",
+            &[crate::utils::i18n::raw(preset.label())],
+        ));
+    }
+
+    fn open_jump(&mut self) {
+        self.jump_text = format_time(self.player.sync().position());
+        self.show_jump = true;
+        self.jump_focus = true;
+    }
+
+    fn jump_to_typed_time(&mut self) {
+        let Some(position) = parse_time(&self.jump_text) else {
+            self.flash(tr!("Type a time like 1:23 or 0:01:23"));
+            self.jump_focus = true;
+            return;
+        };
+        let duration = self
+            .player
+            .info()
+            .map(|info| info.duration)
+            .unwrap_or_default();
+        let target = if duration.is_zero() {
+            position
+        } else {
+            position.min(duration)
+        };
+        self.player.seek(target);
+        self.show_jump = false;
+        self.flash(crate::utils::i18n::fill(
+            "Jump to {}",
+            &[&format_time(target)],
+        ));
+    }
+
+    fn set_language(&mut self, language: Language) {
+        self.settings.language = language;
+        crate::utils::i18n::set(language);
+        self.settings.save();
+        self.flash(crate::utils::i18n::fill(
+            "Language: {}",
+            &[language.native()],
+        ));
+    }
+
+    fn set_night_mode(&mut self, on: bool) {
+        self.night_mode = on;
+        self.player.set_night_mode(on);
+        self.settings.night_mode = on;
+        self.settings.save();
+        self.flash(if on {
+            tr!("Night mode on")
+        } else {
+            tr!("Night mode off")
+        });
+    }
+
     fn sleep_at_end_of_file(&mut self) {
         self.sleep_at = None;
         self.sleep_end_of_file = true;
-        self.flash("Sleep timer: pause at end of file");
+        self.flash(tr!("Sleep timer: pause at end of file"));
     }
 
     fn cancel_sleep_timer(&mut self) {
         self.sleep_at = None;
         self.sleep_end_of_file = false;
-        self.status = "Sleep timer off".to_string();
+        self.status = tr!("Sleep timer off");
         let message = self.status.clone();
         self.flash(message);
     }
@@ -1335,9 +1726,9 @@ impl App {
         self.settings.shuffle = on;
         self.settings.save();
         self.flash(if on {
-            "Playlist shuffle on"
+            tr!("Playlist shuffle on")
         } else {
-            "Playlist shuffle off"
+            tr!("Playlist shuffle off")
         });
     }
 
@@ -1346,9 +1737,9 @@ impl App {
         self.settings.repeat_all = on;
         self.settings.save();
         self.flash(if on {
-            "Repeat all on"
+            tr!("Repeat all on")
         } else {
-            "Repeat all off"
+            tr!("Repeat all off")
         });
     }
 
@@ -1358,7 +1749,7 @@ impl App {
             return;
         };
         if info.chapters.is_empty() {
-            self.status = "No chapters in this file".to_string();
+            self.status = tr!("No chapters in this file");
             return;
         }
         let position = self.player.sync().position();
@@ -1382,9 +1773,9 @@ impl App {
             }
             None => {
                 self.status = if forward {
-                    "Last chapter"
+                    tr!("Last chapter")
                 } else {
-                    "First chapter"
+                    tr!("First chapter")
                 }
                 .to_string();
             }
@@ -1396,15 +1787,20 @@ impl App {
             Ok(()) => {
                 self.settings.audio_device = device;
                 self.settings.save();
-                self.status = format!(
-                    "Audio output: {}",
-                    self.player.audio_device_name().unwrap_or("System default")
-                );
+                let name = self
+                    .player
+                    .audio_device_name()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| tr!("System default"));
+                self.status = crate::utils::i18n::fill("Audio output: {}", &[&name]);
                 logger::info(&self.status);
             }
             Err(error) => {
                 logger::warn(&format!("audio output: {error}"));
-                self.status = format!("Cannot change audio output: {error}");
+                self.status = crate::utils::i18n::fill(
+                    "Cannot change audio output: {}",
+                    &[&error.to_string()],
+                );
             }
         }
         self.flash(self.status.clone());
@@ -1417,7 +1813,7 @@ impl App {
         if let Some(b) = self.ab_b {
             self.player.set_ab_loop(Some((pos.min(b), pos.max(b))));
         }
-        self.status = format!("A-B: point A set ({})", format_time(pos));
+        self.status = crate::utils::i18n::fill("A-B: point A set ({})", &[&format_time(pos)]);
         self.flash(self.status.clone());
     }
     fn set_ab_b(&mut self) {
@@ -1426,14 +1822,14 @@ impl App {
         if let Some(a) = self.ab_a {
             self.player.set_ab_loop(Some((a.min(pos), a.max(pos))));
         }
-        self.status = format!("A-B: point B set ({})", format_time(pos));
+        self.status = crate::utils::i18n::fill("A-B: point B set ({})", &[&format_time(pos)]);
         self.flash(self.status.clone());
     }
     fn clear_ab(&mut self) {
         self.ab_a = None;
         self.ab_b = None;
         self.player.set_ab_loop(None);
-        self.status = "A-B loop cleared".into();
+        self.status = tr!("A-B loop cleared");
         self.flash(self.status.clone());
     }
 
@@ -1443,14 +1839,14 @@ impl App {
             self.bookmarks.push(pos);
             self.bookmarks.sort();
         }
-        self.status = format!("Bookmark added at {}", format_time(pos));
+        self.status = crate::utils::i18n::fill("Bookmark added at {}", &[&format_time(pos)]);
         self.save_current_playback_history();
     }
 
     fn clear_bookmarks(&mut self) {
         self.bookmarks.clear();
         self.save_current_playback_history();
-        self.status = "Bookmarks cleared for this file".to_owned();
+        self.status = tr!("Bookmarks cleared for this file");
         self.flash(self.status.clone());
     }
 
@@ -1468,8 +1864,13 @@ impl App {
             position = Duration::ZERO;
         }
         self.last_history_position = position;
-        self.settings
-            .set_playback_history(&path, position, &self.bookmarks);
+        self.settings.set_playback_history(
+            &path,
+            position,
+            &self.bookmarks,
+            self.player.playback_speed(),
+            self.player.volume(),
+        );
         self.settings.resume_path = Some(path);
         self.settings.resume_secs = position.as_secs_f64();
         self.settings.save();
@@ -1499,7 +1900,7 @@ impl App {
                 for p in &self.queue {
                     let _ = writeln!(f, "{}", p.display());
                 }
-                self.status = format!("Playlist saved: {}", file_name(&path));
+                self.status = crate::utils::i18n::fill("Playlist saved: {}", &[&file_name(&path)]);
             }
         }
     }
@@ -1533,7 +1934,10 @@ impl App {
                     if let Some(first) = self.queue.first().cloned() {
                         self.load_path(first);
                     }
-                    self.status = format!("Playlist: {} file(s)", self.queue.len());
+                    self.status = crate::utils::i18n::fill(
+                        "Playlist: {} file(s)",
+                        &[&self.queue.len().to_string()],
+                    );
                 }
             }
         }
@@ -1562,12 +1966,13 @@ impl App {
                 return;
             }
         }
-        self.status = format!("Playlist: {} file(s)", self.queue.len());
+        self.status =
+            crate::utils::i18n::fill("Playlist: {} file(s)", &[&self.queue.len().to_string()]);
     }
 
     fn next_file(&mut self) {
         if self.queue.is_empty() {
-            self.status = "End of playlist".to_string();
+            self.status = tr!("End of playlist").to_string();
             return;
         }
         let next = if self.shuffle && self.queue.len() > 1 {
@@ -1585,13 +1990,13 @@ impl App {
                 let path = self.queue[index].clone();
                 self.load_path(path);
             }
-            None => self.status = "End of playlist".to_string(),
+            None => self.status = tr!("End of playlist").to_string(),
         }
     }
 
     fn previous_file(&mut self) {
         if self.queue.is_empty() {
-            self.status = "Start of playlist".to_string();
+            self.status = tr!("Start of playlist").to_string();
             return;
         }
         let previous = if self.shuffle && self.queue.len() > 1 {
@@ -1609,7 +2014,7 @@ impl App {
                 let path = self.queue[index].clone();
                 self.load_path(path);
             }
-            None => self.status = "Start of playlist".to_string(),
+            None => self.status = tr!("Start of playlist").to_string(),
         }
     }
 
@@ -1647,7 +2052,8 @@ impl App {
             self.load_path(path);
             return;
         }
-        self.status = format!("Playlist: {} file(s)", self.queue.len());
+        self.status =
+            crate::utils::i18n::fill("Playlist: {} file(s)", &[&self.queue.len().to_string()]);
     }
 
     /// Move a row, keeping the marker on the loaded file.
@@ -1687,7 +2093,7 @@ impl App {
             PlaylistAction::Clear => {
                 self.queue.clear();
                 self.queue_index = 0;
-                self.status = "Playlist cleared".to_string();
+                self.status = tr!("Playlist cleared").to_string();
             }
         }
     }
@@ -1699,23 +2105,20 @@ impl App {
             return;
         }
         let entries = self.queue.clone();
+        let accent = self.accent();
         let mut actions: Vec<PlaylistAction> = Vec::new();
         let mut close = false;
         let mut drop_move: Option<(usize, usize)> = None;
-        egui::SidePanel::right("playlist_panel")
+        let panel = egui::SidePanel::right("playlist_panel")
             .resizable(true)
             .default_width(280.0)
             .min_width(210.0)
-            .frame(
-                egui::Frame::none()
-                    .fill(Color::PANEL.to_egui())
-                    .inner_margin(8.0),
-            )
+            .frame(egui::Frame::none().fill(theme::panel()).inner_margin(8.0))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.strong(format!("Playlist ({})", entries.len()));
+                    ui.strong(format!("{} ({})", tr!("Playlist"), entries.len()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Close").clicked() {
+                        if ui.small_button(tr!("Close")).clicked() {
                             close = true;
                         }
                     });
@@ -1723,8 +2126,7 @@ impl App {
                 ui.separator();
                 if entries.is_empty() {
                     ui.label(
-                        egui::RichText::new("No files in the playlist.")
-                            .color(Color::MUTED.to_egui()),
+                        egui::RichText::new(tr!("No files in the playlist.")).color(theme::muted()),
                     );
                 }
                 egui::ScrollArea::vertical()
@@ -1753,7 +2155,7 @@ impl App {
                                                 |ui| {
                                                     if ui
                                                         .small_button("✕")
-                                                        .on_hover_text("Remove")
+                                                        .on_hover_text(tr!("Remove"))
                                                         .clicked()
                                                     {
                                                         actions.push(PlaylistAction::Remove(index));
@@ -1763,7 +2165,7 @@ impl App {
                                                             index + 1 < entries.len(),
                                                             egui::Button::new("↓").small(),
                                                         )
-                                                        .on_hover_text("Move down")
+                                                        .on_hover_text(tr!("Move down"))
                                                         .clicked()
                                                     {
                                                         actions
@@ -1774,7 +2176,7 @@ impl App {
                                                             index > 0,
                                                             egui::Button::new("↑").small(),
                                                         )
-                                                        .on_hover_text("Move up")
+                                                        .on_hover_text(tr!("Move up"))
                                                         .clicked()
                                                     {
                                                         actions.push(PlaylistAction::MoveUp(index));
@@ -1798,7 +2200,7 @@ impl App {
                                         ui.painter().hline(
                                             left..=right,
                                             y,
-                                            egui::Stroke::new(2.0_f32, Color::ACCENT.to_egui()),
+                                            egui::Stroke::new(2.0_f32, accent),
                                         );
                                     }
                                 }
@@ -1824,38 +2226,39 @@ impl App {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .selectable_label(self.shuffle, "Shuffle")
-                        .on_hover_text("Play the list in random order")
+                        .selectable_label(self.shuffle, tr!("Shuffle"))
+                        .on_hover_text(tr!("Play the list in random order"))
                         .clicked()
                     {
                         let shuffle = !self.shuffle;
                         self.set_shuffle(shuffle);
                     }
                     if ui
-                        .selectable_label(self.repeat_all, "Repeat all")
-                        .on_hover_text("Wrap around instead of stopping")
+                        .selectable_label(self.repeat_all, tr!("Repeat all"))
+                        .on_hover_text(tr!("Wrap around instead of stopping"))
                         .clicked()
                     {
                         let repeat = !self.repeat_all;
                         self.set_repeat_all(repeat);
                     }
-                    if ui.small_button("Add files...").clicked() {
+                    if ui.small_button(tr!("Add files...")).clicked() {
                         actions.push(PlaylistAction::Add);
                     }
-                    if ui.small_button("Save...").clicked() {
+                    if ui.small_button(tr!("Save...")).clicked() {
                         actions.push(PlaylistAction::Save);
                     }
-                    if ui.small_button("Load...").clicked() {
+                    if ui.small_button(tr!("Load...")).clicked() {
                         actions.push(PlaylistAction::Load);
                     }
                     if ui
-                        .add_enabled(!entries.is_empty(), egui::Button::new("Clear").small())
+                        .add_enabled(!entries.is_empty(), egui::Button::new(tr!("Clear")).small())
                         .clicked()
                     {
                         actions.push(PlaylistAction::Clear);
                     }
                 });
             });
+        self.playlist_rect = panel.response.rect;
         if close {
             self.show_playlist = false;
         }
@@ -1869,6 +2272,7 @@ impl App {
 
     /// Open a file or folder dropped onto the window.
     fn open_dropped(&mut self, path: PathBuf) {
+        self.close_when_finished = false;
         if path.is_dir() {
             let mut files = Vec::new();
             if let Ok(entries) = std::fs::read_dir(&path) {
@@ -1894,7 +2298,8 @@ impl App {
             if let Some(first) = self.queue.first().cloned() {
                 self.load_path(first);
             }
-            self.status = format!("Playlist: {} file(s)", self.queue.len());
+            self.status =
+                crate::utils::i18n::fill("Playlist: {} file(s)", &[&self.queue.len().to_string()]);
             return;
         }
         self.open_path(path);
@@ -1902,6 +2307,10 @@ impl App {
 
     /// Open a file picked or dropped by hand: it becomes the playlist.
     fn open_path(&mut self, path: PathBuf) {
+        // Anything opened from inside the window is an interactive session: it
+        // keeps the window open when the file ends.
+        self.close_when_finished = false;
+        self.secondary_subtitles = Subtitles::empty();
         match self.queue.iter().position(|queued| *queued == path) {
             Some(index) => self.queue_index = index,
             None => {
@@ -1953,7 +2362,8 @@ impl App {
                         },
                     );
                 } else {
-                    self.status = format!("Opened: {}", path.display());
+                    self.status =
+                        crate::utils::i18n::fill("Opened: {}", &[&path.display().to_string()]);
                 }
                 if let Some(window) = &self.window {
                     window.set_title(&format!("{} - MH3 Video Player", source_name(&path)));
@@ -1977,7 +2387,10 @@ impl App {
                     if let Some(track) = track {
                         self.player.set_subtitle_track(Some(track.ordinal));
                         self.sub_source = Some(track.ordinal);
-                        self.status = format!("Subtitles: track {}", track.ordinal + 1);
+                        self.status = crate::utils::i18n::fill(
+                            "Subtitles: track {}",
+                            &[&(track.ordinal + 1).to_string()],
+                        );
                     }
                 }
                 // Resume from last position for this file.
@@ -1989,6 +2402,17 @@ impl App {
                     .as_ref()
                     .map(|entry| entry.bookmarks.clone())
                     .unwrap_or_default();
+                // Restore how this file was last watched before resuming.
+                if let Some(entry) = history.as_ref() {
+                    if (entry.speed - 1.0).abs() > 0.001 {
+                        self.player.set_speed(entry.speed);
+                        logger::info(&format!("file speed {:.2}x", entry.speed));
+                    }
+                    if (entry.volume - self.player.volume()).abs() > 0.001 {
+                        self.player.set_volume(entry.volume);
+                        logger::info(&format!("file volume {:.0}%", entry.volume * 100.0));
+                    }
+                }
                 let resume_position = history.map(|entry| entry.position).or_else(|| {
                     (self.settings.resume_path.as_ref() == Some(&path)
                         && self.settings.resume_secs.is_finite()
@@ -2008,20 +2432,58 @@ impl App {
                 }) {
                     self.player.seek(pos);
                     logger::info(&format!("resumed at {}", format_time(pos)));
-                    self.status = format!("{} (resumed)", self.status);
+                    self.status = crate::utils::i18n::fill("{} (resumed)", &[&self.status]);
                 }
                 self.last_history_save = std::time::Instant::now();
             }
             Err(e) => {
                 logger::error(&format!("open failed: {e}"));
-                self.status = format!("Cannot open file: {e}");
+                self.status = crate::utils::i18n::fill("Cannot open file: {}", &[&e.to_string()]);
             }
         }
     }
 
     // ------------------------------------------------------------------- UI
 
+    /// The picked accent, shared by the waveform, seek bar, slider fill, menu
+    /// highlights and accent text so one choice retints the whole surface.
+    fn accent(&self) -> egui::Color32 {
+        if self.settings.rgb_cycle {
+            return color::cycle_accent(
+                self.started.elapsed().as_secs_f64(),
+                self.settings.rgb_speed,
+            );
+        }
+        let [r, g, b, a] = self.settings.waveform_color;
+        egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+    }
+
     fn build_ui(&mut self, ctx: &egui::Context) {
+        // The theme and accent drive every widget; restyle only when they move.
+        let accent = self.accent();
+        if self.style_key != Some((self.settings.theme, accent)) {
+            theme::apply(ctx, self.settings.theme, accent);
+            self.style_key = Some((self.settings.theme, accent));
+        }
+        // Windows paints the caption above the client area, so the skin reaches
+        // it through the window manager rather than through egui.
+        if self.caption_theme != Some(self.settings.theme) {
+            if let Some(window) = &self.window {
+                let palette = self.settings.theme.palette();
+                caption::apply(
+                    window,
+                    palette.panel,
+                    palette.text,
+                    palette.border,
+                    palette.dark,
+                );
+            }
+            self.caption_theme = Some(self.settings.theme);
+        }
+        if self.settings.rgb_cycle {
+            // Keep the hue moving even when a paused video asks for no frames.
+            ctx.request_repaint();
+        }
         // Cues decoded since the last frame join whichever track is on.
         for event in self.player.drain_subtitles() {
             self.subtitles.push_cue(event.start, event.end, event.text);
@@ -2072,6 +2534,11 @@ impl App {
             .subtitles
             .text_at(snapshot.position, self.subtitle_delay_ms)
             .map(|line| line.to_string());
+        // The translation track sits above the primary line.
+        let secondary_line = self
+            .secondary_subtitles
+            .text_at(snapshot.position, self.secondary_delay_ms)
+            .map(|line| line.to_string());
 
         let preview_time = self.control_bar.preview_position(snapshot.duration);
         let preview_path = info.as_ref().map(|entry| entry.path.clone());
@@ -2094,37 +2561,51 @@ impl App {
                     }
                 } else if self.queue.len() > 1 {
                     self.next_file();
+                } else if self.close_when_finished {
+                    // Nothing follows the command-line file: close like a
+                    // command-line player instead of leaving an idle window.
+                    self.exit_requested = true;
                 }
             }
         }
 
+        // In fullscreen the chrome hides with the control bar and comes back on
+        // pointer motion, like other players; windowed mode keeps it always on.
+        let chrome_visible = !self.interaction.fullscreen
+            || controls_visible(
+                ctx,
+                playing,
+                self.started.elapsed().as_secs_f64(),
+                self.interaction.controls_until,
+                self.control_bar.is_interacting(),
+            );
+
         // ---- menu bar ----
-        egui::TopBottomPanel::top("menu_bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(Color::PANEL.to_egui())
-                    .inner_margin(6.0),
-            )
-            .show(ctx, |ui| {
+        // The mini layout drops the menu bar entirely; only the video and a
+        // slim control strip remain.
+        let chrome_visible = chrome_visible && !self.mini;
+        let _ = egui::TopBottomPanel::top("menu_bar")
+            .frame(egui::Frame::none().fill(theme::panel()).inner_margin(6.0))
+            .show_animated(ctx, chrome_visible, |ui| {
                 egui::menu::bar(ui, |ui| {
-                    ui.menu_button("File", |ui| {
-                        if ui.button("Open...   Ctrl+O").clicked() {
+                    ui.rtl_menu(tr!("File"), |ui| {
+                        if ui.button(tr!("Open...   Ctrl+O")).clicked() {
                             ui.close_menu();
                             self.pick_file();
                         }
-                        if ui.button("Open URL...").clicked() {
+                        if ui.button(tr!("Open URL...")).clicked() {
                             ui.close_menu();
                             self.open_url_dialog();
                         }
-                        ui.menu_button("Screenshots", |ui| {
-                            if ui.button("Choose folder...").clicked() {
+                        ui.rtl_menu(tr!("Screenshots"), |ui| {
+                            if ui.button(tr!("Choose folder...")).clicked() {
                                 ui.close_menu();
                                 self.pick_screenshot_dir();
                             }
                             if ui
                                 .add_enabled(
                                     self.settings.screenshot_dir.is_some(),
-                                    egui::Button::new("Save next to the video"),
+                                    egui::Button::new(tr!("Save next to the video")),
                                 )
                                 .clicked()
                             {
@@ -2134,29 +2615,29 @@ impl App {
                             if let Some(dir) = &self.settings.screenshot_dir {
                                 ui.label(
                                     egui::RichText::new(dir.display().to_string())
-                                        .color(Color::MUTED.to_egui())
+                                        .color(theme::muted())
                                         .small(),
                                 );
                             }
                         });
-                        if ui.button("Add files to playlist...").clicked() {
+                        if ui.button(tr!("Add files to playlist...")).clicked() {
                             ui.close_menu();
                             self.add_files();
                         }
-                        if ui.button("Save playlist...").clicked() {
+                        if ui.button(tr!("Save playlist...")).clicked() {
                             ui.close_menu();
                             self.save_playlist();
                         }
-                        if ui.button("Load playlist...").clicked() {
+                        if ui.button(tr!("Load playlist...")).clicked() {
                             ui.close_menu();
                             self.load_playlist();
                         }
                         ui.separator();
                         let recent: Vec<PathBuf> = self.player.playlist().to_vec();
                         if recent.is_empty() {
-                            ui.add_enabled(false, egui::Button::new("No recent files"));
+                            ui.add_enabled(false, egui::Button::new(tr!("No recent files")));
                         } else {
-                            ui.menu_button("Recent", |ui| {
+                            ui.rtl_menu(tr!("Recent"), |ui| {
                                 for path in recent.iter().rev().take(10) {
                                     if ui
                                         .button(crate::utils::text::for_ui(&source_name(path)))
@@ -2171,154 +2652,81 @@ impl App {
                         ui.separator();
                         let in_queue = self.queue.len() > 1;
                         if ui
-                            .add_enabled(in_queue, egui::Button::new("Previous file   PageUp"))
+                            .add_enabled(in_queue, egui::Button::new(tr!("Previous file   PageUp")))
                             .clicked()
                         {
                             ui.close_menu();
                             self.previous_file();
                         }
                         if ui
-                            .add_enabled(in_queue, egui::Button::new("Next file   PageDown"))
+                            .add_enabled(in_queue, egui::Button::new(tr!("Next file   PageDown")))
                             .clicked()
                         {
                             ui.close_menu();
                             self.next_file();
                         }
-                        if in_queue && ui.button("Clear playlist").clicked() {
+                        if in_queue && ui.button(tr!("Clear playlist")).clicked() {
                             self.queue.truncate(self.queue_index + 1);
                             ui.close_menu();
                         }
                         ui.separator();
-                        if ui.button("Exit").clicked() {
+                        if ui.button(tr!("Exit")).clicked() {
                             self.exit_requested = true;
                             ui.close_menu();
                         }
                     });
 
-                    ui.menu_button("Playback", |ui| {
+                    ui.rtl_menu(tr!("Playback"), |ui| {
                         let label = if playing {
-                            "Pause   Space"
+                            tr!("Pause   Space")
                         } else {
-                            "Play   Space"
+                            tr!("Play   Space")
                         };
                         if ui.button(label).clicked() {
                             self.player.toggle_play();
                             ui.close_menu();
                         }
-                        if ui.button("Stop").clicked() {
+                        if ui.button(tr!("Stop")).clicked() {
                             self.player.stop();
                             ui.close_menu();
                         }
                         let mut looping = sync.is_looping();
-                        if ui.checkbox(&mut looping, "Loop   L").changed() {
+                        if ui.checkbox(&mut looping, tr!("Loop   L")).changed() {
                             self.player.sync().set_looping(looping);
                             self.settings.looping = looping;
                         }
                         ui.separator();
-                        ui.menu_button("A-B loop", |ui| {
-                            if ui.button("Set point A").clicked() {
+                        ui.rtl_menu(tr!("A-B loop"), |ui| {
+                            if ui.button(tr!("Set point A")).clicked() {
                                 self.set_ab_a();
                                 ui.close_menu();
                             }
-                            if ui.button("Set point B").clicked() {
+                            if ui.button(tr!("Set point B")).clicked() {
                                 self.set_ab_b();
                                 ui.close_menu();
                             }
-                            if ui.button("Clear").clicked() {
+                            if ui.button(tr!("Clear")).clicked() {
                                 self.clear_ab();
                                 ui.close_menu();
                             }
                             if let (Some(a), Some(b)) = (self.ab_a, self.ab_b) {
-                                ui.label(format!("A {}  B {}", format_time(a), format_time(b)));
+                                ui.label(crate::utils::i18n::fill(
+                                    "A {}  B {}",
+                                    &[&format_time(a), &format_time(b)],
+                                ));
                             }
                         });
-                        ui.menu_button("Audio delay", |ui| {
-                            if ui.button("-100 ms").clicked() {
-                                self.set_audio_delay(self.audio_delay_ms - 100);
-                            }
-                            if ui.button("+100 ms").clicked() {
-                                self.set_audio_delay(self.audio_delay_ms + 100);
-                            }
-                            if ui.button("Reset").clicked() {
-                                self.set_audio_delay(0);
-                            }
-                            let sign = if self.audio_delay_ms >= 0 { "+" } else { "" };
-                            ui.label(format!("{sign}{} ms", self.audio_delay_ms));
-                        });
-                        let output_menu = ui.menu_button("Audio output", |ui| {
-                            if ui
-                                .selectable_label(
-                                    self.settings.audio_device.is_none(),
-                                    "System default",
-                                )
-                                .clicked()
-                            {
-                                self.set_audio_device(None);
-                                ui.close_menu();
-                            }
-                            for device in self.audio_devices.clone() {
-                                let response = ui.selectable_label(
-                                    self.settings.audio_device.as_deref() == Some(&device.id),
-                                    crate::utils::text::for_ui(&device.name),
-                                );
-                                if response.clone().on_hover_text(&device.id).clicked() {
-                                    self.set_audio_device(Some(device.id));
-                                    ui.close_menu();
-                                }
-                            }
-                            ui.separator();
-                            if ui.button("Refresh devices").clicked() {
-                                self.audio_devices = Player::output_devices();
-                            }
-                            if !self.player.has_audio_device() {
-                                ui.label("No audio output is active");
-                            }
-                        });
-                        if output_menu.response.clicked() {
-                            self.audio_devices = Player::output_devices();
-                        }
-                        if ui.button("Add bookmark").clicked() {
-                            self.add_bookmark();
-                            ui.close_menu();
-                        }
-                        ui.checkbox(&mut self.show_bookmarks, "Bookmarks window");
-                        if let Some(info) = info.as_ref() {
-                            if info.audio_tracks.len() > 1 {
-                                ui.menu_button("Audio track", |ui| {
-                                    for track in &info.audio_tracks {
-                                        if ui
-                                            .selectable_label(
-                                                info.audio_track == track.ordinal,
-                                                track_label(track),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.player.set_audio_track(track.ordinal);
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-                            }
-                        }
-                        if ui.button("Save frame as image   P").clicked() {
-                            ui.close_menu();
-                            self.save_frame();
-                        }
                         ui.separator();
                         for (label, delta) in [
                             ("Back 10s   \u{2190}", -10.0),
                             ("Forward 10s   \u{2192}", 10.0),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui.button(tr!(label)).clicked() {
                                 self.player.seek_relative(delta);
                                 ui.close_menu();
                             }
                         }
-                        ui.separator();
-                        ui.menu_button("Frame rate limit", |ui| {
-                            self.fps_limit_menu(ui, info.as_ref().map(|i| i.frame_rate))
-                        });
-                        ui.menu_button("Speed", |ui| {
+                        ui.rtl_menu(tr!("Speed"), |ui| {
                             for s in [0.25f32, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0] {
                                 if ui
                                     .selectable_label(
@@ -2332,16 +2740,12 @@ impl App {
                                 }
                             }
                         });
-                        if ui.button("Mute   M").clicked() {
-                            self.player.toggle_mute();
-                            ui.close_menu();
-                        }
                         ui.separator();
                         let has_chapters =
                             info.as_ref().is_some_and(|info| !info.chapters.is_empty());
-                        ui.menu_button("Chapters   Ctrl+←/→", |ui| {
+                        ui.rtl_menu(tr!("Chapters"), |ui| {
                             if !has_chapters {
-                                ui.label("No chapters in this file");
+                                ui.label(tr!("No chapters in this file"));
                             }
                             if let Some(info) = info.as_ref() {
                                 let position = snapshot.position;
@@ -2360,21 +2764,21 @@ impl App {
                                 }
                             }
                         });
-                        ui.menu_button("Sleep timer", |ui| {
+                        ui.rtl_menu(tr!("Sleep timer"), |ui| {
                             for minutes in [15u32, 30, 45, 60, 90] {
                                 if ui.button(format!("{minutes} minutes")).clicked() {
                                     self.set_sleep_minutes(minutes);
                                     ui.close_menu();
                                 }
                             }
-                            if ui.button("At end of file").clicked() {
+                            if ui.button(tr!("At end of file")).clicked() {
                                 self.sleep_at_end_of_file();
                                 ui.close_menu();
                             }
                             if ui
                                 .add_enabled(
                                     self.sleep_at.is_some() || self.sleep_end_of_file,
-                                    egui::Button::new("Off"),
+                                    egui::Button::new(tr!("Off")),
                                 )
                                 .clicked()
                             {
@@ -2383,193 +2787,58 @@ impl App {
                             }
                         });
                         ui.separator();
+                        if ui.button(tr!("Add bookmark")).clicked() {
+                            self.add_bookmark();
+                            ui.close_menu();
+                        }
+                        ui.checkbox(&mut self.show_bookmarks, tr!("Bookmarks window"));
+                        ui.separator();
                         let mut shuffle = self.shuffle;
-                        if ui.checkbox(&mut shuffle, "Shuffle playlist").changed() {
+                        if ui
+                            .checkbox(&mut shuffle, tr!("Shuffle playlist"))
+                            .on_hover_text(tr!("Play the list in random order"))
+                            .changed()
+                        {
                             self.set_shuffle(shuffle);
                         }
                         let mut repeat = self.repeat_all;
-                        if ui.checkbox(&mut repeat, "Repeat playlist").changed() {
+                        if ui
+                            .checkbox(&mut repeat, tr!("Repeat playlist"))
+                            .on_hover_text(tr!("Wrap around instead of stopping"))
+                            .changed()
+                        {
                             self.set_repeat_all(repeat);
                         }
                     });
 
-                    ui.menu_button("Subtitles", |ui| {
-                        if ui.button("Load subtitles...").clicked() {
-                            ui.close_menu();
-                            self.pick_subtitles();
-                        }
-                        let mut enabled = self.subtitles.enabled;
-                        let loaded = !self.subtitles.is_empty();
-                        if ui
-                            .add_enabled(
-                                loaded,
-                                egui::Checkbox::new(&mut enabled, "Show subtitles   V"),
-                            )
-                            .changed()
-                        {
-                            self.subtitles.enabled = enabled;
-                        }
-                        ui.separator();
-                        ui.label("Position");
-                        ui.horizontal(|ui| {
-                            if ui.button("Lower").clicked() {
-                                self.set_subtitle_offset(self.subtitle_offset - 0.03);
-                            }
-                            if ui.button("Higher").clicked() {
-                                self.set_subtitle_offset(self.subtitle_offset + 0.03);
-                            }
-                            if ui.button("Reset").clicked() {
-                                self.set_subtitle_offset(0.0);
+                    ui.rtl_menu(tr!("Video"), |ui| {
+                        ui.rtl_menu(tr!("Video fit"), |ui| {
+                            for (label, fit) in [
+                                ("Fit (keep aspect)", VideoFit::Fit),
+                                ("Stretch", VideoFit::Stretch),
+                                ("Fill (crop)", VideoFit::Fill),
+                            ] {
+                                if ui
+                                    .selectable_label(self.video_fit == fit, tr!(label))
+                                    .clicked()
+                                {
+                                    self.set_video_fit(fit);
+                                    ui.close_menu();
+                                }
                             }
                         });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Offset: {:.0}%  (Ctrl+↑ / Ctrl+↓)",
-                                self.subtitle_offset * 100.0
-                            ))
-                            .color(Color::MUTED.to_egui())
-                            .small(),
-                        );
+                        ui.rtl_menu(tr!("Rotation / Flip"), |ui| self.orientation_menu(ui));
+                        ui.rtl_menu(tr!("Adjustments"), |ui| self.adjustments_menu(ui));
                         ui.separator();
-                        ui.label("Timing");
-                        ui.horizontal(|ui| {
-                            if ui.button("−100 ms").clicked() {
-                                self.set_subtitle_delay(self.subtitle_delay_ms - 100);
-                            }
-                            if ui.button("+100 ms").clicked() {
-                                self.set_subtitle_delay(self.subtitle_delay_ms + 100);
-                            }
-                            if ui.button("Reset").clicked() {
-                                self.set_subtitle_delay(0);
-                            }
+                        ui.rtl_menu(tr!("Frame rate limit"), |ui| {
+                            self.fps_limit_menu(ui, info.as_ref().map(|i| i.frame_rate))
                         });
-                        let sign = if self.subtitle_delay_ms >= 0 { "+" } else { "" };
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Delay: {sign}{} ms  (G / H)",
-                                self.subtitle_delay_ms
-                            ))
-                            .color(Color::MUTED.to_egui())
-                            .small(),
-                        );
-                        ui.separator();
-                        ui.label("Size");
-                        ui.horizontal(|ui| {
-                            if ui.button("Smaller").clicked() {
-                                self.set_subtitle_scale(self.subtitle_scale - 0.1);
-                            }
-                            if ui.button("Larger").clicked() {
-                                self.set_subtitle_scale(self.subtitle_scale + 0.1);
-                            }
-                            if ui.button("Reset").clicked() {
-                                self.set_subtitle_scale(1.0);
-                            }
-                        });
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Scale: {:.0}%  (Z / X)",
-                                self.subtitle_scale * 100.0
-                            ))
-                            .color(Color::MUTED.to_egui())
-                            .small(),
-                        );
-                        ui.separator();
-                        ui.menu_button("Appearance", |ui| {
-                            let mut changed = false;
-                            ui.horizontal(|ui| {
-                                ui.label("Text color");
-                                changed |= ui
-                                    .color_edit_button_srgba_unmultiplied(
-                                        &mut self.settings.subtitle_color,
-                                    )
-                                    .changed();
-                            });
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(
-                                        &mut self.settings.subtitle_background,
-                                        0.0..=1.0,
-                                    )
-                                    .text("Background opacity"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut self.settings.subtitle_outline, "Text outline")
-                                .changed();
-                            if ui.button("Reset appearance").clicked() {
-                                self.settings.subtitle_color = [255; 4];
-                                self.settings.subtitle_background = 0.65;
-                                self.settings.subtitle_outline = true;
-                                changed = true;
-                            }
-                            if changed {
-                                self.appearance_settings_dirty = true;
-                            }
-                        });
-                        if let Some(info) = info.as_ref() {
-                            if !info.subtitle_tracks.is_empty() {
-                                ui.menu_button("Internal tracks", |ui| {
-                                    for track in &info.subtitle_tracks {
-                                        let mut name = subtitle_track_label(track);
-                                        if !track.supported {
-                                            name.push_str("  (bitmap, unsupported)");
-                                        }
-                                        let active = self.sub_source == Some(track.ordinal);
-                                        if ui.selectable_label(active, name).clicked() {
-                                            self.subtitles = Subtitles::empty();
-                                            self.player.set_subtitle_track(Some(track.ordinal));
-                                            self.sub_source = Some(track.ordinal);
-                                            self.status =
-                                                format!("Subtitles: track {}", track.ordinal + 1);
-                                            ui.close_menu();
-                                        }
-                                    }
-                                    if ui
-                                        .selectable_label(self.sub_source.is_none(), "Off")
-                                        .clicked()
-                                    {
-                                        self.subtitles = Subtitles::empty();
-                                        self.player.set_subtitle_track(None);
-                                        self.sub_source = None;
-                                        ui.close_menu();
-                                    }
-                                });
-                            }
-                        }
-                        let label = match (self.subtitles.path.as_ref(), self.sub_source) {
-                            (Some(path), _) => {
-                                format!("{} ({} lines)", file_name(path), self.subtitles.len())
-                            }
-                            (None, Some(ordinal)) => format!(
-                                "internal track {} ({} cues)",
-                                ordinal + 1,
-                                self.subtitles.len()
-                            ),
-                            (None, None) => "no subtitles".to_string(),
-                        };
-                        ui.label(
-                            egui::RichText::new(crate::utils::text::for_ui(&label))
-                                .color(Color::MUTED.to_egui())
-                                .small(),
-                        );
-                    });
-
-                    ui.menu_button("View", |ui| {
-                        if ui.button("Fullscreen   F11").clicked() {
-                            self.toggle_fullscreen();
-                            ui.close_menu();
-                        }
-                        let mut aot = self.always_on_top;
-                        if ui.checkbox(&mut aot, "Always on top").changed() {
-                            self.set_always_on_top(aot);
-                        }
                         let mut hardware = self.hardware_decoding;
                         if ui
-                            .checkbox(&mut hardware, "Hardware decoding (D3D11)")
-                            .on_hover_text(
-                                "Applies to the next file. Falls back to software when \
-                                 the GPU or codec is unsupported.",
-                            )
+                            .checkbox(&mut hardware, tr!("Hardware decoding (D3D11)"))
+                            .on_hover_text(tr!(
+                                "Applies to the next file. Falls back to software when the GPU or codec is unsupported."
+                            ))
                             .changed()
                         {
                             self.hardware_decoding = hardware;
@@ -2582,10 +2851,9 @@ impl App {
                                 "Hardware decoding: off (next file)"
                             });
                         }
-                        ui.separator();
                         let mut deinterlace = self.deinterlace;
                         if ui
-                            .checkbox(&mut deinterlace, "Deinterlace")
+                            .checkbox(&mut deinterlace, tr!("Deinterlace"))
                             .on_hover_text(
                                 "Blend interlaced lines. Useful for DVD, TS and other \
                                  interlaced sources; leave off for progressive video.",
@@ -2602,9 +2870,106 @@ impl App {
                                 "Deinterlace off"
                             });
                         }
+                        ui.separator();
+                        if ui.button(tr!("Save frame as image   P")).clicked() {
+                            ui.close_menu();
+                            self.save_frame();
+                        }
+                    });
+
+                    ui.rtl_menu(tr!("Audio"), |ui| {
+                        if ui.button(tr!("Mute   M")).clicked() {
+                            self.player.toggle_mute();
+                            ui.close_menu();
+                        }
+                        if let Some(info) = info.as_ref() {
+                            if info.audio_tracks.len() > 1 {
+                                ui.rtl_menu(tr!("Audio track"), |ui| {
+                                    for track in &info.audio_tracks {
+                                        if ui
+                                            .selectable_label(
+                                                info.audio_track == track.ordinal,
+                                                track_label(track),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.player.set_audio_track(track.ordinal);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        let output_menu = ui.rtl_menu(tr!("Audio output"), |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.settings.audio_device.is_none(),
+                                    tr!("System default"),
+                                )
+                                .clicked()
+                            {
+                                self.set_audio_device(None);
+                                ui.close_menu();
+                            }
+                            for device in self.audio_devices.clone() {
+                                let response = ui.selectable_label(
+                                    self.settings.audio_device.as_deref() == Some(&device.id),
+                                    crate::utils::text::for_ui(&device.name),
+                                );
+                                if response.clone().on_hover_text(&device.id).clicked() {
+                                    self.set_audio_device(Some(device.id));
+                                    ui.close_menu();
+                                }
+                            }
+                            ui.separator();
+                            if ui.button(tr!("Refresh devices")).clicked() {
+                                self.audio_devices = Player::output_devices();
+                            }
+                            if !self.player.has_audio_device() {
+                                ui.label(tr!("No audio output is active"));
+                            }
+                        });
+                        if output_menu.response.clicked() {
+                            self.audio_devices = Player::output_devices();
+                        }
+                        ui.rtl_menu(tr!("Audio delay"), |ui| {
+                            if ui.button("-100 ms").clicked() {
+                                self.set_audio_delay(self.audio_delay_ms - 100);
+                            }
+                            if ui.button("+100 ms").clicked() {
+                                self.set_audio_delay(self.audio_delay_ms + 100);
+                            }
+                            if ui.button(tr!("Reset")).clicked() {
+                                self.set_audio_delay(0);
+                            }
+                            let sign = if self.audio_delay_ms >= 0 { "+" } else { "" };
+                            ui.label(format!("{sign}{} ms", self.audio_delay_ms));
+                        });
+                        ui.separator();
+                        ui.rtl_menu(tr!("Audio tone"), |ui| {
+                            for preset in Equalizer::ALL {
+                                if ui
+                                    .radio(self.equalizer == preset, tr!(preset.label()))
+                                    .clicked()
+                                {
+                                    self.set_equalizer(preset);
+                                }
+                            }
+                            ui.separator();
+                            let mut night = self.night_mode;
+                            if ui
+                                .checkbox(&mut night, tr!("Night mode"))
+                                .on_hover_text(tr!(
+                                    "Compress loud peaks so quiet dialogue stays audible"
+                                ))
+                                .changed()
+                            {
+                                self.set_night_mode(night);
+                            }
+                        });
                         let mut normalize = self.normalize_audio;
                         if ui
-                            .checkbox(&mut normalize, "Audio normalization")
+                            .checkbox(&mut normalize, tr!("Audio normalization"))
                             .on_hover_text(
                                 "Even out quiet dialogue and loud passages. Takes a \
                                  moment to settle after switching.",
@@ -2621,35 +2986,250 @@ impl App {
                                 "Audio normalization off"
                             });
                         }
+                    });
+
+                    ui.rtl_menu(tr!("Subtitles"), |ui| {
+                        if ui.button(tr!("Load subtitles...")).clicked() {
+                            ui.close_menu();
+                            self.pick_subtitles();
+                        }
+                        if ui.button(tr!("Load second subtitles...")).clicked() {
+                            ui.close_menu();
+                            self.pick_secondary_subtitles();
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.secondary_subtitles.is_empty(),
+                                egui::Button::new(tr!("Clear second subtitles")),
+                            )
+                            .clicked()
+                        {
+                            self.secondary_subtitles = Subtitles::empty();
+                            ui.close_menu();
+                        }
+                        let mut enabled = self.subtitles.enabled;
+                        let loaded = !self.subtitles.is_empty();
+                        if ui
+                            .add_enabled(
+                                loaded,
+                                egui::Checkbox::new(&mut enabled, tr!("Show subtitles   V")),
+                            )
+                            .changed()
+                        {
+                            self.subtitles.enabled = enabled;
+                        }
                         ui.separator();
-                        ui.menu_button("Video fit", |ui| {
-                            for (label, fit) in [
-                                ("Fit (keep aspect)", VideoFit::Fit),
-                                ("Stretch", VideoFit::Stretch),
-                                ("Fill (crop)", VideoFit::Fill),
-                            ] {
-                                if ui.selectable_label(self.video_fit == fit, label).clicked() {
-                                    self.set_video_fit(fit);
+                        ui.label(tr!("Position"));
+                        ui.horizontal(|ui| {
+                            if ui.button(tr!("Lower")).clicked() {
+                                self.set_subtitle_offset(self.subtitle_offset - 0.03);
+                            }
+                            if ui.button(tr!("Higher")).clicked() {
+                                self.set_subtitle_offset(self.subtitle_offset + 0.03);
+                            }
+                            if ui.button(tr!("Reset")).clicked() {
+                                self.set_subtitle_offset(0.0);
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(crate::utils::i18n::fill(
+                                "Offset: {}%  (Ctrl+↑ / Ctrl+↓)",
+                                &[&format!("{:.0}", self.subtitle_offset * 100.0)],
+                            ))
+                            .color(theme::muted())
+                            .small(),
+                        );
+                        ui.separator();
+                        ui.label(tr!("Timing"));
+                        ui.horizontal(|ui| {
+                            if ui.button("−100 ms").clicked() {
+                                self.set_subtitle_delay(self.subtitle_delay_ms - 100);
+                            }
+                            if ui.button("+100 ms").clicked() {
+                                self.set_subtitle_delay(self.subtitle_delay_ms + 100);
+                            }
+                            if ui.button(tr!("Reset")).clicked() {
+                                self.set_subtitle_delay(0);
+                            }
+                        });
+                        let sign = if self.subtitle_delay_ms >= 0 { "+" } else { "" };
+                        ui.label(
+                            egui::RichText::new(crate::utils::i18n::fill(
+                                "Delay: {} ms  (G / H)",
+                                &[&format!("{sign}{}", self.subtitle_delay_ms)],
+                            ))
+                            .color(theme::muted())
+                            .small(),
+                        );
+                        ui.separator();
+                        ui.label(tr!("Size"));
+                        ui.horizontal(|ui| {
+                            if ui.button(tr!("Smaller")).clicked() {
+                                self.set_subtitle_scale(self.subtitle_scale - 0.1);
+                            }
+                            if ui.button(tr!("Larger")).clicked() {
+                                self.set_subtitle_scale(self.subtitle_scale + 0.1);
+                            }
+                            if ui.button(tr!("Reset")).clicked() {
+                                self.set_subtitle_scale(1.0);
+                            }
+                        });
+                        ui.label(
+                            egui::RichText::new(crate::utils::i18n::fill(
+                                "Scale: {}%  (Z / X)",
+                                &[&format!("{:.0}", self.subtitle_scale * 100.0)],
+                            ))
+                            .color(theme::muted())
+                            .small(),
+                        );
+                        ui.separator();
+                        ui.rtl_menu(tr!("Appearance"), |ui| {
+                            let mut changed = false;
+                            ui.horizontal(|ui| {
+                                ui.label(tr!("Text color"));
+                                changed |= ui
+                                    .color_edit_button_srgba_unmultiplied(
+                                        &mut self.settings.subtitle_color,
+                                    )
+                                    .changed();
+                            });
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut self.settings.subtitle_background,
+                                        0.0..=1.0,
+                                    )
+                                    .text(tr!("Background opacity")),
+                                )
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut self.settings.subtitle_outline, tr!("Text outline"))
+                                .changed();
+                            if ui.button(tr!("Reset appearance")).clicked() {
+                                self.settings.subtitle_color = [255; 4];
+                                self.settings.subtitle_background = 0.65;
+                                self.settings.subtitle_outline = true;
+                                changed = true;
+                            }
+                            if changed {
+                                self.appearance_settings_dirty = true;
+                            }
+                        });
+                        if let Some(info) = info.as_ref() {
+                            if !info.subtitle_tracks.is_empty() {
+                                ui.rtl_menu(tr!("Internal tracks"), |ui| {
+                                    for track in &info.subtitle_tracks {
+                                        let mut name = subtitle_track_label(track);
+                                        if !track.supported {
+                                            name.push_str(&tr!("  (bitmap, unsupported)"));
+                                        }
+                                        let active = self.sub_source == Some(track.ordinal);
+                                        if ui.selectable_label(active, name).clicked() {
+                                            self.subtitles = Subtitles::empty();
+                                            self.player.set_subtitle_track(Some(track.ordinal));
+                                            self.sub_source = Some(track.ordinal);
+                                            self.status = crate::utils::i18n::fill(
+                                                "Subtitles: track {}",
+                                                &[&(track.ordinal + 1).to_string()],
+                                            );
+                                            ui.close_menu();
+                                        }
+                                    }
+                                    if ui
+                                        .selectable_label(self.sub_source.is_none(), tr!("Off"))
+                                        .clicked()
+                                    {
+                                        self.subtitles = Subtitles::empty();
+                                        self.player.set_subtitle_track(None);
+                                        self.sub_source = None;
+                                        ui.close_menu();
+                                    }
+                                });
+                            }
+                        }
+                        let label = match (self.subtitles.path.as_ref(), self.sub_source) {
+                            (Some(path), _) => crate::utils::i18n::raw_fill(
+                                "{} ({} lines)",
+                                &[&file_name(path), &self.subtitles.len().to_string()],
+                            ),
+                            (None, Some(ordinal)) => crate::utils::i18n::raw_fill(
+                                "internal track {} ({} cues)",
+                                &[
+                                    &(ordinal + 1).to_string(),
+                                    &self.subtitles.len().to_string(),
+                                ],
+                            ),
+                            (None, None) => crate::utils::i18n::raw("no subtitles").to_string(),
+                        };
+                        ui.label(
+                            egui::RichText::new(crate::utils::text::for_ui(&label))
+                                .color(theme::muted())
+                                .small(),
+                        );
+                    });
+
+                    ui.rtl_menu(tr!("View"), |ui| {
+                        if ui.button(tr!("Fullscreen   F11")).clicked() {
+                            self.toggle_fullscreen();
+                            ui.close_menu();
+                        }
+                        let mut aot = self.always_on_top;
+                        if ui.checkbox(&mut aot, tr!("Always on top")).changed() {
+                            self.set_always_on_top(aot);
+                        }
+                        if ui.button(tr!("Mini player  (Ctrl+Shift+M)")).clicked() {
+                            self.toggle_mini();
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button(tr!("Go to time…")).clicked() {
+                            self.open_jump();
+                            ui.close_menu();
+                        }
+                        if ui.button(tr!("Watch history…")).clicked() {
+                            self.show_history = true;
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .button(tr!("Appearance & themes..."))
+                            .on_hover_text(tr!(
+                                "Accent color, RGB lighting and the shape of every button"
+                            ))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.show_appearance = true;
+                        }
+                        ui.rtl_menu(tr!("Language"), |ui| {
+                            let mut chosen = self.settings.language;
+                            for language in crate::utils::i18n::Language::ALL {
+                                if ui
+                                    .radio(chosen == language, language.native_shaped())
+                                    .clicked()
+                                {
+                                    chosen = language;
                                     ui.close_menu();
                                 }
                             }
+                            if chosen != self.settings.language {
+                                self.set_language(chosen);
+                            }
                         });
-                        ui.menu_button("Rotation / Flip", |ui| self.orientation_menu(ui));
-                        ui.menu_button("Adjustments", |ui| self.adjustments_menu(ui));
                         ui.separator();
-                        ui.checkbox(&mut self.show_stats, "Playback statistics   S");
-                        ui.checkbox(&mut self.show_media_info, "Media information");
+                        ui.checkbox(&mut self.show_stats, tr!("Playback statistics   S"));
+                        ui.checkbox(&mut self.show_media_info, tr!("Media information"));
                         if ui
-                            .checkbox(&mut self.show_playlist, "Playlist panel   Ctrl+L")
+                            .checkbox(&mut self.show_playlist, tr!("Playlist panel   Ctrl+L"))
                             .changed()
                         {
-                            self.status = format!("Playlist: {} file(s)", self.queue.len());
+                            self.status = crate::utils::i18n::fill("Playlist: {} file(s)", &[&self.queue.len().to_string()]);
                         }
                     });
 
-                    ui.menu_button("Help", |ui| {
-                        ui.checkbox(&mut self.show_shortcuts, "Keyboard shortcuts   F1");
-                        if ui.button("About").clicked() {
+                    ui.rtl_menu(tr!("Help"), |ui| {
+                        ui.checkbox(&mut self.show_shortcuts, tr!("Keyboard shortcuts   F1"));
+                        if ui.button(tr!("About")).clicked() {
                             self.show_about = true;
                             ui.close_menu();
                         }
@@ -2658,7 +3238,7 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             egui::RichText::new("MH3 Video Player")
-                                .color(Color::MUTED.to_egui())
+                                .color(theme::muted())
                                 .small(),
                         );
                     });
@@ -2670,7 +3250,7 @@ impl App {
 
         // ---- video area ----
         egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color::BLACK.to_egui()))
+            .frame(egui::Frame::none().fill(theme::video_bg()))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let mut picture_rect: Option<egui::Rect> = None;
@@ -2757,6 +3337,21 @@ impl App {
                 }
 
                 // Subtitles sit on the picture itself, not on the letterbox.
+                if let (Some(video), Some(line)) = (picture_rect, secondary_line.as_deref()) {
+                    controls::subtitle_overlay(
+                        ui.painter(),
+                        video,
+                        self.last_bottom_inset,
+                        (self.subtitle_offset + 0.15).min(0.85),
+                        self.subtitle_scale * 0.9,
+                        controls::SubtitleStyle {
+                            color: self.settings.subtitle_color,
+                            background: self.settings.subtitle_background,
+                            outline: self.settings.subtitle_outline,
+                        },
+                        line,
+                    );
+                }
                 if let (Some(video), Some(line)) = (picture_rect, subtitle_line.as_deref()) {
                     controls::subtitle_overlay(
                         ui.painter(),
@@ -2809,23 +3404,68 @@ impl App {
         // ---- control bar ----
         // Keep the bar present for any active control interaction. This is
         // separate from pointer motion so a slow drag cannot hide its widget
-        // before the release frame is processed.
-        let controls_visible = controls_visible(
-            ctx,
-            playing,
-            self.started.elapsed().as_secs_f64(),
-            self.interaction.controls_until,
-            self.control_bar.is_interacting(),
+        // before the release frame is processed. Windowed mode always shows the
+        // bar; only fullscreen hides it together with the rest of the chrome.
+        let show_bar = bar_visible(
+            self.interaction.fullscreen,
+            controls_visible(
+                ctx,
+                playing,
+                self.started.elapsed().as_secs_f64(),
+                self.interaction.controls_until,
+                self.control_bar.is_interacting(),
+            ),
         );
-        if !controls_visible {
+        if !show_bar {
             self.control_bar.reset_waveform();
         }
 
-        if controls_visible {
+        if self.mini {
+            // Compact strip: play/pause, position and the way back out.
+            let panel = egui::TopBottomPanel::bottom("mini_controls")
+                .frame(
+                    egui::Frame::none()
+                        .fill(theme::panel())
+                        .inner_margin(egui::Margin::symmetric(10.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        let glyph = if playing {
+                            controls::icons::PAUSE
+                        } else {
+                            controls::icons::PLAY
+                        };
+                        if controls::icon_button(ui, glyph, 14.0, &tr!("Play / pause (Space)"))
+                            .clicked()
+                        {
+                            self.player.toggle_play();
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} / {}",
+                                format_time(snapshot.position),
+                                format_time(snapshot.duration)
+                            ))
+                            .color(theme::muted())
+                            .small(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(tr!("Restore"))
+                                .on_hover_text(tr!("Back to the full player (Ctrl+M)"))
+                                .clicked()
+                            {
+                                self.toggle_mini();
+                            }
+                        });
+                    });
+                });
+            self.bottom_inset += panel.response.rect.height();
+        } else if show_bar {
             let panel = egui::TopBottomPanel::bottom("controls")
                 .frame(
                     egui::Frame::none()
-                        .fill(Color::PANEL.to_egui())
+                        .fill(theme::panel())
                         .inner_margin(egui::Margin::symmetric(14.0, 10.0)),
                 )
                 .show(ctx, |ui| {
@@ -2851,6 +3491,8 @@ impl App {
                         file_name: if has_file { Some(&name) } else { None },
                         audio: info.as_ref().map(|i| i.has_audio).unwrap_or(false),
                         audio_waveform: self.player.audio_waveform(),
+                        waveform_color: self.accent(),
+                        theme: self.settings.theme,
                         ab_loop: match (self.ab_a, self.ab_b) {
                             (Some(a), Some(b)) if a != b => Some((a.min(b), a.max(b))),
                             _ => None,
@@ -2893,28 +3535,32 @@ impl App {
         let status_panel = egui::TopBottomPanel::bottom("status")
             .frame(
                 egui::Frame::none()
-                    .fill(Color::ROOT.to_egui())
+                    .fill(theme::root())
                     .inner_margin(egui::Margin::symmetric(14.0, 4.0)),
             )
-            .show(ctx, |ui| {
+            .show_animated(ctx, chrome_visible, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(crate::utils::text::for_ui(&self.status))
-                            .color(Color::MUTED.to_egui())
-                            .small(),
-                    );
+                    let status = if crate::utils::text::is_shaped(&self.status) {
+                        self.status.clone()
+                    } else {
+                        crate::utils::text::for_ui(&self.status)
+                    };
+                    ui.label(egui::RichText::new(status).color(theme::muted()).small());
                     if let Some(at) = self.sleep_at {
                         let remaining = at.saturating_duration_since(std::time::Instant::now());
                         let secs = remaining.as_secs();
                         ui.label(
-                            egui::RichText::new(format!("Sleep {:02}:{:02}", secs / 60, secs % 60))
-                                .color(Color::ACCENT.to_egui())
-                                .small(),
+                            egui::RichText::new(crate::utils::i18n::fill(
+                                "Sleep {}:{}",
+                                &[&format!("{:02}", secs / 60), &format!("{:02}", secs % 60)],
+                            ))
+                            .color(self.accent())
+                            .small(),
                         );
                     } else if self.sleep_end_of_file {
                         ui.label(
-                            egui::RichText::new("Sleep at end")
-                                .color(Color::ACCENT.to_egui())
+                            egui::RichText::new(tr!("Sleep at end"))
+                                .color(self.accent())
                                 .small(),
                         );
                     }
@@ -2954,18 +3600,18 @@ impl App {
                                     frame,
                                     info.audio_codec
                                 ))
-                                .color(Color::MUTED.to_egui())
+                                .color(theme::muted())
                                 .small(),
                             );
                         }
                     });
                 });
             });
-        self.bottom_inset += status_panel.response.rect.height();
+        self.bottom_inset += status_panel.map_or(0.0, |p| p.response.rect.height());
 
         // ---- stats window ----
         if self.show_stats {
-            egui::Window::new("Playback statistics")
+            egui::Window::new(tr!("Playback statistics"))
                 .open(&mut self.show_stats)
                 .default_width(300.0)
                 .show(ctx, |ui| {
@@ -3052,7 +3698,7 @@ impl App {
                                 vec![("File".into(), "-".into())]
                             };
                             for (k, v) in rows {
-                                ui.label(egui::RichText::new(k).color(Color::MUTED.to_egui()));
+                                ui.label(egui::RichText::new(k).color(theme::muted()));
                                 ui.label(crate::utils::text::for_ui(&v));
                                 ui.end_row();
                             }
@@ -3060,8 +3706,9 @@ impl App {
                 });
         }
 
+        let accent = self.accent();
         if self.show_shortcuts {
-            egui::Window::new("Keyboard shortcuts")
+            egui::Window::new(tr!("Keyboard shortcuts"))
                 .open(&mut self.show_shortcuts)
                 .default_width(340.0)
                 .show(ctx, |ui| {
@@ -3093,31 +3740,267 @@ impl App {
                         .spacing([18.0, 4.0])
                         .show(ui, |ui| {
                             for (k, v) in rows {
-                                ui.label(
-                                    egui::RichText::new(k)
-                                        .monospace()
-                                        .color(Color::ACCENT.to_egui()),
-                                );
-                                ui.label(v);
+                                ui.label(egui::RichText::new(k).monospace().color(accent));
+                                ui.label(tr!(v));
                                 ui.end_row();
                             }
                         });
                 });
         }
 
+        if self.show_appearance {
+            // A window, not a menu entry: egui closes menus when the color
+            // picker popup takes the click, which made the picker unusable.
+            let mut open = self.show_appearance;
+            egui::Window::new(tr!("Appearance"))
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .default_width(380.0)
+                .min_width(340.0)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("Interface language"));
+                        let mut chosen = self.settings.language;
+                        egui::ComboBox::from_id_source("language_combo")
+                            .selected_text(chosen.native_shaped())
+                            .show_ui(ui, |ui| {
+                                for language in Language::ALL {
+                                    ui.selectable_value(
+                                        &mut chosen,
+                                        language,
+                                        language.native_shaped(),
+                                    );
+                                }
+                            });
+                        if chosen != self.settings.language {
+                            self.set_language(chosen);
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(tr!(
+                        "Accent color for the waveform, seek bar, volume and menus."
+                    ));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .color_edit_button_srgba_unmultiplied(&mut self.settings.waveform_color)
+                            .on_hover_text(tr!("Click to pick a color"))
+                            .changed()
+                        {
+                            // A fixed pick turns the animated mode back off.
+                            self.settings.rgb_cycle = false;
+                            self.settings.save();
+                        }
+                        if ui.button(tr!("Reset")).clicked() {
+                            self.settings.waveform_color =
+                                crate::utils::settings::Settings::default().waveform_color;
+                            self.settings.save();
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(tr!("Neon"));
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, rgb) in NEON_COLORS {
+                            let color = egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let (rect, response) = ui
+                                .allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                            ui.painter()
+                                .rect_filled(rect, egui::Rounding::same(4.0), color);
+                            if !self.settings.rgb_cycle && self.settings.waveform_color == rgb {
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    egui::Rounding::same(4.0),
+                                    egui::Stroke::new(1.5_f32, egui::Color32::WHITE),
+                                );
+                            }
+                            if response.clicked() {
+                                self.settings.waveform_color = rgb;
+                                self.settings.rgb_cycle = false;
+                                self.settings.save();
+                            }
+                            response.on_hover_text(tr!(name));
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if ui
+                        .checkbox(&mut self.settings.rgb_cycle, tr!("RGB lighting (animated)"))
+                        .on_hover_text(tr!(
+                            "Sweep the accent hue through the spectrum like RGB RAM"
+                        ))
+                        .changed()
+                    {
+                        self.settings.save();
+                    }
+                    if self.settings.rgb_cycle {
+                        let speed = ui.add(
+                            egui::Slider::new(&mut self.settings.rgb_speed, 0.02..=1.0)
+                                .text(tr!("Speed"))
+                                .suffix(tr!(" /s")),
+                        );
+                        if speed.drag_stopped() || (speed.changed() && !speed.dragged()) {
+                            self.settings.save();
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(tr!("Theme"));
+                    ui.label(
+                        egui::RichText::new(tr!(
+                            "Each skin recolors the chrome, the text and the video \
+                             trim, and reshapes every control.",
+                        ))
+                        .small()
+                        .color(theme::muted()),
+                    );
+                    ui.add_space(2.0);
+                    let accent = self.accent();
+                    let gap = ui.spacing().item_spacing.x;
+                    let card_width = (ui.available_width() - gap) * 0.5;
+                    // Twelve cards would make the fixed window taller than some
+                    // screens; only the grid scrolls, the rest stays put.
+                    egui::ScrollArea::vertical()
+                        .max_height(270.0)
+                        .show(ui, |ui| {
+                            for row in Theme::ALL.chunks(2) {
+                                ui.horizontal(|ui| {
+                                    for &candidate in row {
+                                        let selected = self.settings.theme == candidate;
+                                        if theme_card(ui, candidate, accent, selected, card_width) {
+                                            self.settings.theme = candidate;
+                                            self.settings.save();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                });
+            self.show_appearance = open;
+        }
+
+        if self.show_history {
+            let mut open = self.show_history;
+            let mut play: Option<PathBuf> = None;
+            let mut forget: Option<usize> = None;
+            let mut clear = false;
+            egui::Window::new(tr!("Watch history…"))
+                .open(&mut open)
+                .default_width(380.0)
+                .show(ctx, |ui| {
+                    if self.settings.playback_history.is_empty() {
+                        ui.weak("No file has been watched yet.");
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for (index, entry) in self.settings.playback_history.iter().enumerate()
+                            {
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .small_button("▶")
+                                        .on_hover_text(tr!("Open this file"))
+                                        .clicked()
+                                    {
+                                        play = Some(entry.path.clone());
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.label(crate::utils::text::for_ui(&source_name(
+                                            &entry.path,
+                                        )));
+                                        let folder = entry
+                                            .path
+                                            .parent()
+                                            .map(|parent| parent.display().to_string())
+                                            .unwrap_or_default();
+                                        ui.weak(format!(
+                                            "{folder}  ·  {}  ·  {:.2}x",
+                                            format_time(entry.position),
+                                            entry.speed
+                                        ));
+                                    });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button(tr!("Remove")).clicked() {
+                                                forget = Some(index);
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.separator();
+                            }
+                        });
+                    if !self.settings.playback_history.is_empty() {
+                        ui.horizontal(|ui| {
+                            if ui.button(tr!("Clear all")).clicked() {
+                                clear = true;
+                            }
+                            ui.weak(crate::utils::i18n::fill(
+                                "{} file(s) remembered",
+                                &[&self.settings.playback_history.len().to_string()],
+                            ));
+                        });
+                    }
+                });
+            if let Some(index) = forget {
+                self.settings.playback_history.remove(index);
+                self.settings.save();
+            }
+            if clear {
+                self.settings.playback_history.clear();
+                self.settings.save();
+            }
+            if let Some(path) = play {
+                self.show_history = false;
+                self.open_path(path);
+            } else {
+                self.show_history = open && self.show_history;
+            }
+        }
+        if self.show_jump {
+            let mut open = self.show_jump;
+            egui::Window::new(tr!("Go to time…"))
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label(tr!("Position (mm:ss or hh:mm:ss)"));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.jump_text)
+                            .desired_width(150.0)
+                            .hint_text("1:23"),
+                    );
+                    if self.jump_focus {
+                        response.request_focus();
+                        self.jump_focus = false;
+                    }
+                    let entered =
+                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        if ui.button(tr!("Go")).clicked() || entered {
+                            self.jump_to_typed_time();
+                        }
+                        if ui.button(tr!("Cancel")).clicked() {
+                            self.show_jump = false;
+                        }
+                    });
+                });
+            self.show_jump = open && self.show_jump;
+        }
         if self.show_about {
-            egui::Window::new("About")
+            egui::Window::new(tr!("About"))
                 .open(&mut self.show_about)
                 .show(ctx, |ui| {
                     ui.heading("MH3 Video Player");
-                    ui.label("A Rust video player: winit + wgpu + egui + ffmpeg-next + cpal");
+                    ui.label(tr!(
+                        "A Rust video player: winit + wgpu + egui + ffmpeg-next + cpal"
+                    ));
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new(
-                            "Hardware-accelerated UI, FFmpeg decoding, \
-                             audio clock driven A/V sync.",
-                        )
-                        .color(Color::MUTED.to_egui()),
+                        egui::RichText::new(tr!(
+                            "Hardware-accelerated UI, FFmpeg decoding, audio clock driven A/V sync."
+                        ))
+                        .color(theme::muted()),
                     );
                 });
         }
@@ -3126,17 +4009,17 @@ impl App {
             let mut open = self.show_open_url;
             let mut do_open = false;
             let mut do_cancel = false;
-            egui::Window::new("Open URL")
+            egui::Window::new(tr!("Open URL..."))
                 .open(&mut open)
                 .default_width(420.0)
                 .show(ctx, |ui| {
-                    ui.label("Media URL:");
+                    ui.label(tr!("Media URL:"));
                     ui.text_edit_singleline(&mut self.open_url_text);
                     ui.horizontal(|ui| {
-                        if ui.button("Open").clicked() {
+                        if ui.button(tr!("Open")).clicked() {
                             do_open = true;
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button(tr!("Cancel")).clicked() {
                             do_cancel = true;
                         }
                     });
@@ -3157,22 +4040,22 @@ impl App {
             let mut clear = false;
             let mut seek_to: Option<std::time::Duration> = None;
             let marks = self.bookmarks.clone();
-            egui::Window::new("Bookmarks")
+            egui::Window::new(tr!("Bookmarks"))
                 .open(&mut open)
                 .show(ctx, |ui| {
-                    if ui.button("Add bookmark (current position)").clicked() {
+                    if ui.button(tr!("Add bookmark (current position)")).clicked() {
                         add = true;
                     }
                     ui.separator();
                     if marks.is_empty() {
-                        ui.label("No bookmarks for this file.");
+                        ui.label(tr!("No bookmarks for this file."));
                     } else {
                         for b in &marks {
                             if ui.button(format_time(*b)).clicked() {
                                 seek_to = Some(*b);
                             }
                         }
-                        if ui.button("Clear bookmarks for this file").clicked() {
+                        if ui.button(tr!("Clear bookmarks for this file")).clicked() {
                             clear = true;
                         }
                     }
@@ -3190,7 +4073,7 @@ impl App {
         }
 
         if self.show_media_info {
-            egui::Window::new("Media information")
+            egui::Window::new(tr!("Media information"))
                 .open(&mut self.show_media_info)
                 .default_width(420.0)
                 .show(ctx, |ui| {
@@ -3200,29 +4083,32 @@ impl App {
                             .striped(true)
                             .show(ui, |ui| {
                                 let rows = vec![
-                                    ("Path", info.path.clone()),
-                                    ("Resolution", format!("{}x{}", info.width, info.height)),
-                                    ("Duration", format_time(info.duration)),
-                                    ("FPS", format!("{:.3}", info.frame_rate)),
+                                    (tr!("Path"), info.path.clone()),
+                                    (tr!("Resolution"), format!("{}x{}", info.width, info.height)),
+                                    (tr!("Duration"), format_time(info.duration)),
+                                    (tr!("FPS"), format!("{:.3}", info.frame_rate)),
                                     (
-                                        "Frame rate limit",
+                                        tr!("Frame rate limit"),
                                         match self.settings.fps_limit {
-                                            0 => "Unlimited".to_string(),
+                                            0 => tr!("Unlimited"),
                                             limit => format!("{limit} fps"),
                                         },
                                     ),
-                                    ("Video codec", info.video_codec.clone()),
+                                    (tr!("Video codec"), info.video_codec.clone()),
                                     (
-                                        "Audio codec",
+                                        tr!("Audio codec"),
                                         if info.audio_codec.is_empty() {
                                             "-".into()
                                         } else {
                                             info.audio_codec
                                         },
                                     ),
-                                    ("Audio tracks", info.audio_tracks.len().to_string()),
-                                    ("Subtitle tracks", info.subtitle_tracks.len().to_string()),
-                                    ("Chapters", info.chapters.len().to_string()),
+                                    (tr!("Audio tracks"), info.audio_tracks.len().to_string()),
+                                    (
+                                        tr!("Subtitle tracks"),
+                                        info.subtitle_tracks.len().to_string(),
+                                    ),
+                                    (tr!("Chapters"), info.chapters.len().to_string()),
                                 ];
                                 for (k, v) in rows {
                                     ui.label(k);
@@ -3231,7 +4117,7 @@ impl App {
                                 }
                             });
                     } else {
-                        ui.label("No file open.");
+                        ui.label(tr!("No file open."));
                     }
                 });
         }
@@ -3421,6 +4307,73 @@ fn volume_label(muted: bool, volume: f32) -> String {
     }
 }
 
+/// The accent stored settings imply before the UI can animate it.
+fn accent_of(settings: &crate::utils::settings::Settings) -> egui::Color32 {
+    let [r, g, b, a] = settings.waveform_color;
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+/// A clickable preview of one skin: its own palette, corner shape and a sliver
+/// of accent-filled seek bar, drawn without borrowing the active theme.
+fn theme_card(
+    ui: &mut egui::Ui,
+    idea: Theme,
+    accent: egui::Color32,
+    selected: bool,
+    width: f32,
+) -> bool {
+    let palette = idea.palette();
+    let shape = idea.shape();
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 52.0), egui::Sense::click());
+    let painter = ui.painter();
+    let rounding = egui::Rounding::same(shape.frame_radius.min(10.0));
+    painter.rect_filled(rect, rounding, palette.panel);
+    let outline = if selected {
+        egui::Stroke::new(2.0_f32, accent)
+    } else if response.hovered() {
+        egui::Stroke::new(1.0_f32, accent)
+    } else {
+        egui::Stroke::new(1.0_f32, palette.border)
+    };
+    painter.rect_stroke(rect, rounding, outline);
+
+    let inner = rect.shrink(7.0);
+    let button = egui::Rounding::same(shape.radius.min(inner.height() * 0.5));
+    // Menu strip.
+    let menu = egui::Rect::from_min_size(inner.min, egui::vec2(inner.width(), 9.0));
+    painter.rect_filled(menu, button, palette.elevated);
+    painter.circle_filled(menu.left_center() + egui::vec2(7.0, 0.0), 2.5, accent);
+    // Seek track with the played part in accent.
+    let track = egui::Rect::from_min_size(
+        inner.min + egui::vec2(0.0, 15.0),
+        egui::vec2(inner.width(), 3.0),
+    );
+    painter.rect_filled(track, 1.5, palette.elevated);
+    let played = egui::Rect::from_min_size(track.min, egui::vec2(track.width() * 0.45, 3.0));
+    painter.rect_filled(played, 1.5, accent);
+    painter.text(
+        egui::pos2(inner.left(), inner.bottom()),
+        egui::Align2::LEFT_BOTTOM,
+        idea.label(),
+        egui::FontId::proportional(11.0),
+        palette.text,
+    );
+    painter.text(
+        egui::pos2(inner.right(), inner.bottom()),
+        egui::Align2::RIGHT_BOTTOM,
+        if selected { "ON" } else { "" },
+        egui::FontId::proportional(9.0),
+        palette.muted,
+    );
+    response.clicked()
+}
+
+/// The bottom control bar stays on screen in a window and only fades out in
+/// fullscreen, where the picture gets the whole display.
+fn bar_visible(fullscreen: bool, controls_active: bool) -> bool {
+    !fullscreen || controls_active
+}
+
 fn controls_visible(
     ctx: &egui::Context,
     playing: bool,
@@ -3433,6 +4386,7 @@ fn controls_visible(
         || control_interacting
         || ctx.dragged_id().is_some()
         || ctx.drag_stopped_id().is_some()
+        || ctx.memory(|m| m.any_popup_open())
         || ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO)
 }
 
@@ -3546,6 +4500,8 @@ impl Drop for App {
         self.settings.playlist_panel = self.show_playlist;
         self.settings.deinterlace = self.deinterlace;
         self.settings.normalize_audio = self.normalize_audio;
+        self.settings.equalizer = self.equalizer;
+        self.settings.night_mode = self.night_mode;
         self.settings.shuffle = self.shuffle;
         self.settings.repeat_all = self.repeat_all;
         self.settings.save();
@@ -3658,9 +4614,27 @@ fn adjust_frame_rgba(data: &mut [u8], brightness: f32, contrast: f32, saturation
     }
 }
 
+/// Volume after the mouse wheel turns one notch: 5% of full scale per line,
+/// kept inside the range the player accepts.
+fn volume_after_wheel(volume: f32, delta: f64) -> f32 {
+    (volume + delta as f32 * 0.05).clamp(0.0, 3.0)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{adjust_frame_rgba, controls_visible, ControlAction, ControlBar, ControlState};
+    use super::{
+        adjust_frame_rgba, controls_visible, volume_after_wheel, ControlAction, ControlBar,
+        ControlState,
+    };
+
+    #[test]
+    fn the_wheel_steps_the_volume_and_stops_at_the_ends() {
+        assert!((volume_after_wheel(0.5, 1.0) - 0.55).abs() < 1e-6);
+        assert!((volume_after_wheel(0.5, -1.0) - 0.45).abs() < 1e-6);
+        assert_eq!(volume_after_wheel(0.02, -1.0), 0.0);
+        assert_eq!(volume_after_wheel(2.99, 1.0), 3.0);
+        assert!((volume_after_wheel(0.5, 3.0 / 50.0) - 0.503).abs() < 1e-6);
+    }
 
     #[test]
     fn picture_adjustments_preserve_alpha_and_gamma_endpoints() {
@@ -3680,6 +4654,33 @@ mod tests {
         assert_eq!(pixels[0], pixels[1]);
         assert_eq!(pixels[1], pixels[2]);
         assert_eq!(pixels[3], 127);
+    }
+
+    #[test]
+    fn theme_gallery_renders_every_skin_in_one_frame() {
+        let ctx = egui::Context::default();
+        let mut cards = 0;
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                for row in super::Theme::ALL.chunks(2) {
+                    ui.horizontal(|ui| {
+                        for &candidate in row {
+                            super::theme_card(ui, candidate, egui::Color32::WHITE, false, 150.0);
+                            cards += 1;
+                        }
+                    });
+                }
+            });
+        });
+        assert_eq!(cards, super::Theme::ALL.len());
+    }
+
+    #[test]
+    fn the_bar_only_hides_in_fullscreen() {
+        assert!(super::bar_visible(false, false));
+        assert!(super::bar_visible(false, true));
+        assert!(super::bar_visible(true, true));
+        assert!(!super::bar_visible(true, false));
     }
 
     fn run_control_frame(
@@ -3735,6 +4736,8 @@ mod tests {
             file_name: None,
             audio: true,
             audio_waveform: [0.0; crate::player::audio::WAVE_BINS],
+            waveform_color: egui::Color32::from_rgb(88, 152, 255),
+            theme: crate::utils::theme::Theme::default(),
             ab_loop: None,
         };
         run_control_frame(&ctx, 0.0, Vec::new(), &mut controls_until, &mut bar, &state);

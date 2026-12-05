@@ -25,6 +25,7 @@ use ffmpeg_next::{Packet, Rational};
 
 use crate::player::convert::{pack_rgba, Converter};
 use crate::player::hw::{self, HardwareDevice};
+use crate::utils::settings::Equalizer;
 
 /// Preferred output device sample rate.
 pub const AUDIO_RATE: u32 = 48_000;
@@ -138,6 +139,10 @@ pub struct Media {
     speed: f32,
     /// Even out loud and quiet passages through the filter graph.
     normalize: bool,
+    /// Tone preset for the audio filter graph.
+    equalizer: Equalizer,
+    /// Night compressor for quiet dialogue.
+    night_mode: bool,
 }
 
 /// How many decoded frames we may take out of a decoder in one go while trying
@@ -171,6 +176,10 @@ struct VideoStream {
     hardware_confirmed: bool,
     /// Blend interlaced lines in the converted picture.
     deinterlace: bool,
+    /// After a seek every picture before the target is thrown away by the
+    /// engine. Skipping its download and colour conversion keeps the jump
+    /// short, because one GOP can hold dozens of frames.
+    discard_before: Option<Duration>,
     #[cfg(test)]
     timings: VideoTimings,
 }
@@ -209,6 +218,9 @@ struct AudioStream {
     /// The tempo graph also contains the loudness normalizer, which buffers a
     /// short window and does not pass timestamps through.
     normalize: bool,
+    /// Tone preset and night compressor living in the same graph.
+    equalizer: Equalizer,
+    night: bool,
     /// `send_eof` is delivered to the decoder exactly once.
     decoder_eof: bool,
     codec: String,
@@ -285,6 +297,7 @@ impl Media {
                         _hardware: device,
                         hardware_confirmed: false,
                         deinterlace: false,
+                        discard_before: None,
                         #[cfg(test)]
                         timings: VideoTimings::default(),
                     }),
@@ -300,7 +313,7 @@ impl Media {
         let audio_track = 0usize;
         let audio = match audio_output {
             Some((rate, channels)) => {
-                build_audio_stream(&input, audio_track, rate, channels, 1.0, false)?
+                build_audio_stream(&input, audio_track, rate, channels, 1.0, AudioFx::default())?
             }
             None => None,
         };
@@ -364,6 +377,8 @@ impl Media {
                 held_audio: None,
                 speed: 1.0,
                 normalize: false,
+                equalizer: Equalizer::Flat,
+                night_mode: false,
             },
             info,
         ))
@@ -376,8 +391,16 @@ impl Media {
         let drain_filter = !self.audio_suppressed && self.audio_discard_before.is_none();
         if let Some(audio) = self.audio.as_mut() {
             if (self.speed - speed).abs() > 0.001 {
-                let tempo =
-                    build_tempo_filter(&audio.decoder, speed, audio.time_base, self.normalize)?;
+                let tempo = build_tempo_filter(
+                    &audio.decoder,
+                    speed,
+                    audio.time_base,
+                    AudioFx {
+                        normalize: self.normalize,
+                        equalizer: self.equalizer,
+                        night: self.night_mode,
+                    },
+                )?;
                 if drain_filter {
                     lookahead = flush_tempo_filter(audio);
                 }
@@ -405,12 +428,46 @@ impl Media {
             return Ok(());
         }
         self.normalize = on;
+        self.rebuild_audio_graph()
+    }
+
+    /// Pick a tone preset; the audio graph is rebuilt around it.
+    pub fn set_equalizer(&mut self, equalizer: Equalizer) -> Result<()> {
+        if self.equalizer == equalizer {
+            return Ok(());
+        }
+        self.equalizer = equalizer;
+        self.rebuild_audio_graph()
+    }
+
+    /// Compress the dynamic range so quiet dialogue stays audible.
+    pub fn set_night_mode(&mut self, on: bool) -> Result<()> {
+        if self.night_mode == on {
+            return Ok(());
+        }
+        self.night_mode = on;
+        self.rebuild_audio_graph()
+    }
+
+    /// Rebuild the filter graph around the current speed, normalizer, tone and
+    /// compressor, keeping the audio the old graph had already buffered.
+    fn rebuild_audio_graph(&mut self) -> Result<()> {
         let mut lookahead = Vec::new();
         let drain_filter = !self.audio_suppressed && self.audio_discard_before.is_none();
         if let Some(audio) = self.audio.as_mut() {
-            audio.normalize = on;
-            let tempo =
-                build_tempo_filter(&audio.decoder, self.speed, audio.time_base, self.normalize)?;
+            audio.normalize = self.normalize;
+            audio.equalizer = self.equalizer;
+            audio.night = self.night_mode;
+            let tempo = build_tempo_filter(
+                &audio.decoder,
+                self.speed,
+                audio.time_base,
+                AudioFx {
+                    normalize: audio.normalize,
+                    equalizer: audio.equalizer,
+                    night: audio.night,
+                },
+            )?;
             if drain_filter {
                 lookahead = flush_tempo_filter(audio);
             }
@@ -437,7 +494,11 @@ impl Media {
             rate,
             channels,
             self.speed,
-            self.normalize,
+            AudioFx {
+                normalize: self.normalize,
+                equalizer: self.equalizer,
+                night: self.night_mode,
+            },
         )?;
         self.ready_audio.clear();
         self.held_audio = None;
@@ -506,6 +567,9 @@ impl Media {
         self.flush();
         self.eof = false;
         self.audio_discard_before = Some(target);
+        if let Some(v) = self.video.as_mut() {
+            v.discard_before = Some(target);
+        }
         target
     }
 
@@ -519,10 +583,25 @@ impl Media {
             // SAFETY: this resampler is exclusively owned by the decode thread.
             // swr_convert_frame reinitializes it on the next conversion.
             unsafe { swr_close(a.resampler.as_mut_ptr()) };
-            a.tempo = if (self.speed - 1.0).abs() > 0.001 || self.normalize {
-                build_tempo_filter(&a.decoder, self.speed, a.time_base, self.normalize)
-                    .ok()
-                    .flatten()
+            a.equalizer = self.equalizer;
+            a.night = self.night_mode;
+            a.tempo = if (self.speed - 1.0).abs() > 0.001
+                || self.normalize
+                || self.equalizer != Equalizer::Flat
+                || self.night_mode
+            {
+                build_tempo_filter(
+                    &a.decoder,
+                    self.speed,
+                    a.time_base,
+                    AudioFx {
+                        normalize: self.normalize,
+                        equalizer: self.equalizer,
+                        night: self.night_mode,
+                    },
+                )
+                .ok()
+                .flatten()
             } else {
                 None
             };
@@ -833,29 +912,57 @@ fn atempo_filter_chain(speed: f32) -> String {
 }
 
 /// Dynamic loudness leveling plus pitch-preserving speed changes. The
-/// normalizer goes first so the rate change works on an already even signal.
-fn audio_filter_chain(speed: f32, normalize: bool) -> String {
-    let mut chain = String::new();
-    if normalize {
-        chain.push_str("dynaudnorm=f=50:g=3");
+/// normalizer goes first so the rate change works on an already even signal;
+/// the tone preset and the night compressor sit between them.
+fn audio_filter_chain(speed: f32, fx: AudioFx) -> String {
+    let mut filters: Vec<String> = Vec::new();
+    let tone = equalizer_filters(fx.equalizer);
+    if !tone.is_empty() {
+        filters.push(tone.to_owned());
+    }
+    if fx.normalize {
+        filters.push("dynaudnorm=f=50:g=3".to_owned());
+    }
+    if fx.night {
+        filters
+            .push("acompressor=threshold=-24dB:ratio=4:attack=10:release=250:makeup=6".to_owned());
     }
     let tempo = atempo_filter_chain(speed);
     if !tempo.is_empty() {
-        if !chain.is_empty() {
-            chain.push(',');
-        }
-        chain.push_str(&tempo);
+        filters.push(tempo);
     }
-    chain
+    filters.join(",")
+}
+
+/// Audio treatment applied inside the decoder's filter graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct AudioFx {
+    normalize: bool,
+    equalizer: Equalizer,
+    night: bool,
+}
+
+/// FFmpeg filters for a tone preset; `Flat` adds nothing.
+fn equalizer_filters(preset: Equalizer) -> &'static str {
+    match preset {
+        Equalizer::Flat => "",
+        // A low shelf lifts the punch without muddying the mids.
+        Equalizer::Bass => "bass=g=7:f=110:w=0.7",
+        // Remove the rumble below speech and lift the presence band.
+        Equalizer::Vocal => "highpass=f=90,equalizer=f=2400:t=q:w=1.1:g=5",
+        // Air above the consonant band.
+        Equalizer::Treble => "treble=g=6:f=6000:w=0.7",
+    }
 }
 
 fn build_tempo_filter(
     decoder: &AudioDecoder,
     speed: f32,
     time_base: Rational,
-    normalize: bool,
+    fx: AudioFx,
 ) -> Result<Option<FilterGraph>> {
-    if (speed - 1.0).abs() <= 0.001 && !normalize {
+    if (speed - 1.0).abs() <= 0.001 && !fx.normalize && fx.equalizer == Equalizer::Flat && !fx.night
+    {
         return Ok(None);
     }
     let layout = {
@@ -872,19 +979,19 @@ fn build_tempo_filter(
         decoder.rate(),
         time_base,
         speed,
-        normalize,
+        fx,
     )?;
     Ok(Some(graph))
 }
 
-/// Build an `abuffer -> [dynaudnorm,] atempo… -> abuffersink` graph.
+/// Build an `abuffer -> [tone,] [dynaudnorm,] [acompressor,] atempo… -> abuffersink` graph.
 fn build_tempo_graph(
     format: Sample,
     layout: ChannelLayout,
     rate: u32,
     time_base: Rational,
     speed: f32,
-    normalize: bool,
+    fx: AudioFx,
 ) -> Result<FilterGraph> {
     let mut graph = FilterGraph::new();
     let args = format!(
@@ -899,7 +1006,7 @@ fn build_tempo_graph(
         filter::find("abuffersink").ok_or_else(|| anyhow!("FFmpeg abuffersink unavailable"))?;
     graph.add(&source, "in", &args)?;
     graph.add(&sink, "out", "")?;
-    let chain = audio_filter_chain(speed, normalize);
+    let chain = audio_filter_chain(speed, fx);
     // FFmpeg 8's buffersink option names changed and the setters in
     // ffmpeg-next 9 no longer take effect, so pin the output format with an
     // explicit conversion instead. Without this, `dynaudnorm` hands out f64
@@ -961,7 +1068,7 @@ fn build_audio_stream(
     device_rate: u32,
     device_channels: u16,
     speed: f32,
-    normalize: bool,
+    fx: AudioFx,
 ) -> Result<Option<AudioStream>> {
     let Some(stream) = audio_streams(input).nth(ordinal) else {
         return Ok(None);
@@ -998,7 +1105,7 @@ fn build_audio_stream(
     let codec = ffmpeg_next::codec::decoder::find(decoder.id())
         .map(|c| c.name().to_string())
         .unwrap_or_else(|| format!("{:?}", decoder.id()));
-    let tempo = build_tempo_filter(&decoder, speed, time_base, normalize)?;
+    let tempo = build_tempo_filter(&decoder, speed, time_base, fx)?;
     Ok(Some(AudioStream {
         index,
         decoder,
@@ -1006,7 +1113,9 @@ fn build_audio_stream(
         resampler,
         tempo,
         tempo_flushed: false,
-        normalize,
+        normalize: fx.normalize,
+        equalizer: fx.equalizer,
+        night: fx.night,
         decoder_eof: false,
         codec,
     }))
@@ -1204,6 +1313,13 @@ fn ts_to_duration(ts: i64, time_base: Rational) -> Duration {
 
 /// Pull one frame out of `v`'s decoder and convert it to tightly packed RGBA.
 /// `None` means the decoder has no frame ready (or the conversion failed).
+/// True when a decoded picture sits in the keyframe pre-roll of a seek that has
+/// not reached its target yet, so its pixels can be thrown away before the
+/// download and colour conversion run.
+fn is_preroll(discard_before: Option<Duration>, pts: Option<Duration>) -> bool {
+    matches!((discard_before, pts), (Some(discard), Some(pts)) if pts < discard)
+}
+
 fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     let mut raw = RawVideoFrame::empty();
     #[cfg(test)]
@@ -1218,11 +1334,28 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     }
 
     let pts = raw.timestamp().map(|ts| frame_pts(Some(ts), v.time_base));
+    let hardware = hw::is_hardware_surface(raw.format());
+    // Pictures between the seek's keyframe and its target are dropped by the
+    // engine anyway, so their colour conversion and RGBA copy would only make
+    // the jump feel longer. The GPU surface still has to be downloaded, or a
+    // hardware decoder runs out of pool surfaces and stalls.
+    if is_preroll(v.discard_before, pts) {
+        if let Some(pts) = pts {
+            if hardware {
+                hw::download(&raw, &mut v.downloaded)?;
+            }
+            return Some(DecodedVideo {
+                pts: Some(pts),
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            });
+        }
+    }
     // A hardware decoder hands back a GPU surface; the scaler below works on
     // system memory, so the picture is downloaded first.
     #[cfg(test)]
     let downloading = std::time::Instant::now();
-    let hardware = hw::is_hardware_surface(raw.format());
     if hardware {
         if !v.hardware_confirmed {
             v.hardware_confirmed = true;
@@ -1537,6 +1670,17 @@ mod tests {
     }
 
     #[test]
+    fn preroll_frames_are_recognised_before_the_seek_target() {
+        let target = Duration::from_secs(5);
+        assert!(is_preroll(Some(target), Some(Duration::from_secs(4))));
+        assert!(!is_preroll(Some(target), Some(target)));
+        assert!(!is_preroll(Some(target), Some(Duration::from_secs(6))));
+        // Without a target or a timestamp nothing may be skipped.
+        assert!(!is_preroll(None, Some(Duration::from_secs(4))));
+        assert!(!is_preroll(Some(target), None));
+    }
+
+    #[test]
     fn blend_deinterlace_averages_odd_rows_and_keeps_even_rows() {
         let (width, height) = (3u32, 4u32);
         let mut data = vec![0u8; (width * height * 4) as usize];
@@ -1560,11 +1704,66 @@ mod tests {
 
     #[test]
     fn audio_chain_places_the_normalizer_before_the_speed_change() {
-        assert_eq!(audio_filter_chain(1.0, false), "");
-        assert_eq!(audio_filter_chain(1.0, true), "dynaudnorm=f=50:g=3");
+        assert_eq!(audio_filter_chain(1.0, AudioFx::default()), "");
         assert_eq!(
-            audio_filter_chain(2.0, true),
+            audio_filter_chain(
+                1.0,
+                AudioFx {
+                    normalize: true,
+                    ..AudioFx::default()
+                }
+            ),
+            "dynaudnorm=f=50:g=3"
+        );
+        assert_eq!(
+            audio_filter_chain(
+                2.0,
+                AudioFx {
+                    normalize: true,
+                    ..AudioFx::default()
+                }
+            ),
             "dynaudnorm=f=50:g=3,atempo=2.00000"
+        );
+    }
+
+    #[test]
+    fn tone_preset_and_night_mode_add_their_own_filters() {
+        assert_eq!(
+            audio_filter_chain(
+                1.0,
+                AudioFx {
+                    equalizer: Equalizer::Bass,
+                    ..AudioFx::default()
+                }
+            ),
+            "bass=g=7:f=110:w=0.7"
+        );
+        assert_eq!(
+            audio_filter_chain(
+                1.0,
+                AudioFx {
+                    equalizer: Equalizer::Vocal,
+                    night: true,
+                    ..AudioFx::default()
+                }
+            ),
+            "highpass=f=90,equalizer=f=2400:t=q:w=1.1:g=5,\
+             acompressor=threshold=-24dB:ratio=4:attack=10:release=250:makeup=6"
+        );
+        // The tempo filter still comes last, after every tone stage.
+        assert_eq!(
+            audio_filter_chain(
+                1.5,
+                AudioFx {
+                    equalizer: Equalizer::Treble,
+                    night: true,
+                    ..AudioFx::default()
+                }
+            ),
+            "treble=g=6:f=6000:w=0.7,\
+             acompressor=threshold=-24dB:ratio=4:attack=10:release=250:makeup=6,\
+             atempo=1.50000"
         );
     }
 
@@ -1581,7 +1780,10 @@ mod tests {
             RATE,
             Rational(1, 1000),
             1.0,
-            true,
+            AudioFx {
+                normalize: true,
+                ..AudioFx::default()
+            },
         )?;
         let mut produced = 0usize;
         for block in 0..10 {
@@ -1621,7 +1823,10 @@ mod tests {
             RATE,
             Rational(1, 1000),
             1.0,
-            true,
+            AudioFx {
+                normalize: true,
+                ..AudioFx::default()
+            },
         )?;
         let mut produced = 0usize;
         let mut first_output_after = None;
@@ -1677,7 +1882,7 @@ mod tests {
                 RATE,
                 Rational(1, RATE as i32),
                 speed,
-                false,
+                AudioFx::default(),
             )?;
             let mut produced = 0usize;
             let drain = |graph: &mut FilterGraph, produced: &mut usize| loop {
@@ -1723,6 +1928,42 @@ mod tests {
             worst_loss <= 0.1,
             "atempo duration error too large (speed, missing samples): {deficits:?}"
         );
+        Ok(())
+    }
+
+    /// Measure how long a seek takes to reach its target: the demuxer lands
+    /// on an earlier keyframe, so every frame up to the target is decoded and
+    /// thrown away. `cargo test --release -- --ignored --nocapture seek_latency`
+    #[test]
+    #[ignore = "manual benchmark; set MH3_BENCH_FILE"]
+    fn seek_latency() -> Result<()> {
+        let file = std::env::var("MH3_BENCH_FILE")
+            .unwrap_or_else(|_| "test_media/bbb_h264_2160p_8s.mp4".to_string());
+        for hardware in [true, false] {
+            let (mut media, info) = Media::open(&file, None, hardware)?;
+            for target in [Duration::from_secs(2), Duration::from_secs(5)] {
+                let started = std::time::Instant::now();
+                media.seek(target);
+                let mut preroll = 0;
+                let mut landed = None;
+                while let Some(frame) = media.next_video_frame() {
+                    if frame.pts.unwrap_or_default() >= target {
+                        landed = Some(started.elapsed());
+                        break;
+                    }
+                    preroll += 1;
+                    assert!(preroll < 1000, "no frame at the target");
+                }
+                println!(
+                    "{:?} {}x{} seek {:?}: {preroll} preroll frames, landed in {:?}",
+                    info.video_codec,
+                    info.width,
+                    info.height,
+                    target,
+                    landed.expect("no frame reached the target")
+                );
+            }
+        }
         Ok(())
     }
 

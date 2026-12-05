@@ -37,6 +37,9 @@ pub struct Sync {
     frame_pts_us: AtomicU64,
     /// Audio delay in microseconds (positive = audio later relative to video).
     audio_delay_us: AtomicU64,
+    /// Media time is frozen while a seek decodes its way to the target, so the
+    /// clock cannot run ahead of the pictures and make them look late.
+    holding: AtomicBool,
     ended: AtomicBool,
 }
 
@@ -53,6 +56,7 @@ impl Sync {
             looping: AtomicBool::new(false),
             frame_pts_us: AtomicU64::new(u64::MAX),
             audio_delay_us: AtomicU64::new(0),
+            holding: AtomicBool::new(false),
             ended: AtomicBool::new(false),
         }
     }
@@ -100,6 +104,23 @@ impl Sync {
             });
     }
 
+    /// Freeze the media clock at `position` until a picture at that time is on
+    /// screen. Used for the moment after a seek, when the decoder is still
+    /// working through the keyframe's pre-roll.
+    pub fn hold_at(&self, position: Duration) {
+        self.reset_clock(position);
+        self.holding.store(true, Ordering::Release);
+    }
+
+    /// Let the media clock run again.
+    pub fn release_hold(&self) {
+        self.holding.store(false, Ordering::Release);
+    }
+
+    pub fn is_holding(&self) -> bool {
+        self.holding.load(Ordering::Acquire)
+    }
+
     pub fn set_audio_clock_driven(&self, enabled: bool) {
         if enabled {
             self.clock_ns.fetch_or(AUDIO_CLOCK, Ordering::AcqRel);
@@ -118,6 +139,11 @@ impl Sync {
 
     pub fn add_played_samples(&self, n: u64) {
         if n == 0 {
+            return;
+        }
+        // Samples consumed while the clock is held only count as activity.
+        if self.is_holding() {
+            self.played_samples.fetch_add(n, Ordering::Release);
             return;
         }
         let rate = self.sample_rate.load(Ordering::Relaxed).max(1) as u128;
@@ -173,7 +199,7 @@ impl Sync {
         let _ = self
             .clock_ns
             .try_update(Ordering::AcqRel, Ordering::Acquire, |clock| {
-                if clock & AUDIO_CLOCK != 0 {
+                if clock & AUDIO_CLOCK != 0 || self.is_holding() {
                     return None;
                 }
                 Some(clock.saturating_add(delta).min(CLOCK_TIME_MASK))

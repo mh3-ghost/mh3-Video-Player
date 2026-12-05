@@ -1,4 +1,4 @@
-# MH3 Video Player 0.1.1 (Windows x64)
+# MH3 Video Player 0.1.2 (Windows x64)
 
 A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpeg).
 
@@ -9,22 +9,38 @@ A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpe
 - Hardware decoding through D3D11VA, with a D3D12-first GPU backend and a
   software fallback; frame rate limit to save power.
 - Audio device selection, A/V sync driven by the samples actually played, and an
-  automatic fall-back to the wall clock when audio stalls.
+  automatic fall-back to the wall clock when audio stalls. Volume goes up to
+  200% with a soft limiter so boosted peaks never clip.
+- A seek resumes at the requested frame instantly: frames between the keyframe
+  and the target are decoded but no longer converted, so playback neither
+  stutters nor drifts.
 - Subtitles: external `.srt`/`.ass`/`.ssa`/`.vtt` next to the video and text
   tracks inside the file, with Arabic-script shaping, adjustable position and
   timing.
 - Playlist, chapters, A-B loop, sleep timer, frame stepping, frame capture (`P`)
   and thumbnails on the seek bar.
-- Per-file resume and bookmarks; volume, rate, audio output and subtitle choices
-  are remembered between runs.
+- Per-file resume, bookmarks and playback history; volume, rate, audio output
+  and subtitle choices are remembered between runs.
+- Twelve full interface themes (Midnight, Carbon, Daylight, Paper, Neon, Sunset,
+  Terminal, Amber, Ocean, Forest, Blush, Copper) that restyle buttons, menus,
+  the seek bar, the waveform and the Windows title bar. The accent colour is
+  adjustable, with a neon palette and an animated RGB lighting mode.
+- Interface languages: English, Persian, German and Spanish. Persian is shaped
+  and laid out right to left throughout the menus, with Persian numerals.
+- New top-level Video and Audio menus: fit, rotation/flip, picture adjustments,
+  frame rate limit, hardware decoding and frame export live under Video; mute,
+  track, output device, delay, tone and normalization under Audio.
+- Export any marked A-B range as an animated GIF from the Playback menu; the
+  export runs in the background with progress in the status bar.
+- The mouse wheel over the video changes the volume in 5% steps.
 
 ## Download and install
 
-`mh3-video-player-v0.1.1-windows-x64.zip` — unzip it anywhere and run
+`mh3-video-player-v0.1.2-windows-x64.zip` — unzip it anywhere and run
 `mh3-video-player.exe`. Windows 10 or 11, 64-bit. The FFmpeg DLLs and their
 license file are inside the zip.
 
-`mh3-video-player-0.1.1-windows-x64.msi` — installer for a single user: no
+`mh3-video-player-0.1.2-windows-x64.msi` — installer for a single user: no
 administrator rights, installs under your local app data, adds a Start menu
 shortcut, and uninstalls from Settings › Apps. The MSI is validated with the
 Windows Installer ICE checks when it is built.
@@ -34,7 +50,7 @@ then **Run anyway**.
 
 ---
 
-# پخش‌کننده ویدیو MH3 نسخه ۰.۱.۱ (ویندوز ۶۴ بیتی)
+# پخش‌کننده ویدیو MH3 نسخه ۰.۱.۲ (ویندوز ۶۴ بیتی)
 
 یک پخش‌کننده‌ی ویدیوی دسکتاپ برای ویندوز، نوشته‌شده با Rust (winit + wgpu + egui + FFmpeg).
 
@@ -45,21 +61,36 @@ then **Run anyway**.
 - رمزگشایی سخت‌افزاری با D3D11VA، با اولویت بک‌اند گرافیکی D3D12 و مسیر
   نرم‌افزاری به‌عنوان جایگزین؛ محدودکننده‌ی نرخ فریم برای صرفه‌جویی در مصرف.
 - انتخاب دستگاه خروجی صدا، همگام‌سازی صدا و تصویر بر اساس نمونه‌هایی که واقعاً
-  پخش می‌شوند و بازگشت خودکار به ساعت دیوار وقتی صدا متوقف می‌شود.
+  پخش می‌شوند و بازگشت خودکار به ساعت دیوار وقتی صدا متوقف می‌شود. صدا تا ۲۰۰٪
+  تقویت می‌شود و محدودکننده‌ی نرم از کلیپ‌شدن قله‌ها جلوگیری می‌کند.
+- جابه‌جایی (seek) دیگر لگ ندارد: فریم‌های بین کی‌فریم و مقصد رمزگشایی می‌شوند
+  ولی تبدیل نمی‌شوند، بنابراین پخش نه می‌گیرد و نه عقب می‌افتد.
 - زیرنویس: فایل‌های `.srt`/`.ass`/`.ssa`/`.vtt` کنار ویدیو و ترک‌های متنی داخل
   فایل، با شکل‌دهی صحیح حروف فارسی/عربی، جابه‌جایی جایگاه و تنظیم زمان.
 - لیست پخش، فصل‌ها، تکرار A-B، تایمر خواب، گام به گام فریم، عکس‌برداری از تصویر
   (`P`) و تصویر بندانگشتی روی نوار زمان.
-- ادامه‌ی پخش از محل توقف و نشانک‌ها برای هر فایل؛ صدا، سرعت، خروجی صدا و
-  زیرنویس انتخابی بین اجراها حفظ می‌شوند.
+- ادامه‌ی پخش از محل توقف، نشانک‌ها و تاریخچه‌ی پخش برای هر فایل؛ صدا، سرعت،
+  خروجی صدا و زیرنویس انتخابی بین اجراها حفظ می‌شوند.
+- دوازده تم کامل (Midnight، Carbon، Daylight، Paper، Neon، Sunset، Terminal،
+  Amber، Ocean، Forest، Blush و Copper) که دکمه‌ها، منوها، نوار زمان، موج صدا و
+  نوار عنوان ویندوز را عوض می‌کنند. رنگ اکسنت قابل انتخاب است، با پالت نئونی و
+  حالت نورپردازی RGB متحرک.
+- زبان‌های رابط: انگلیسی، فارسی، آلمانی و اسپانیایی. فارسی در همه‌ی منوها
+  راست‌چین و با حروف چسبیده و اعداد فارسی نمایش داده می‌شود.
+- منوهای سطح‌بالای Video و Audio: تناسب، چرخش/آینه، تنظیمات تصویر، محدودیت نرخ
+  فریم، رمزگشایی سخت‌افزاری و خروجی فریم زیر Video؛ بی‌صدا، ترک، دستگاه خروجی،
+  تأخیر، اکولایزر و نرمال‌سازی زیر Audio.
+- خروجی محدوده‌ی A-B به‌صورت GIF متحرک از منوی Playback؛ خروجی در پس‌زمینه با
+  نمایش پیشرفت در نوار وضعیت انجام می‌شود.
+- چرخ ماوس روی تصویر، صدا را در گام‌های ۵٪ کم و زیاد می‌کند.
 
 ## دانلود و نصب
 
-فایل `mh3-video-player-v0.1.1-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
+فایل `mh3-video-player-v0.1.2-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
 خارج کنید و `mh3-video-player.exe` را اجرا کنید. ویندوز ۱۰ یا ۱۱، نسخه ۶۴ بیتی.
 فایل‌های DLL مربوط به FFmpeg و فایل مجوز آن داخل zip هستند.
 
-فایل `mh3-video-player-0.1.1-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
+فایل `mh3-video-player-0.1.2-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
 مدیر نیاز ندارد، زیر پوشه‌ی داده‌های محلی نصب می‌شود، میان‌بر منوی Start می‌سازد و
 از Settings › Apps حذف می‌شود. هنگام ساخت، MSI با بررسی‌های ICE ویندوز اعتبارسنجی
 می‌شود.

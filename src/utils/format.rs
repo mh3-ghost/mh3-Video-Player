@@ -20,6 +20,27 @@ pub fn format_size(w: u32, h: u32) -> String {
     format!("{w} × {h}")
 }
 
+/// Parse a typed position: `83`, `1:23`, `0:01:23` or `0:01:23.5`.
+pub fn parse_time(text: &str) -> Option<Duration> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = text.split(':').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut seconds = 0.0_f64;
+    for (index, part) in parts.iter().enumerate() {
+        let value: f64 = part.trim().parse().ok()?;
+        if !value.is_finite() || value < 0.0 {
+            return None;
+        }
+        seconds += value * 60_f64.powi((parts.len() - 1 - index) as i32);
+    }
+    Some(Duration::from_secs_f64(seconds))
+}
+
 /// Human readable file size.
 pub fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -78,6 +99,21 @@ pub fn source_name(path: &std::path::Path) -> String {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn typed_times_parse_in_seconds_minutes_and_hours() {
+        assert_eq!(parse_time("90"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_time(" 1:23 "), Some(Duration::from_secs(83)));
+        assert_eq!(
+            parse_time("1:02:03"),
+            Some(Duration::from_secs(3600 + 120 + 3))
+        );
+        assert_eq!(parse_time("0:00:05.5"), Some(Duration::from_secs_f64(5.5)));
+        assert_eq!(parse_time("0"), Some(Duration::ZERO));
+        for bad in ["", "abc", "1:2:3:4", "-5", "1::2", "1:x"] {
+            assert_eq!(parse_time(bad), None, "{bad:?} must not parse");
+        }
+    }
 
     #[test]
     fn source_labels_handle_local_files_streams_and_url_suffixes() {

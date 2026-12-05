@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod clip;
 mod convert;
 pub mod decoder;
 pub mod engine;

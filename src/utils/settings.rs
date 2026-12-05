@@ -14,11 +14,14 @@ const MAX_BOOKMARKS_PER_FILE: usize = 256;
 /// How many playlist entries are restored between runs.
 const MAX_PLAYLIST: usize = 500;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackHistory {
     pub path: PathBuf,
     pub position: Duration,
     pub bookmarks: Vec<Duration>,
+    /// Playback rate and volume last used with this file.
+    pub speed: f32,
+    pub volume: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,6 +50,48 @@ impl VideoFit {
     }
 }
 
+/// Tone presets for the audio graph. `Flat` leaves the signal untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Equalizer {
+    #[default]
+    Flat,
+    Bass,
+    Vocal,
+    Treble,
+}
+
+impl Equalizer {
+    pub const ALL: [Self; 4] = [Self::Flat, Self::Bass, Self::Vocal, Self::Treble];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::Bass => "Bass boost",
+            Self::Vocal => "Vocal",
+            Self::Treble => "Treble",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "flat" | "off" => Some(Self::Flat),
+            "bass" => Some(Self::Bass),
+            "vocal" | "voice" => Some(Self::Vocal),
+            "treble" => Some(Self::Treble),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Bass => "bass",
+            Self::Vocal => "vocal",
+            Self::Treble => "treble",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub volume: f32,
@@ -68,6 +113,15 @@ pub struct Settings {
     pub subtitle_background: f32,
     /// Draw a dark outline around subtitle glyphs for contrast.
     pub subtitle_outline: bool,
+    /// Tint of the control-bar audio waveform, in RGBA order. The bars ramp
+    /// their own opacity towards the newest sample; this only sets the hue.
+    pub waveform_color: [u8; 4],
+    /// Animate the accent hue instead of keeping `waveform_color` (RGB mode).
+    pub rgb_cycle: bool,
+    /// Hue turns per second while `rgb_cycle` is on.
+    pub rgb_speed: f32,
+    /// Shape language of the buttons, menus and windows.
+    pub theme: crate::utils::theme::Theme,
     /// How the picture fits the window.
     pub video_fit: VideoFit,
     /// Keep the window above others.
@@ -113,10 +167,16 @@ pub struct Settings {
     pub deinterlace: bool,
     /// Even out quiet and loud passages with FFmpeg's loudness filter.
     pub normalize_audio: bool,
+    /// Tone preset applied before the speed change.
+    pub equalizer: Equalizer,
+    /// Compress the dynamic range so quiet dialogue stays audible.
+    pub night_mode: bool,
     /// Play the playlist in random order.
     pub shuffle: bool,
     /// Wrap around when the playlist ends.
     pub repeat_all: bool,
+    /// Interface language.
+    pub language: crate::utils::i18n::Language,
 }
 
 impl Default for Settings {
@@ -133,6 +193,10 @@ impl Default for Settings {
             subtitle_color: [255, 255, 255, 255],
             subtitle_background: 0.65,
             subtitle_outline: true,
+            waveform_color: [88, 152, 255, 255],
+            rgb_cycle: false,
+            rgb_speed: 0.12,
+            theme: crate::utils::theme::Theme::default(),
             video_fit: VideoFit::Fit,
             always_on_top: false,
             audio_delay_ms: 0,
@@ -158,8 +222,11 @@ impl Default for Settings {
             screenshot_dir: None,
             deinterlace: false,
             normalize_audio: false,
+            equalizer: Equalizer::Flat,
+            night_mode: false,
             shuffle: false,
             repeat_all: false,
+            language: crate::utils::i18n::Language::English,
         }
     }
 }
@@ -253,6 +320,18 @@ impl Settings {
                         parse_f32(value, settings.subtitle_background, 0.0, 1.0)
                 }
                 "subtitle_outline" => settings.subtitle_outline = value != "false",
+                "waveform_color" => {
+                    if let Some(color) = parse_color(value) {
+                        settings.waveform_color = color;
+                    }
+                }
+                "rgb_cycle" => settings.rgb_cycle = value != "false",
+                "rgb_speed" => settings.rgb_speed = parse_f32(value, settings.rgb_speed, 0.02, 1.0),
+                "theme" => {
+                    if let Some(theme) = crate::utils::theme::Theme::parse(value) {
+                        settings.theme = theme;
+                    }
+                }
                 "video_fit" => {
                     if let Some(fit) = VideoFit::parse(value) {
                         settings.video_fit = fit;
@@ -325,8 +404,19 @@ impl Settings {
                 }
                 "deinterlace" => settings.deinterlace = value.eq_ignore_ascii_case("true"),
                 "normalize_audio" => settings.normalize_audio = value.eq_ignore_ascii_case("true"),
+                "equalizer" => {
+                    if let Some(preset) = Equalizer::parse(value) {
+                        settings.equalizer = preset;
+                    }
+                }
+                "night_mode" => settings.night_mode = value.eq_ignore_ascii_case("true"),
                 "shuffle" => settings.shuffle = value.eq_ignore_ascii_case("true"),
                 "repeat_all" => settings.repeat_all = value.eq_ignore_ascii_case("true"),
+                "language" => {
+                    if let Some(language) = crate::utils::i18n::Language::parse(value) {
+                        settings.language = language;
+                    }
+                }
                 "history" => {
                     if let Some(history) = parse_history(value) {
                         settings
@@ -349,6 +439,8 @@ impl Settings {
                         path,
                         position: Duration::from_secs_f64(settings.resume_secs),
                         bookmarks: Vec::new(),
+                        speed: 1.0,
+                        volume: 1.0,
                     });
                 }
             }
@@ -371,6 +463,8 @@ impl Settings {
         path: &Path,
         position: Duration,
         bookmarks: &[Duration],
+        speed: f32,
+        volume: f32,
     ) {
         self.playback_history.retain(|entry| entry.path != path);
         self.playback_history.insert(
@@ -385,6 +479,8 @@ impl Settings {
                     marks.truncate(MAX_BOOKMARKS_PER_FILE);
                     marks
                 },
+                speed: speed.clamp(0.1, 4.0),
+                volume: volume.clamp(0.0, 3.0),
             },
         );
         self.playback_history.truncate(MAX_FILE_HISTORY);
@@ -452,6 +548,16 @@ impl Settings {
             self.subtitle_background
         ));
         out.push_str(&format!("subtitle_outline={}\n", self.subtitle_outline));
+        out.push_str(&format!(
+            "waveform_color=#{:02x}{:02x}{:02x}{:02x}\n",
+            self.waveform_color[0],
+            self.waveform_color[1],
+            self.waveform_color[2],
+            self.waveform_color[3]
+        ));
+        out.push_str(&format!("rgb_cycle={}\n", self.rgb_cycle));
+        out.push_str(&format!("rgb_speed={}\n", self.rgb_speed));
+        out.push_str(&format!("theme={}\n", self.theme.as_str()));
         out.push_str(&format!("video_fit={}\n", self.video_fit.as_str()));
         out.push_str(&format!("always_on_top={}\n", self.always_on_top));
         out.push_str(&format!("hardware_decoding={}\n", self.hardware_decoding));
@@ -490,8 +596,11 @@ impl Settings {
         }
         out.push_str(&format!("deinterlace={}\n", self.deinterlace));
         out.push_str(&format!("normalize_audio={}\n", self.normalize_audio));
+        out.push_str(&format!("equalizer={}\n", self.equalizer.as_str()));
+        out.push_str(&format!("night_mode={}\n", self.night_mode));
         out.push_str(&format!("shuffle={}\n", self.shuffle));
         out.push_str(&format!("repeat_all={}\n", self.repeat_all));
+        out.push_str(&format!("language={}\n", self.language.tag()));
         for history in &self.playback_history {
             out.push_str("history=");
             out.push_str(&encode_path(&history.path));
@@ -504,6 +613,7 @@ impl Settings {
                 }
                 out.push_str(&bookmark.as_millis().to_string());
             }
+            out.push_str(&format!("|{:.3}|{:.3}", history.speed, history.volume));
             out.push('\n');
         }
         out
@@ -552,6 +662,19 @@ fn parse_history(value: &str) -> Option<PlaybackHistory> {
         .collect();
     bookmarks.sort_unstable();
     bookmarks.dedup();
+    // Speed and volume were added later; older lines simply lack them.
+    let speed = parts
+        .next()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.1, 4.0);
+    let volume = parts
+        .next()
+        .and_then(|value| value.parse::<f32>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(1.0)
+        .clamp(0.0, 3.0);
     if parts.next().is_some() {
         return None;
     }
@@ -559,6 +682,8 @@ fn parse_history(value: &str) -> Option<PlaybackHistory> {
         path,
         position,
         bookmarks,
+        speed,
+        volume,
     })
 }
 
@@ -608,8 +733,13 @@ mod tests {
             subtitle_color: [240, 220, 20, 190],
             subtitle_background: 0.25,
             subtitle_outline: false,
+            waveform_color: [10, 20, 30, 128],
+            rgb_cycle: true,
+            rgb_speed: 0.5,
+            theme: crate::utils::theme::Theme::Neon,
             gamma: 1.7,
             fps_limit: 60,
+            language: crate::utils::i18n::Language::Persian,
             ..Settings::default()
         };
         let loaded = Settings::parse(&settings.serialize());
@@ -617,11 +747,43 @@ mod tests {
         assert_eq!(loaded.subtitle_color, settings.subtitle_color);
         assert_eq!(loaded.subtitle_background, settings.subtitle_background);
         assert_eq!(loaded.subtitle_outline, settings.subtitle_outline);
+        assert_eq!(loaded.waveform_color, settings.waveform_color);
+        assert_eq!(loaded.rgb_cycle, settings.rgb_cycle);
+        assert_eq!(loaded.rgb_speed, settings.rgb_speed);
+        assert_eq!(loaded.theme, settings.theme);
+        assert_eq!(
+            Settings::parse("theme=terminal\n").theme,
+            crate::utils::theme::Theme::Terminal
+        );
+        assert_eq!(
+            Settings::parse("theme=bogus\n").theme,
+            crate::utils::theme::Theme::default()
+        );
         assert_eq!(loaded.gamma, settings.gamma);
         assert_eq!(loaded.fps_limit, 60);
+        assert_eq!(loaded.language, crate::utils::i18n::Language::Persian);
+        assert_eq!(
+            Settings::parse("language=de\n").language,
+            crate::utils::i18n::Language::German
+        );
+        assert_eq!(
+            Settings::parse("language=bogus\n").language,
+            crate::utils::i18n::Language::English
+        );
+        assert!(!Settings::parse("rgb_cycle=false\n").rgb_cycle);
+        assert_eq!(Settings::parse("rgb_speed=9\n").rgb_speed, 1.0);
+        assert_eq!(Settings::parse("rgb_speed=0\n").rgb_speed, 0.02);
 
         assert_eq!(Settings::parse("fps_limit=1000\n").fps_limit, 360);
         assert_eq!(Settings::parse("fps_limit=nope\n").fps_limit, 0);
+        assert_eq!(
+            Settings::parse("waveform_color=#ff8800\n").waveform_color,
+            [255, 136, 0, 255]
+        );
+        assert_eq!(
+            Settings::parse("waveform_color=nope\n").waveform_color,
+            Settings::default().waveform_color
+        );
 
         for color in ["#aبcdefg", "#12345", "#nothex", "#fffffffff"] {
             let corrupt = Settings::parse(&format!("subtitle_color={color}\ngamma=NaN\n"));
@@ -742,8 +904,10 @@ mod tests {
             &first,
             Duration::from_millis(42_125),
             &[Duration::from_millis(8_250), Duration::from_secs(35)],
+            1.25,
+            0.8,
         );
-        settings.set_playback_history(&second, Duration::from_secs(9), &[]);
+        settings.set_playback_history(&second, Duration::from_secs(9), &[], 1.0, 1.0);
 
         let loaded = Settings::parse(&settings.serialize());
         assert_eq!(
@@ -764,10 +928,12 @@ mod tests {
             path: first.clone(),
             position: Duration::from_secs(12),
             bookmarks: vec![Duration::from_secs(3)],
+            speed: 1.5,
+            volume: 1.2,
         };
         let mut settings = Settings::default();
         settings.playback_history.push(first_history.clone());
-        settings.set_playback_history(&second, Duration::from_secs(35), &[]);
+        settings.set_playback_history(&second, Duration::from_secs(35), &[], 1.0, 1.0);
 
         let legacy = Settings::parse("resume_path=C:\\Videos\\old.mkv\nresume_secs=44.25\n");
         let old = PathBuf::from(r"C:\Videos\old.mkv");

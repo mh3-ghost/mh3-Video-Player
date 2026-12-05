@@ -14,6 +14,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::player::audio::{AudioBuffer, AudioOutput};
 use crate::player::decoder::{read_subtitle_window, Media, MediaInfo, SubtitleEvent};
 use crate::player::sync::{SharedSync, Sync};
+use crate::utils::settings::Equalizer;
 
 /// A decoded picture handed from the decode thread to the renderer.
 pub struct Frame {
@@ -46,6 +47,10 @@ pub enum Command {
     SetDeinterlace(bool),
     /// Even out quiet and loud passages with FFmpeg's normalizer.
     SetNormalize(bool),
+    /// Tone preset for the audio filter graph.
+    SetEqualizer(Equalizer),
+    /// Compress the dynamic range so quiet dialogue stays audible.
+    SetNightMode(bool),
     /// Wake the event loop whenever a new picture is queued, so the window can
     /// repaint once per frame instead of polling at twice the frame rate.
     SetWaker(EventLoopProxy<()>),
@@ -90,6 +95,8 @@ pub struct Player {
     deinterlace: bool,
     /// Apply the loudness filter in the audio graph.
     normalize: bool,
+    equalizer: Equalizer,
+    night_mode: bool,
     /// Prefer D3D11VA for the next file; the decoder falls back to software.
     hardware_decoding: bool,
     /// Event-loop wake-up handed to each decode thread.
@@ -144,6 +151,8 @@ impl Player {
             fps_limit: 0,
             deinterlace: false,
             normalize: false,
+            equalizer: Equalizer::Flat,
+            night_mode: false,
             hardware_decoding: true,
             waker: None,
             playlist: Vec::new(),
@@ -187,6 +196,11 @@ impl Player {
 
     pub fn volume(&self) -> f32 {
         self.volume
+    }
+
+    /// Last rate handed to `set_speed`, so per-file state can be restored.
+    pub fn playback_speed(&self) -> f32 {
+        self.speed_setting
     }
 
     pub fn set_volume(&mut self, v: f32) {
@@ -315,6 +329,8 @@ impl Player {
         self.send(Command::SetFpsLimit(self.fps_limit));
         self.send(Command::SetDeinterlace(self.deinterlace));
         self.send(Command::SetNormalize(self.normalize));
+        self.send(Command::SetEqualizer(self.equalizer));
+        self.send(Command::SetNightMode(self.night_mode));
         if let Some(waker) = self.waker.clone() {
             self.send(Command::SetWaker(waker));
         }
@@ -470,6 +486,18 @@ impl Player {
     pub fn set_normalize(&mut self, on: bool) {
         self.normalize = on;
         self.send(Command::SetNormalize(on));
+    }
+
+    /// Pick a tone preset; the decode thread rebuilds its audio graph.
+    pub fn set_equalizer(&mut self, equalizer: Equalizer) {
+        self.equalizer = equalizer;
+        self.send(Command::SetEqualizer(equalizer));
+    }
+
+    /// Compress the dynamic range so quiet dialogue stays audible.
+    pub fn set_night_mode(&mut self, on: bool) {
+        self.night_mode = on;
+        self.send(Command::SetNightMode(on));
     }
 
     /// Let the decode thread wake the event loop when a picture is ready, so
@@ -648,6 +676,12 @@ fn decode_loop(
     // away. A keyframe seek lands *before* the target, so without this the
     // picture would race forward through the pre-roll GOP until it catches up.
     let mut hide_before: Option<Duration> = None;
+    // After a seek the sound card used to start at the target while the video
+    // was still decoding the keyframe pre-roll, so the media clock ran ahead
+    // and every arriving picture looked late: the video stuttered and crawled
+    // for a moment. While this holds the target the device stays paused, so
+    // picture and sound start together once the first new frame is ready.
+    let mut resync: Option<(Duration, Instant)> = None;
     let mut audio_eof = !media.has_audio();
     let has_video = media.has_video();
     let mut video_eof = !has_video;
@@ -706,7 +740,9 @@ fn decode_loop(
                     media.set_audio_suppressed(false);
                     sync.set_playing(true);
                     if let Some(a) = audio.as_ref() {
-                        a.set_paused(false);
+                        // A seek that has not landed yet keeps the sound card
+                        // paused until its first picture is ready.
+                        a.set_paused(resync.is_some());
                     }
                     wall_anchor = Instant::now();
                 }
@@ -737,6 +773,8 @@ fn decode_loop(
                     let _ = media.seek(Duration::ZERO);
                     pending_video = None;
                     hide_before = None;
+                    resync = None;
+                    sync.release_hold();
                     ended.store(false, Ordering::Relaxed);
                     sync.set_ended(false);
                     audio_eof = !media.has_audio();
@@ -751,12 +789,19 @@ fn decode_loop(
                     media.set_audio_suppressed(!playing);
                     pending_video = None;
                     hide_before = Some(target);
+                    resync = (has_video && playing).then_some((target, Instant::now()));
                     if let Some(a) = audio.as_ref() {
                         a.clear();
                         a.set_eof(false);
-                        a.set_paused(!playing);
+                        // Hold the clock at the target until the picture arrives.
+                        a.set_paused(resync.is_some() || !playing);
                     }
                     sync.reset_clock(target);
+                    // A video seek freezes the clock so the pre-roll cannot make
+                    // the first new picture look late.
+                    if resync.is_some() {
+                        sync.hold_at(target);
+                    }
                     sync.set_ended(false);
                     ended.store(false, Ordering::Relaxed);
                     audio_eof = !media.has_audio();
@@ -778,12 +823,18 @@ fn decode_loop(
                     media.set_audio_suppressed(!playing);
                     pending_video = None;
                     hide_before = Some(target);
+                    resync = (has_video && playing).then_some((target, Instant::now()));
                     if let Some(a) = audio.as_ref() {
                         a.clear();
                         a.set_eof(false);
-                        a.set_paused(!playing);
+                        a.set_paused(resync.is_some() || !playing);
                     }
                     sync.reset_clock(target);
+                    // A video seek freezes the clock so the pre-roll cannot make
+                    // the first new picture look late.
+                    if resync.is_some() {
+                        sync.hold_at(target);
+                    }
                     sync.set_ended(false);
                     ended.store(false, Ordering::Relaxed);
                     audio_eof = !media.has_audio();
@@ -954,6 +1005,16 @@ fn decode_loop(
                         crate::utils::logger::warn(&format!("audio normalizer: {error}"));
                     }
                 }
+                Ok(Command::SetEqualizer(preset)) => {
+                    if let Err(error) = media.set_equalizer(preset) {
+                        crate::utils::logger::warn(&format!("audio equalizer: {error}"));
+                    }
+                }
+                Ok(Command::SetNightMode(on)) => {
+                    if let Err(error) = media.set_night_mode(on) {
+                        crate::utils::logger::warn(&format!("audio night mode: {error}"));
+                    }
+                }
                 Ok(Command::SetWaker(proxy)) => waker = Some(proxy),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -1019,6 +1080,9 @@ fn decode_loop(
                     }
                     if let Some(frame) = pending_video.take() {
                         hide_before = None;
+                        // Nothing is playing, so a pending resync has nothing to
+                        // wait for; drop it instead of leaving audio paused.
+                        resync = None;
                         // Picture and clock must agree: the frame shown can be
                         // up to one GOP past the requested target.
                         let pts = frame.pts;
@@ -1159,6 +1223,21 @@ fn decode_loop(
                     continue;
                 }
                 hide_before = None;
+                // The first post-seek picture is ready: let the sound card run
+                // and the media clock with it, so both start at the target.
+                if resync.take().is_some() && playing {
+                    if let Some(a) = audio.as_ref() {
+                        a.set_paused(false);
+                    }
+                }
+                // The clock may run again now that the target is on screen.
+                sync.release_hold();
+            }
+            // The decoder hands back an empty picture for the pre-roll it did
+            // not convert; it carries only a timestamp.
+            if frame.data.is_empty() {
+                pending_video = None;
+                continue;
             }
             let due = pts <= pos + Duration::from_millis(8);
             if due {
@@ -1193,6 +1272,19 @@ fn decode_loop(
         }
 
         // End of file is detected at the top of the loop, on the next pass.
+        // A seek whose target never arrives (into the last GOP, a broken
+        // timestamp) must not leave the sound card paused forever.
+        if let Some((_, started_at)) = resync {
+            if started_at.elapsed() > Duration::from_secs(2) {
+                resync = None;
+                sync.release_hold();
+                if playing {
+                    if let Some(a) = audio.as_ref() {
+                        a.set_paused(false);
+                    }
+                }
+            }
+        }
         let _ = wall_anchor;
     }
 }
@@ -1273,6 +1365,62 @@ mod tests {
         Ok(())
     }
 
+    /// A seek must not leave the clock or the sound card behind: open a real
+    /// file, play, jump to a target, then check the clock reaches it quickly
+    /// and keeps moving afterwards.
+    /// `cargo test --release -- --ignored --nocapture seek_resumes`
+    #[test]
+    #[ignore = "manual: opens a real file and the sound card"]
+    fn seek_resumes_the_clock_and_audio() -> Result<()> {
+        let file =
+            std::env::var("MH3_SEEK_FILE").unwrap_or_else(|_| "test_media/sample.mkv".to_string());
+        let mut player = Player::new();
+        player.open(PathBuf::from(&file))?;
+        std::thread::sleep(Duration::from_millis(600));
+
+        let target = Duration::from_millis(1_000);
+        // Let playback settle, then jump and watch the published picture, not
+        // just the clock: the clock is reset the instant the seek arrives.
+        while player.sync().position() < Duration::from_millis(300) {
+            player.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        player.sync().set_frame_pts(None);
+        let started = Instant::now();
+        player.seek(target);
+        let mut landed = None;
+        while started.elapsed() < Duration::from_secs(2) {
+            player.poll();
+            if player.sync().frame_pts().is_some_and(|pts| pts >= target) {
+                landed = Some(started.elapsed());
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let landed = landed.expect("no picture at the seek target was published");
+        let after_landing = player.sync().position();
+        let resume_started = Instant::now();
+        while resume_started.elapsed() < Duration::from_millis(500) {
+            player.poll();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let advanced = player.sync().position() - after_landing;
+        player.stop();
+        println!(
+            "seek {:?} landed in {:?}, then advanced {:?} in 500 ms",
+            target, landed, advanced
+        );
+        assert!(
+            landed < Duration::from_millis(800),
+            "seek took {landed:?} to land"
+        );
+        assert!(
+            advanced > Duration::from_millis(250),
+            "playback stalled after the seek: only {advanced:?} in 500 ms"
+        );
+        Ok(())
+    }
+
     fn test_player(audio_clock_driven: bool, now: Instant) -> Player {
         let (commands, _) = mpsc::channel();
         let sync = Arc::new(Sync::new(48_000));
@@ -1298,6 +1446,8 @@ mod tests {
             fps_limit: 0,
             deinterlace: false,
             normalize: false,
+            equalizer: Equalizer::Flat,
+            night_mode: false,
             hardware_decoding: true,
             waker: None,
             playlist: Vec::new(),

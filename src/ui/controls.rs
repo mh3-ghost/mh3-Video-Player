@@ -4,8 +4,8 @@ use egui::{Align, Color32, Layout, Response, RichText, Sense, Ui, Vec2};
 
 use crate::player::audio::WAVE_BINS;
 use crate::player::preview::FramePreview;
-use crate::utils::color::Color;
 use crate::utils::format::format_time;
+use crate::utils::theme;
 use std::path::PathBuf;
 
 /// Glyphs used in place of an icon font (keeps the build dependency-free).
@@ -28,39 +28,69 @@ pub fn icon_button(ui: &mut Ui, glyph: &str, size: f32, tooltip: &str) -> Respon
     let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
 
     if response.hovered() {
-        ui.painter()
-            .rect_filled(rect, egui::Rounding::same(6.0), Color::ELEVATED.to_egui());
+        let radius = ui
+            .style()
+            .visuals
+            .widgets
+            .inactive
+            .rounding
+            .nw
+            .min(rect.height() * 0.5);
+        ui.painter().rect_filled(
+            rect,
+            egui::Rounding::same(radius),
+            ui.style().visuals.widgets.hovered.bg_fill,
+        );
     }
 
     let color = if response.hovered() {
-        Color::WHITE
+        theme::text()
     } else {
-        Color::MUTED
+        theme::muted()
     };
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         glyph,
         egui::FontId::proportional(size),
-        color.to_egui(),
+        color,
     );
 
     response.on_hover_text(tooltip)
 }
 
-/// The primary play/pause button, drawn as a filled circle.
-pub fn play_button(ui: &mut Ui, playing: bool, size: f32) -> Response {
+/// The primary play/pause button: a circle in the round themes, a sharp square
+/// in the squared-off ones, always filled with `accent`.
+pub fn play_button(
+    ui: &mut Ui,
+    playing: bool,
+    size: f32,
+    accent: Color32,
+    theme: crate::utils::theme::Theme,
+) -> Response {
     let button_size = Vec2::splat(size * 2.6);
     let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
     let center = rect.center();
     let radius = button_size.x * 0.5;
+    let corner = theme.shape().primary_radius.min(radius);
 
     let fill = if response.hovered() {
-        Color::ACCENT.to_egui()
+        accent
     } else {
-        Color::ACCENT_DIM.to_egui()
+        // Same hue, dimmed, so the resting button still reads as the accent.
+        Color32::from_rgba_unmultiplied(
+            (accent.r() as u16 * 3 / 5) as u8,
+            (accent.g() as u16 * 3 / 5) as u8,
+            (accent.b() as u16 * 3 / 5) as u8,
+            accent.a(),
+        )
     };
-    ui.painter().circle_filled(center, radius, fill);
+    if corner >= radius {
+        ui.painter().circle_filled(center, radius, fill);
+    } else {
+        ui.painter()
+            .rect_filled(rect, egui::Rounding::same(corner), fill);
+    }
 
     let glyph = if playing { icons::PAUSE } else { icons::PLAY };
     ui.painter().text(
@@ -68,13 +98,13 @@ pub fn play_button(ui: &mut Ui, playing: bool, size: f32) -> Response {
         egui::Align2::CENTER_CENTER,
         glyph,
         egui::FontId::proportional(size),
-        Color::WHITE.to_egui(),
+        theme::on_accent(),
     );
 
     response.on_hover_text(if playing {
-        "Pause (Space)"
+        crate::tr!("Pause (Space)")
     } else {
-        "Play (Space)"
+        crate::tr!("Play (Space)")
     })
 }
 
@@ -103,6 +133,10 @@ pub struct ControlState<'a> {
     pub audio: bool,
     /// Recent output peaks, oldest first, for the waveform widget.
     pub audio_waveform: [f32; WAVE_BINS],
+    /// Tint of the waveform bars.
+    pub waveform_color: Color32,
+    /// Shape language the hand-painted widgets follow.
+    pub theme: crate::utils::theme::Theme,
     /// A-B loop window to shade on the timeline, when set.
     pub ab_loop: Option<(std::time::Duration, std::time::Duration)>,
 }
@@ -114,17 +148,23 @@ const WAVE_BARS: usize = 20;
 /// of two history bins, the rightmost bar is the newest and the opacity ramps
 /// up towards it. Bars jump to a new peak at once and fall back slowly, so the
 /// shape stays readable between paint calls. Silence leaves just the centre
-/// line.
+/// line. `color` tints the bars; only its hue is used, the alpha ramp stays.
 fn audio_waveform(
     ui: &mut Ui,
     levels: &[f32; WAVE_BINS],
     audio: bool,
+    color: Color32,
     display: &mut [f32; WAVE_BARS],
 ) -> Response {
     const BARS: usize = WAVE_BARS;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(104.0, 26.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, egui::Rounding::same(5.0), Color::ELEVATED.to_egui());
+    let shape_radius = ui.style().visuals.widgets.inactive.rounding.nw;
+    painter.rect_filled(
+        rect,
+        egui::Rounding::same(shape_radius.min(rect.height() * 0.5)),
+        theme::elevated(),
+    );
 
     let inner = rect.shrink2(Vec2::new(4.0, 4.0));
     let center_y = inner.center().y;
@@ -171,13 +211,16 @@ fn audio_waveform(
             let half = (max_half * shown).max(0.75);
             let x = inner.min.x + bar as f32 * (bar_width + gap);
             let alpha = (90.0 + 165.0 * bar as f32 / (BARS - 1) as f32) as u8;
+            // The ramp sets the shape; the picked tint only colors it, and its
+            // own alpha scales the ramp so a translucent choice stays visible.
+            let alpha = (alpha as u16 * color.a() as u16 / 255) as u8;
             painter.rect_filled(
                 egui::Rect::from_min_max(
                     egui::pos2(x, center_y - half),
                     egui::pos2(x + bar_width, center_y + half),
                 ),
                 egui::Rounding::same(bar_width * 0.5),
-                egui::Color32::from_rgba_unmultiplied(88, 152, 255, alpha),
+                egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha),
             );
         }
     } else {
@@ -185,9 +228,9 @@ fn audio_waveform(
     }
 
     response.on_hover_text(if audio {
-        "Audio output waveform"
+        crate::tr!("Audio output waveform")
     } else {
-        "This file has no audio track"
+        crate::tr!("This file has no audio track")
     })
 }
 
@@ -268,6 +311,8 @@ impl ControlBar {
 
     pub fn show(&mut self, ui: &mut Ui, state: &ControlState<'_>) -> Vec<ControlAction> {
         let mut actions = Vec::new();
+        // The picked waveform color doubles as the control-bar accent.
+        let accent = state.waveform_color;
 
         let duration_s: f32 = state.duration.as_secs_f32().max(0.001);
         let position_s = state.position.as_secs_f32().min(duration_s);
@@ -278,7 +323,16 @@ impl ControlBar {
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, height.max(16.0)), Sense::click_and_drag());
         let bar = egui::Rect::from_center_size(rect.center(), Vec2::new(width, height));
-        let rounding = egui::Rounding::same(height * 0.5);
+        // The theme decides how square or round the timeline reads.
+        let rounding = egui::Rounding::same(
+            ui.style()
+                .visuals
+                .widgets
+                .inactive
+                .rounding
+                .nw
+                .min(height * 0.5),
+        );
 
         // While the pointer is held down the bar follows the pointer: the
         // decoder is not touched until the drag is released.
@@ -297,7 +351,7 @@ impl ControlBar {
         };
 
         let painter = ui.painter();
-        painter.rect_filled(bar, rounding, Color::ELEVATED.to_egui());
+        painter.rect_filled(bar, rounding, theme::elevated());
         // A-B loop window: shade the repeated segment and mark its bounds, so
         // the user can see what the loop covers at a glance.
         if let Some((a, b)) = state.ab_loop {
@@ -311,7 +365,7 @@ impl ControlBar {
                 painter.rect_filled(
                     seg,
                     egui::Rounding::same(0.0),
-                    egui::Color32::from_rgba_unmultiplied(88, 152, 255, 70),
+                    egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 70),
                 );
                 // Tick marks at A and B.
                 for x in [x0, x1] {
@@ -320,7 +374,7 @@ impl ControlBar {
                             egui::pos2(x, bar.min.y - 2.0),
                             egui::pos2(x, bar.max.y + 2.0),
                         ],
-                        egui::Stroke::new(1.5_f32, Color::ACCENT.to_egui()),
+                        egui::Stroke::new(1.5_f32, accent),
                     );
                 }
             }
@@ -328,7 +382,7 @@ impl ControlBar {
         painter.rect_filled(
             egui::Rect::from_min_size(bar.min, Vec2::new(width * current, height)),
             rounding,
-            Color::ACCENT.to_egui(),
+            accent,
         );
 
         self.hover_fraction = None;
@@ -338,7 +392,7 @@ impl ControlBar {
             painter.circle_filled(
                 egui::pos2(bar.min.x + width * frac, bar.center().y),
                 height * 0.9,
-                Color::WHITE.to_egui(),
+                theme::text(),
             );
         }
 
@@ -397,13 +451,13 @@ impl ControlBar {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(format_time(shown))
-                    .color(Color::WHITE.to_egui())
+                    .color(theme::text())
                     .monospace(),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(
                     RichText::new(format_time(state.duration))
-                        .color(Color::MUTED.to_egui())
+                        .color(theme::muted())
                         .monospace(),
                 );
             });
@@ -411,21 +465,21 @@ impl ControlBar {
 
         // ---- transport ----
         ui.horizontal(|ui| {
-            if icon_button(ui, icons::BACK10, 14.0, "Back 10s (←)").clicked() {
+            if icon_button(ui, icons::BACK10, 14.0, &crate::tr!("Back 10s (←)")).clicked() {
                 actions.push(ControlAction::SeekRelative(-10.0));
             }
-            if icon_button(ui, icons::BACK5, 15.0, "Back 5s").clicked() {
+            if icon_button(ui, icons::BACK5, 15.0, &crate::tr!("Back 5s")).clicked() {
                 actions.push(ControlAction::SeekRelative(-5.0));
             }
 
-            if play_button(ui, state.playing, 13.0).clicked() {
+            if play_button(ui, state.playing, 13.0, accent, state.theme).clicked() {
                 actions.push(ControlAction::Toggle);
             }
 
-            if icon_button(ui, icons::FWD5, 15.0, "Forward 5s").clicked() {
+            if icon_button(ui, icons::FWD5, 15.0, &crate::tr!("Forward 5s")).clicked() {
                 actions.push(ControlAction::SeekRelative(5.0));
             }
-            if icon_button(ui, icons::FWD10, 14.0, "Forward 10s (→)").clicked() {
+            if icon_button(ui, icons::FWD10, 14.0, &crate::tr!("Forward 10s (→)")).clicked() {
                 actions.push(ControlAction::SeekRelative(10.0));
             }
 
@@ -436,7 +490,7 @@ impl ControlBar {
             } else {
                 icons::VOLUME
             };
-            if icon_button(ui, vol_glyph, 13.0, "Mute (M)").clicked() {
+            if icon_button(ui, vol_glyph, 13.0, &crate::tr!("Mute (M)")).clicked() {
                 actions.push(ControlAction::ToggleMute);
             }
             let mut volume = state.volume;
@@ -450,17 +504,20 @@ impl ControlBar {
                 actions.push(ControlAction::Volume(volume));
             }
             if !state.audio {
-                vol.on_hover_text("This file has no audio track");
+                vol.on_hover_text(crate::tr!("This file has no audio track"));
             }
             audio_waveform(
                 ui,
                 &state.audio_waveform,
                 state.audio,
+                state.waveform_color,
                 &mut self.wave_display,
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, icons::FULLSCREEN, 13.0, "Fullscreen (F11)").clicked() {
+                if icon_button(ui, icons::FULLSCREEN, 13.0, &crate::tr!("Fullscreen (F11)"))
+                    .clicked()
+                {
                     actions.push(ControlAction::Fullscreen);
                 }
 
@@ -468,9 +525,9 @@ impl ControlBar {
                 let glyph = RichText::new(icons::LOOP)
                     .size(17.0)
                     .color(if state.looping {
-                        Color::ACCENT.to_egui()
+                        accent
                     } else {
-                        Color::MUTED.to_egui()
+                        theme::muted()
                     });
                 if ui
                     .add(
@@ -479,9 +536,9 @@ impl ControlBar {
                             .min_size(Vec2::splat(20.0)),
                     )
                     .on_hover_text(if state.looping {
-                        "Looping (L)"
+                        crate::tr!("Looping (L)")
                     } else {
-                        "Loop (L)"
+                        crate::tr!("Loop (L)")
                     })
                     .clicked()
                 {
@@ -508,7 +565,7 @@ impl ControlBar {
                     });
 
                 if let Some(name) = state.file_name {
-                    ui.label(RichText::new(name).color(Color::MUTED.to_egui()).small());
+                    ui.label(RichText::new(name).color(theme::muted()).small());
                 }
             });
         });
@@ -523,17 +580,64 @@ impl Default for ControlBar {
     }
 }
 
+/// Whether the pointer rests on a floating egui area — a window, a menu, a
+/// tooltip — which scrolls and reads the wheel itself.
+///
+/// `Context::is_pointer_over_area` cannot answer this: it also counts the drawn
+/// background, so it reports the video as an area, and no wheel ever reaches the
+/// volume.
+pub fn pointer_over_floating(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.pointer.hover_pos())
+        .and_then(|pos| ctx.layer_id_at(pos))
+        .is_some_and(|layer| layer.order != egui::Order::Background)
+}
+
+/// Menu buttons whose entries follow the interface direction.
+///
+/// `egui` opens every menu with `Layout::top_down_justified(Align::LEFT)`, which
+/// pins each entry's text to the left edge. In a right-to-left language the same
+/// entries are laid out with `Align::Max`, so the text sits at the right edge of
+/// the same full-width item: the entries keep their order, width and position,
+/// and only the text inside moves.
+///
+/// The alignment is skipped while egui is measuring the popup. That pass asks the
+/// contents for their smallest size, and a right-aligned entry reports the whole
+/// available width as used, which is what made every Persian menu as wide as the
+/// window.
+pub trait RtlMenu {
+    fn rtl_menu<R>(
+        &mut self,
+        title: impl Into<egui::WidgetText>,
+        add_contents: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>>;
+}
+
+impl RtlMenu for Ui {
+    fn rtl_menu<R>(
+        &mut self,
+        title: impl Into<egui::WidgetText>,
+        add_contents: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
+        self.menu_button(title, |ui| {
+            if crate::utils::i18n::rtl() && !ui.is_sizing_pass() {
+                ui.with_layout(Layout::top_down_justified(Align::Max), |ui| {
+                    add_contents(ui)
+                })
+                .inner
+            } else {
+                add_contents(ui)
+            }
+        })
+    }
+}
+
 /// A centered message with an optional hint line.
 pub fn empty_state(ui: &mut Ui, title: &str, subtitle: &str) {
     ui.vertical_centered(|ui| {
         ui.add_space(ui.available_height() * 0.32);
-        ui.label(
-            RichText::new(title)
-                .size(20.0)
-                .color(Color::WHITE.to_egui()),
-        );
+        ui.label(RichText::new(title).size(20.0).color(theme::text()));
         ui.add_space(6.0);
-        ui.label(RichText::new(subtitle).color(Color::MUTED.to_egui()));
+        ui.label(RichText::new(subtitle).color(theme::muted()));
     });
 }
 
@@ -591,7 +695,11 @@ pub fn subtitle_overlay(
         style.color[3],
     );
     let galley = painter.layout(
-        crate::utils::text::for_display(text),
+        if crate::utils::text::is_shaped(text) {
+            text.to_string()
+        } else {
+            crate::utils::text::for_display(text)
+        },
         font,
         color,
         video.width() * 0.86,
@@ -681,7 +789,13 @@ mod tests {
         levels[WAVE_BINS - 1] = 0.9;
 
         egui::__run_test_ui(|ui| {
-            audio_waveform(ui, &levels, true, &mut display);
+            audio_waveform(
+                ui,
+                &levels,
+                true,
+                Color32::from_rgb(88, 152, 255),
+                &mut display,
+            );
         });
 
         let loudest = display.iter().copied().fold(0.0_f32, f32::max);
@@ -693,14 +807,166 @@ mod tests {
 
         let before = display[WAVE_BARS - 1];
         egui::__run_test_ui(|ui| {
-            audio_waveform(ui, &[0.0; WAVE_BINS], true, &mut display);
+            audio_waveform(ui, &[0.0; WAVE_BINS], true, Color32::WHITE, &mut display);
         });
         assert!(display[WAVE_BARS - 1] < before);
         assert!(display[WAVE_BARS - 1] > 0.0, "bars fall back slowly");
 
         egui::__run_test_ui(|ui| {
-            audio_waveform(ui, &levels, false, &mut display);
+            audio_waveform(ui, &levels, false, Color32::WHITE, &mut display);
         });
         assert_eq!(display, [0.0; WAVE_BARS]);
+    }
+
+    /// A menu entry is a full-width button, so aligning the text must move the
+    /// text to the other edge and leave the button exactly as wide as before.
+    #[test]
+    fn menu_entry_text_moves_to_the_right_edge_and_keeps_its_size() {
+        fn text_of(align: Align) -> (f32, f32) {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 200.0),
+                )),
+                ..Default::default()
+            };
+            let mut found = None;
+            for _ in 0..2 {
+                let output = ctx.run(input.clone(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.with_layout(Layout::top_down_justified(align), |ui| {
+                            let _ = ui.button("abc");
+                        });
+                    });
+                });
+                if let Some(pos) = output.shapes.iter().find_map(|canvas| match &canvas.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == "abc" => {
+                        Some((text.pos.x, text.galley.size().x))
+                    }
+                    _ => None,
+                }) {
+                    found = Some(pos);
+                }
+            }
+            found.expect("the button label is drawn")
+        }
+
+        let (left_x, left_w) = text_of(Align::Min);
+        let (right_x, right_w) = text_of(Align::Max);
+
+        assert!(left_x < 40.0, "left-to-right menu text starts at the left");
+        assert!(
+            right_x + right_w > 360.0,
+            "right-to-left menu text ends at the right"
+        );
+        assert!(
+            (left_w - right_w).abs() < 0.5,
+            "the label keeps its size: {left_w} vs {right_w}"
+        );
+        assert!(
+            right_x > left_x + 200.0,
+            "the text moves across the item: {left_x} -> {right_x}"
+        );
+    }
+
+    /// The popup of a menu is an `Area` that egui sizes from the contents, so a
+    /// right-aligned entry must not report the whole window as used width.
+    #[test]
+    fn an_rtl_menu_popup_stays_content_sized() {
+        fn popup(always_align: bool) -> (f32, Option<f32>) {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut rect = egui::Rect::NOTHING;
+            let mut text_end = None;
+            for _ in 0..4 {
+                let output = ctx.run(input.clone(), |ctx| {
+                    let area = egui::Area::new(egui::Id::new("test-menu"))
+                        .fixed_pos(egui::pos2(20.0, 20.0))
+                        .show(ctx, |ui| {
+                            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                                let add = |ui: &mut Ui| {
+                                    let _ = ui.button("Alpha entry");
+                                    let _ = ui.button("B");
+                                };
+                                if always_align || !ui.is_sizing_pass() {
+                                    ui.with_layout(Layout::top_down_justified(Align::Max), add);
+                                } else {
+                                    add(ui);
+                                }
+                            });
+                        });
+                    rect = area.response.rect;
+                });
+                text_end = output.shapes.iter().find_map(|canvas| match &canvas.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == "Alpha entry" => {
+                        Some(text.pos.x + text.galley.size().x)
+                    }
+                    _ => None,
+                });
+            }
+            (rect.width(), text_end)
+        }
+
+        let (fixed, text_end) = popup(false);
+        let (broken, _) = popup(true);
+        assert!(
+            broken > 400.0,
+            "without the sizing-pass check the popup stretches: {broken}"
+        );
+        assert!(fixed < 200.0, "the popup stays content sized: {fixed}");
+        let text_end = text_end.expect("the entry is drawn");
+        assert!(
+            (text_end - 20.0 - fixed).abs() < 16.0,
+            "the entry ends at the popup edge: {text_end} vs {}",
+            20.0 + fixed
+        );
+    }
+
+    #[test]
+    fn only_floating_areas_own_the_wheel() {
+        fn order_at(window: bool) -> Option<egui::Order> {
+            let ctx = egui::Context::default();
+            let pos = egui::pos2(400.0, 300.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let mut order = None;
+            for _ in 0..3 {
+                let _ = ctx.run(input.clone(), |ctx| {
+                    egui::TopBottomPanel::bottom("bar").show(ctx, |ui| {
+                        let _ = ui.label("bottom");
+                    });
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let _ = ui.label("video");
+                    });
+                    if window {
+                        egui::Window::new("dialog")
+                            .fixed_pos(egui::pos2(360.0, 260.0))
+                            .show(ctx, |ui| {
+                                let _ = ui.label("dialog");
+                            });
+                    }
+                });
+                order = ctx.layer_id_at(pos).map(|layer| layer.order);
+            }
+            order
+        }
+
+        // `Context::is_pointer_over_area` counts the drawn background, so it is
+        // true over the video as well; the wheel has to look at the layer order.
+        assert_eq!(order_at(false), Some(egui::Order::Background));
+        assert_ne!(order_at(true), Some(egui::Order::Background));
     }
 }
