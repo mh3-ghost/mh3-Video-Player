@@ -56,10 +56,22 @@ try {
 }
 
 $executable = Join-Path $releaseDirectory 'mh3-video-player.exe'
-$releaseDlls = @(Get-ChildItem -LiteralPath $releaseDirectory -Filter '*.dll' -File)
 if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
     throw "Release executable is missing: $executable"
 }
+
+# The FFmpeg DLLs link against the C++ runtime, which a fresh Windows may lack.
+foreach ($runtimeDll in @('vcruntime140.dll', 'vcruntime140_1.dll')) {
+    $staged = Join-Path $releaseDirectory $runtimeDll
+    if (Test-Path -LiteralPath $staged -PathType Leaf) { continue }
+    $systemCopy = Join-Path $env:SystemRoot ('System32\' + $runtimeDll)
+    if (-not (Test-Path -LiteralPath $systemCopy -PathType Leaf)) {
+        throw "Visual C++ runtime DLL is missing: $runtimeDll"
+    }
+    Copy-Item -LiteralPath $systemCopy -Destination $staged
+}
+
+$releaseDlls = @(Get-ChildItem -LiteralPath $releaseDirectory -Filter '*.dll' -File)
 if ($releaseDlls.Count -eq 0) {
     throw "FFmpeg DLLs are missing from: $releaseDirectory"
 }

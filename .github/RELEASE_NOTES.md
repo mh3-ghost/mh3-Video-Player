@@ -1,11 +1,12 @@
-# MH3 Video Player 0.1.2 (Windows x64)
+# MH3 Video Player 0.1.3 (Windows x64)
 
 A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpeg).
 
 ## What's in this release
 
 - Plays MP4, MKV, AVI, MOV, WebM, M4V, WMV, FLV, TS, MPEG, 3GP and anything FFmpeg
-  decodes; opens HTTP(S), RTSP, RTMP, TCP and UDP sources too.
+  decodes, including H.264 and H.265/x265 video; opens HTTP(S), RTSP, RTMP, TCP
+  and UDP sources too.
 - Hardware decoding through D3D11VA, with a D3D12-first GPU backend and a
   software fallback; frame rate limit to save power.
 - Audio device selection, A/V sync driven by the samples actually played, and an
@@ -36,11 +37,12 @@ A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpe
 
 ## Download and install
 
-`mh3-video-player-v0.1.2-windows-x64.zip` — unzip it anywhere and run
-`mh3-video-player.exe`. Windows 10 or 11, 64-bit. The FFmpeg DLLs and their
-license file are inside the zip.
+`mh3-video-player-v0.1.3-windows-x64.zip` — unzip it anywhere and run
+`mh3-video-player.exe`. Windows 10 or 11, 64-bit. No codec pack and no Visual C++
+redistributable is needed: the FFmpeg DLLs, the C++ runtime and the license file
+are inside the zip.
 
-`mh3-video-player-0.1.2-windows-x64.msi` — installer for a single user: no
+`mh3-video-player-0.1.3-windows-x64.msi` — installer for a single user: no
 administrator rights, installs under your local app data, adds a Start menu
 shortcut, and uninstalls from Settings › Apps. The MSI is validated with the
 Windows Installer ICE checks when it is built.
@@ -86,11 +88,12 @@ then **Run anyway**.
 
 ## دانلود و نصب
 
-فایل `mh3-video-player-v0.1.2-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
+فایل `mh3-video-player-v0.1.3-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
 خارج کنید و `mh3-video-player.exe` را اجرا کنید. ویندوز ۱۰ یا ۱۱، نسخه ۶۴ بیتی.
-فایل‌های DLL مربوط به FFmpeg و فایل مجوز آن داخل zip هستند.
+هیچ کدک جداگانه و هیچ Visual C++ Redistributable لازم نیست: DLLهای FFmpeg،
+ران‌تایم C++ و فایل مجوز همه داخل zip هستند.
 
-فایل `mh3-video-player-0.1.2-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
+فایل `mh3-video-player-0.1.3-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
 مدیر نیاز ندارد، زیر پوشه‌ی داده‌های محلی نصب می‌شود، میان‌بر منوی Start می‌سازد و
 از Settings › Apps حذف می‌شود. هنگام ساخت، MSI با بررسی‌های ICE ویندوز اعتبارسنجی
 می‌شود.

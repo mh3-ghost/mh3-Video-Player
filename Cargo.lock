@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "mh3-video-player"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "arabic_reshaper",

@@ -41,6 +41,9 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $nativeBin = Join-Path $env:VCPKG_INSTALLED_DIR "$env:VCPKG_DEFAULT_TRIPLET/bin"
           Copy-Item (Join-Path $nativeBin '*.dll') 'target/release'
+          foreach ($runtimeDll in @('vcruntime140.dll', 'vcruntime140_1.dll')) {
+            Copy-Item (Join-Path $env:SystemRoot "System32\$runtimeDll") 'target/release'
+          }
       - name: Build and validate MSI installer
         shell: pwsh
         run: |
@@ -55,6 +58,7 @@ jobs:
           New-Item -ItemType Directory -Path $package | Out-Null
           Copy-Item 'target/release/mh3-video-player.exe' $package
           Copy-Item (Join-Path $native 'bin/*.dll') $package
+          Copy-Item 'target/release/vcruntime140.dll', 'target/release/vcruntime140_1.dll' $package
           Copy-Item 'README.md', 'LICENSE' $package
           Copy-Item (Join-Path $native 'share/ffmpeg/copyright') (Join-Path $package 'FFMPEG-LICENSES.txt')
           $archive = "mh3-video-player-$env:GITHUB_REF_NAME-windows-x64.zip"

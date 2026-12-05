@@ -26,32 +26,22 @@
         <File Id="PkgconfDll" Source="$(var.PayloadDir)\pkgconf-8.dll" />
         <File Id="SwresampleDll" Source="$(var.PayloadDir)\swresample-7.dll" />
         <File Id="SwscaleDll" Source="$(var.PayloadDir)\swscale-10.dll" />
+        <File Id="Vcruntime140Dll" Source="$(var.PayloadDir)\vcruntime140.dll" />
+        <File Id="Vcruntime140OneDll" Source="$(var.PayloadDir)\vcruntime140_1.dll" />
         <File Id="Readme" Source="$(var.PayloadDir)\README.md" />
         <File Id="License" Source="$(var.PayloadDir)\LICENSE" />
         <File Id="FfmpegLicenses" Source="$(var.PayloadDir)\FFMPEG-LICENSES.txt" />
         <!-- Open-with entries so the player appears for video files. -->
         <ProgId Id="MH3VideoPlayer.Video" Description="Video file played by MH3 Video Player">
           <Extension Id="mkv" ContentType="video/x-matroska">
-            <Verb Id="open" Command="Play with MH3 Video Player" Argument="&quot;%1&quot;" />
+            <Verb Id="open" Command="Play with MH3 Video Player" Argument="&quot;%1&quot;" TargetFile="PlayerExecutable" />
           </Extension>
-          <Extension Id="mp4" ContentType="video/mp4">
-            <Verb Id="open" Command="Play with MH3 Video Player" Argument="&quot;%1&quot;" />
-          </Extension>
-          <Extension Id="m4v" ContentType="video/x-m4v">
-            <Verb Id="open" Command="Play with MH3 Video Player" Argument="&quot;%1&quot;" />
-          </Extension>
-          <Extension Id="webm" ContentType="video/webm">
-            <Verb Id="open" Command="Play with MH3 Video Player" Argument="&quot;%1&quot;" />
-          </Extension>
-          <Extension Id="mov" ContentType="video/quicktime">
-            <Verb Id="open" Command="Play with MH3 Video Player" Argument="&quot;%1&quot;" />
-          </Extension>
-          <Extension Id="avi" ContentType="video/x-msvideo">
-            <Verb Id="open" Command="Play with MH3 Video Player" Argument="&quot;%1&quot;" />
-          </Extension>
-          <Extension Id="ts" ContentType="video/mp2t">
-            <Verb Id="open" Command="Play with MH3 Video Player" Argument="&quot;%1&quot;" />
-          </Extension>
+          <Extension Id="mp4" ContentType="video/mp4" />
+          <Extension Id="m4v" ContentType="video/x-m4v" />
+          <Extension Id="webm" ContentType="video/webm" />
+          <Extension Id="mov" ContentType="video/quicktime" />
+          <Extension Id="avi" ContentType="video/x-msvideo" />
+          <Extension Id="ts" ContentType="video/mp2t" />
         </ProgId>
         <Shortcut Id="PlayerStartMenuShortcut" Directory="ApplicationProgramsFolder" Name="MH3 Video Player" Description="Play video files" Target="[#PlayerExecutable]" WorkingDirectory="INSTALLFOLDER" Icon="PlayerIcon" IconIndex="0" />
         <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />

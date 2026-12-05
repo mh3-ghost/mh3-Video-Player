@@ -119,7 +119,7 @@ or distribute it, place the DLLs from `C:/vcpkg/installed/x64-windows/bin`
 next to the executable. `cargo run` locates the build's DLLs automatically.
 
 For a distributable Windows package, use the `Release` GitHub Actions workflow
-by pushing a tag such as `v0.1.2`. It creates a ZIP containing the EXE, FFmpeg
+by pushing a tag such as `v0.1.3`. It creates a ZIP containing the EXE, FFmpeg
 DLLs, README, MIT license and FFmpeg's LGPL notice, builds the MSI, and attaches
 both files to the GitHub release.
 
