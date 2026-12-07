@@ -1,4 +1,4 @@
-# MH3 Video Player 0.1.4 (Windows x64)
+# MH3 Video Player 0.1.5 (Windows x64)
 
 A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpeg).
 
@@ -33,6 +33,15 @@ A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpe
   track, output device, delay, tone and normalization under Audio.
 - Export any marked A-B range as an animated GIF from the Playback menu; the
   export runs in the background with progress in the status bar.
+- The same A-B range can be exported as a real MP4 (H.264 video, AAC audio) with
+  an exact cut: frames are re-encoded from the first marked frame.
+- HDR10/PQ and HLG video is tone mapped to SDR while it plays, so 10-bit files
+  look correct on an SDR screen instead of washed out or dark.
+- Download a subtitle `.srt`/`.vtt` from an http(s) URL and play it right away,
+  from Subtitles › Download subtitles from URL.
+- Check for a newer release from Help › Check for updates.
+- Browse the videos in a folder and open them as a playlist from
+  View › Media library; the chosen folder is remembered.
 - The mouse wheel over the video changes the volume in 5% steps.
 - Copy the current picture to the clipboard with `Ctrl+C`.
 - Burst capture: ten frames two seconds apart in one go, from the Playback menu.
@@ -45,12 +54,12 @@ A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpe
 
 ## Download and install
 
-`mh3-video-player-v0.1.4-windows-x64.zip` — unzip it anywhere and run
+`mh3-video-player-v0.1.5-windows-x64.zip` — unzip it anywhere and run
 `mh3-video-player.exe`. Windows 10 or 11, 64-bit. No codec pack and no Visual C++
 redistributable is needed: the FFmpeg DLLs, the C++ runtime and the license file
 are inside the zip.
 
-`mh3-video-player-0.1.4-windows-x64.msi` — installer for a single user: no
+`mh3-video-player-0.1.5-windows-x64.msi` — installer for a single user: no
 administrator rights, installs under your local app data, adds a Start menu
 shortcut, and uninstalls from Settings › Apps. The MSI is validated with the
 Windows Installer ICE checks when it is built.
@@ -60,7 +69,7 @@ then **Run anyway**.
 
 ---
 
-# پخش‌کننده ویدیو MH3 نسخه ۰.۱.۴ (ویندوز ۶۴ بیتی)
+# پخش‌کننده ویدیو MH3 نسخه ۰.۱.۵ (ویندوز ۶۴ بیتی)
 
 یک پخش‌کننده‌ی ویدیوی دسکتاپ برای ویندوز، نوشته‌شده با Rust (winit + wgpu + egui + FFmpeg).
 
@@ -92,6 +101,15 @@ then **Run anyway**.
   تأخیر، اکولایزر و نرمال‌سازی زیر Audio.
 - خروجی محدوده‌ی A-B به‌صورت GIF متحرک از منوی Playback؛ خروجی در پس‌زمینه با
   نمایش پیشرفت در نوار وضعیت انجام می‌شود.
+- همین محدوده‌ی A-B به‌صورت MP4 واقعی (ویدیو H.264 و صدای AAC) با برش دقیق هم
+  ذخیره می‌شود؛ فریم‌ها از اولین فریم علامت‌خورده دوباره کدگذاری می‌شوند.
+- ویدیوهای HDR10/PQ و HLG هنگام پخش به SDR تبدیل می‌شوند تا فایل‌های ۱۰ بیتی روی
+  نمایشگر SDR درست دیده شوند، نه پریده و نه تیره.
+- دانلود زیرنویس `.srt`/`.vtt` از یک نشانی http(s) و پخش فوری آن، از
+  Subtitles › Download subtitles from URL.
+- بررسی نسخه‌ی جدید از Help › Check for updates.
+- مرور فایل‌های ویدیویی یک پوشه و باز کردن آن‌ها به‌صورت لیست پخش از
+  View › Media library؛ پوشه‌ی انتخابی یادش می‌ماند.
 - چرخ ماوس روی تصویر، صدا را در گام‌های ۵٪ کم و زیاد می‌کند.
 - کپی تصویر فعلی در کلیپ‌بورد با `Ctrl+C`.
 - عکس‌برداری پیاپی: ده تصویر با فاصله‌ی دو ثانیه، از منوی Playback.
@@ -104,12 +122,12 @@ then **Run anyway**.
 
 ## دانلود و نصب
 
-فایل `mh3-video-player-v0.1.4-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
+فایل `mh3-video-player-v0.1.5-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
 خارج کنید و `mh3-video-player.exe` را اجرا کنید. ویندوز ۱۰ یا ۱۱، نسخه ۶۴ بیتی.
 هیچ کدک جداگانه و هیچ Visual C++ Redistributable لازم نیست: DLLهای FFmpeg،
 ران‌تایم C++ و فایل مجوز همه داخل zip هستند.
 
-فایل `mh3-video-player-0.1.4-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
+فایل `mh3-video-player-0.1.5-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
 مدیر نیاز ندارد، زیر پوشه‌ی داده‌های محلی نصب می‌شود، میان‌بر منوی Start می‌سازد و
 از Settings › Apps حذف می‌شود. هنگام ساخت، MSI با بررسی‌های ICE ویندوز اعتبارسنجی
 می‌شود.

@@ -1115,6 +1115,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "Exportar rango A-B como GIF…",
         ],
     ),
+    (
+        "Export A-B range as MP4…",
+        [
+            "Export A-B range as MP4…",
+            "خروجی بازه‌ی A-B به‌صورت MP4…",
+            "A-B-Bereich als MP4…",
+            "Exportar rango A-B como MP4…",
+        ],
+    ),
     ("minutes", ["minutes", "دقیقه", "Minuten", "minutos"]),
     ("Shuffle", ["Shuffle", "تصادفی", "Mischen", "Aleatorio"]),
     (
@@ -2152,6 +2161,15 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
+        "Exporting MP4 {} …",
+        [
+            "Exporting MP4 {} …",
+            "در حال ساخت MP4 {} …",
+            "MP4 wird exportiert {} …",
+            "Exportando MP4 {} …",
+        ],
+    ),
+    (
         "Open a video first",
         [
             "Open a video first",
@@ -2217,6 +2235,153 @@ const TABLE: &[(&str, [&str; 4])] = &[
             "Hardwarebeschleunigte Oberfläche, FFmpeg-Dekodierung, A/V-Sync über die Audiouhr.",
             "Interfaz acelerada por hardware, decodificación FFmpeg y sincronía A/V guiada por el reloj de audio.",
         ],
+    ),
+    (
+        "Download subtitles from URL...",
+        [
+            "Download subtitles from URL...",
+            "دانلود زیرنویس از نشانی...",
+            "Untertitel von URL herunterladen...",
+            "Descargar subtítulos desde URL...",
+        ],
+    ),
+    (
+        "Download subtitles",
+        [
+            "Download subtitles",
+            "دانلود زیرنویس",
+            "Untertitel herunterladen",
+            "Descargar subtítulos",
+        ],
+    ),
+    (
+        "Subtitle URL (http or https):",
+        [
+            "Subtitle URL (http or https):",
+            "نشانی زیرنویس (http یا https):",
+            "Untertitel-URL (http oder https):",
+            "URL del subtítulo (http o https):",
+        ],
+    ),
+    (
+        "Download",
+        ["Download", "دانلود", "Herunterladen", "Descargar"],
+    ),
+    (
+        "Downloading subtitles…",
+        [
+            "Downloading subtitles…",
+            "در حال دانلود زیرنویس…",
+            "Untertitel werden heruntergeladen…",
+            "Descargando subtítulos…",
+        ],
+    ),
+    (
+        "Cannot download subtitles: {}",
+        [
+            "Cannot download subtitles: {}",
+            "دانلود زیرنویس ممکن نشد: {}",
+            "Untertitel konnten nicht heruntergeladen werden: {}",
+            "No se pudieron descargar los subtítulos: {}",
+        ],
+    ),
+    (
+        "Check for updates...",
+        [
+            "Check for updates...",
+            "بررسی به‌روزرسانی...",
+            "Nach Updates suchen...",
+            "Buscar actualizaciones...",
+        ],
+    ),
+    (
+        "Check for updates",
+        [
+            "Check for updates",
+            "بررسی به‌روزرسانی",
+            "Nach Updates suchen",
+            "Buscar actualizaciones",
+        ],
+    ),
+    (
+        "Checking for updates…",
+        [
+            "Checking for updates…",
+            "در حال بررسی به‌روزرسانی…",
+            "Suche nach Updates…",
+            "Buscando actualizaciones…",
+        ],
+    ),
+    (
+        "Check again",
+        ["Check again", "بررسی دوباره", "Erneut prüfen", "Comprobar de nuevo"],
+    ),
+    (
+        "A newer release is available: {}",
+        [
+            "A newer release is available: {}",
+            "نسخه‌ی تازه‌تری موجود است: {}",
+            "Eine neuere Version ist verfügbar: {}",
+            "Hay una versión más reciente: {}",
+        ],
+    ),
+    (
+        "You are up to date ({}).",
+        [
+            "You are up to date ({}).",
+            "شما به‌روز هستید ({}).",
+            "Sie sind auf dem neuesten Stand ({}).",
+            "Está actualizado ({}).",
+        ],
+    ),
+    (
+        "Cannot read the release information",
+        [
+            "Cannot read the release information",
+            "اطلاعات نسخه خوانده نشد",
+            "Die Versionsinformationen konnten nicht gelesen werden",
+            "No se pudo leer la información de la versión",
+        ],
+    ),
+    (
+        "Update check failed: {}",
+        [
+            "Update check failed: {}",
+            "بررسی به‌روزرسانی ناموفق بود: {}",
+            "Updateprüfung fehlgeschlagen: {}",
+            "Error al buscar actualizaciones: {}",
+        ],
+    ),
+    (
+        "Media library...",
+        [
+            "Media library...",
+            "کتابخانه‌ی رسانه...",
+            "Medienbibliothek...",
+            "Biblioteca multimedia...",
+        ],
+    ),
+    (
+        "Media library",
+        [
+            "Media library",
+            "کتابخانه‌ی رسانه",
+            "Medienbibliothek",
+            "Biblioteca multimedia",
+        ],
+    ),
+    (
+        "No video files in this folder",
+        [
+            "No video files in this folder",
+            "فایل ویدیویی در این پوشه نیست",
+            "Keine Videodateien in diesem Ordner",
+            "No hay archivos de vídeo en esta carpeta",
+        ],
+    ),
+    (
+        "Folder: {}",
+        ["Folder: {}", "پوشه: {}", "Ordner: {}", "Carpeta: {}"],
     ),
 ];
 

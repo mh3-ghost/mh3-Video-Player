@@ -1,8 +1,10 @@
 pub mod audio;
 pub mod clip;
+pub mod clip_mp4;
 mod convert;
 pub mod decoder;
 pub mod engine;
+pub mod hdr;
 pub mod hw;
 pub mod preview;
 pub mod ring;

@@ -13,6 +13,7 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowLevel};
 
 use crate::player::clip;
+use crate::player::clip_mp4;
 use crate::player::engine::Player;
 use crate::player::preview::PreviewManager;
 use crate::player::video::VideoTexture;
@@ -49,6 +50,29 @@ struct BurstCapture {
     remaining: u32,
     interval: std::time::Duration,
     next: std::time::Instant,
+}
+
+/// The clip container the A-B range is written to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipFormat {
+    Gif,
+    Mp4,
+}
+
+impl ClipFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            ClipFormat::Gif => "gif",
+            ClipFormat::Mp4 => "mp4",
+        }
+    }
+
+    fn filter_name(self) -> &'static str {
+        match self {
+            ClipFormat::Gif => "GIF",
+            ClipFormat::Mp4 => "MP4 video",
+        }
+    }
 }
 
 /// wgpu graphics state + egui renderer.
@@ -344,6 +368,18 @@ pub struct App {
     osd_until: std::time::Instant,
     /// Receiver for a GIF export running on a worker thread.
     clip_export: Option<Receiver<anyhow::Result<clip::GifInfo>>>,
+    /// A subtitle file being downloaded on a worker thread.
+    subtitle_fetch: Option<Receiver<anyhow::Result<PathBuf>>>,
+    show_subtitle_url: bool,
+    subtitle_url_text: String,
+    /// The latest release tag being fetched from GitHub.
+    update_check: Option<Receiver<anyhow::Result<String>>>,
+    show_update: bool,
+    update_message: Option<String>,
+    /// Folder browser over the files next to the current video.
+    show_library: bool,
+    library_dir: Option<PathBuf>,
+    library_entries: Vec<PathBuf>,
 }
 
 impl App {
@@ -506,6 +542,15 @@ impl App {
             osd_text: String::new(),
             osd_until: std::time::Instant::now(),
             clip_export: None,
+            subtitle_fetch: None,
+            show_subtitle_url: false,
+            subtitle_url_text: String::new(),
+            update_check: None,
+            show_update: false,
+            update_message: None,
+            show_library: false,
+            library_dir: None,
+            library_entries: Vec::new(),
             occluded: false,
         };
 
@@ -693,6 +738,16 @@ impl App {
                     }
                 }
                 if self.poll_burst() {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+                if self.poll_subtitle_fetch() {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+                if self.poll_update_check() {
                     if let Some(window) = &self.window {
                         window.request_redraw();
                     }
@@ -1044,8 +1099,8 @@ impl App {
         true
     }
 
-    /// Export the marked A-B range as an animated GIF, off the UI thread.
-    fn export_clip(&mut self) {
+    /// Export the marked A-B range as a GIF or an MP4, off the UI thread.
+    fn export_clip(&mut self, format: ClipFormat) {
         let Some(info) = self.player.info() else {
             self.status = tr!("Open a video first");
             return;
@@ -1059,6 +1114,7 @@ impl App {
             self.status = tr!("Clips need a local file");
             return;
         }
+        let extension = format.extension();
         let stem = std::path::Path::new(&source_name(std::path::Path::new(&info.path)))
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -1068,29 +1124,42 @@ impl App {
             .map(|p| p.to_path_buf())
             .or_else(|| std::env::current_dir().ok())
             .unwrap_or_default();
-        let suggested =
-            format!("{stem} {} - {}.gif", format_time(start), format_time(end)).replace(':', "-");
+        let suggested = format!(
+            "{stem} {} - {}.{extension}",
+            format_time(start),
+            format_time(end)
+        )
+        .replace(':', "-");
         let Some(mut path) = rfd::FileDialog::new()
             .set_file_name(suggested)
-            .add_filter("GIF", &["gif"])
+            .add_filter(format.filter_name(), &[extension])
             .set_directory(&dir)
             .save_file()
         else {
             return;
         };
         if path.extension().is_none() {
-            path.set_extension("gif");
+            path.set_extension(extension);
         }
         let input = info.path.clone();
         let out = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let result = clip::export_range(&input, &out, start, end);
+            let result = match format {
+                ClipFormat::Gif => clip::export_range(&input, &out, start, end),
+                ClipFormat::Mp4 => clip_mp4::export_mp4(&input, &out, start, end),
+            };
             let _ = tx.send(result);
         });
         self.clip_export = Some(rx);
-        self.status =
-            crate::utils::i18n::fill("Exporting GIF {} …", &[&path.display().to_string()]);
+        self.status = match format {
+            ClipFormat::Gif => {
+                crate::utils::i18n::fill("Exporting GIF {} …", &[&path.display().to_string()])
+            }
+            ClipFormat::Mp4 => {
+                crate::utils::i18n::fill("Exporting MP4 {} …", &[&path.display().to_string()])
+            }
+        };
     }
 
     /// Pick up the result of a background GIF export, if it finished.
@@ -1128,6 +1197,132 @@ impl App {
             }
         }
         false
+    }
+
+    // ------------------------------------------------------- online extras
+
+    /// Fetch an `.srt`/`.vtt` from a URL and play it next to the video.
+    fn download_subtitle(&mut self) {
+        let url = self.subtitle_url_text.trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let video = self
+            .player
+            .info()
+            .map(|info| PathBuf::from(&info.path))
+            .filter(|path| !is_remote_source(path));
+        let dir = match &video {
+            Some(path) => path.parent().map(|p| p.to_path_buf()),
+            None => self.settings.last_dir.clone(),
+        }
+        .unwrap_or_else(std::env::temp_dir);
+        let stem = video
+            .as_deref()
+            .and_then(|path| path.file_stem())
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "subtitle".to_string());
+        let target = dir.join(format!("{stem}.downloaded.srt"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = (|| -> anyhow::Result<PathBuf> {
+                let bytes = crate::utils::net::download(&url)?;
+                std::fs::write(&target, &bytes)?;
+                Ok(target)
+            })();
+            let _ = tx.send(outcome);
+        });
+        self.subtitle_fetch = Some(rx);
+        self.status = tr!("Downloading subtitles…").to_string();
+    }
+
+    /// Pick up a finished subtitle download, if there is one.
+    fn poll_subtitle_fetch(&mut self) -> bool {
+        let Some(rx) = self.subtitle_fetch.as_ref() else {
+            return false;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("cancelled")),
+        };
+        self.subtitle_fetch = None;
+        match outcome {
+            Ok(path) => {
+                self.load_subtitles(&path);
+                self.show_subtitle_url = false;
+            }
+            Err(error) => {
+                logger::warn(&format!("subtitle download failed: {error}"));
+                self.status = crate::utils::i18n::fill(
+                    "Cannot download subtitles: {}",
+                    &[&error.to_string()],
+                );
+            }
+        }
+        false
+    }
+
+    /// Ask GitHub for the newest release tag.
+    fn check_updates(&mut self) {
+        self.show_update = true;
+        if self.update_check.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = (|| -> anyhow::Result<String> {
+                let url = "https://api.github.com/repos/mh3-ghost/mh3-Video-Player/releases/latest";
+                let bytes = crate::utils::net::download(url)?;
+                Ok(String::from_utf8_lossy(&bytes).into_owned())
+            })();
+            let _ = tx.send(outcome);
+        });
+        self.update_check = Some(rx);
+        self.update_message = Some(tr!("Checking for updates…").to_string());
+    }
+
+    /// Pick up the finished update check, if there is one.
+    fn poll_update_check(&mut self) -> bool {
+        let Some(rx) = self.update_check.as_ref() else {
+            return false;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return true,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("cancelled")),
+        };
+        self.update_check = None;
+        self.update_message = Some(match outcome {
+            Ok(json) => match crate::utils::net::release_tag(&json) {
+                Some(tag) if crate::utils::net::is_newer(&tag, env!("CARGO_PKG_VERSION")) => {
+                    crate::utils::i18n::fill("A newer release is available: {}", &[&tag])
+                }
+                Some(tag) => crate::utils::i18n::fill("You are up to date ({}).", &[&tag]),
+                None => tr!("Cannot read the release information").to_string(),
+            },
+            Err(error) => {
+                crate::utils::i18n::fill("Update check failed: {}", &[&error.to_string()])
+            }
+        });
+        false
+    }
+
+    /// Browse the video files in the current folder.
+    fn open_library(&mut self) {
+        self.library_dir = self
+            .player
+            .info()
+            .map(|info| PathBuf::from(&info.path))
+            .and_then(|path| path.parent().map(|p| p.to_path_buf()))
+            .filter(|dir| dir.is_dir())
+            .or_else(|| self.settings.last_dir.clone().filter(|dir| dir.is_dir()));
+        self.refresh_library();
+        self.show_library = true;
+    }
+
+    fn refresh_library(&mut self) {
+        self.library_entries = library_entries(self.library_dir.as_deref());
     }
 
     // ------------------------------------------------------------- open file
@@ -1559,7 +1754,11 @@ impl App {
                 });
                 if ui.button(tr!("Export A-B range as GIF…")).clicked() {
                     ui.close_menu();
-                    self.export_clip();
+                    self.export_clip(ClipFormat::Gif);
+                }
+                if ui.button(tr!("Export A-B range as MP4…")).clicked() {
+                    ui.close_menu();
+                    self.export_clip(ClipFormat::Mp4);
                 }
                 if let Some(info) = self.player.info() {
                     if !info.chapters.is_empty() {
@@ -3123,6 +3322,10 @@ impl App {
                             ui.close_menu();
                             self.pick_secondary_subtitles();
                         }
+                        if ui.button(tr!("Download subtitles from URL...")).clicked() {
+                            ui.close_menu();
+                            self.show_subtitle_url = true;
+                        }
                         if ui
                             .add_enabled(
                                 !self.secondary_subtitles.is_empty(),
@@ -3316,6 +3519,10 @@ impl App {
                             self.show_history = true;
                             ui.close_menu();
                         }
+                        if ui.button(tr!("Media library...")).clicked() {
+                            self.open_library();
+                            ui.close_menu();
+                        }
                         ui.separator();
                         if ui
                             .button(tr!("Appearance & themes..."))
@@ -3355,6 +3562,10 @@ impl App {
 
                     ui.rtl_menu(tr!("Help"), |ui| {
                         ui.checkbox(&mut self.show_shortcuts, tr!("Keyboard shortcuts   F1"));
+                        if ui.button(tr!("Check for updates...")).clicked() {
+                            self.check_updates();
+                            ui.close_menu();
+                        }
                         if ui.button(tr!("About")).clicked() {
                             self.show_about = true;
                             ui.close_menu();
@@ -4198,6 +4409,126 @@ impl App {
             }
         }
 
+        if self.show_subtitle_url {
+            let mut open = self.show_subtitle_url;
+            let downloading = self.subtitle_fetch.is_some();
+            let mut start = false;
+            let mut cancel = false;
+            egui::Window::new(tr!("Download subtitles"))
+                .open(&mut open)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label(tr!("Subtitle URL (http or https):"));
+                    ui.add_enabled(
+                        !downloading,
+                        egui::TextEdit::singleline(&mut self.subtitle_url_text)
+                            .hint_text("https://example.com/movie.fa.srt"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !downloading && !self.subtitle_url_text.trim().is_empty(),
+                                egui::Button::new(tr!("Download")),
+                            )
+                            .clicked()
+                        {
+                            start = true;
+                        }
+                        if ui.button(tr!("Cancel")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                    if downloading {
+                        ui.label(tr!("Downloading subtitles…"));
+                    }
+                });
+            self.show_subtitle_url = open && !cancel;
+            if start {
+                self.download_subtitle();
+            }
+        }
+
+        if self.show_update {
+            let mut open = self.show_update;
+            let mut again = false;
+            let busy = self.update_check.is_some();
+            egui::Window::new(tr!("Check for updates"))
+                .open(&mut open)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    if let Some(message) = &self.update_message {
+                        ui.label(message.as_str());
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(tr!("Check again")))
+                        .clicked()
+                    {
+                        again = true;
+                    }
+                });
+            self.show_update = open;
+            if again {
+                self.check_updates();
+            }
+        }
+
+        if self.show_library {
+            let mut open = self.show_library;
+            let mut choose = false;
+            let mut picked: Option<PathBuf> = None;
+            let entries = &self.library_entries;
+            let dir = self.library_dir.clone();
+            egui::Window::new(tr!("Media library"))
+                .open(&mut open)
+                .default_width(480.0)
+                .show(ctx, |ui| {
+                    if ui.button(tr!("Choose folder...")).clicked() {
+                        choose = true;
+                    }
+                    if let Some(dir) = &dir {
+                        ui.label(crate::utils::i18n::fill(
+                            "Folder: {}",
+                            &[&dir.display().to_string()],
+                        ));
+                    }
+                    if entries.is_empty() {
+                        ui.label(tr!("No video files in this folder"));
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(360.0)
+                            .show(ui, |ui| {
+                                for path in entries {
+                                    let label = file_name(path);
+                                    if ui.selectable_label(false, label).clicked() {
+                                        picked = Some(path.clone());
+                                    }
+                                }
+                            });
+                    }
+                });
+            self.show_library = open;
+            if choose {
+                let mut dialog = rfd::FileDialog::new();
+                if let Some(dir) = &self.library_dir {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(dir) = dialog.pick_folder() {
+                    self.library_dir = Some(dir.clone());
+                    self.settings.last_dir = Some(dir);
+                    self.settings.save();
+                    self.refresh_library();
+                }
+            }
+            if let Some(path) = picked {
+                let files = self.library_entries.clone();
+                if let Some(index) = files.iter().position(|queued| *queued == path) {
+                    self.queue = files;
+                    self.queue_index = index;
+                }
+                self.open_path(path);
+            }
+        }
+
         if self.show_media_info {
             egui::Window::new(tr!("Media information"))
                 .open(&mut self.show_media_info)
@@ -4558,6 +4889,34 @@ const VIDEO_EXTENSIONS: &[&str] = &[
     "mp3", "m4a", "aac", "flac", "wav", "opus",
 ];
 
+/// Video files in `dir`, sorted by name, for the media library.
+fn library_entries(dir: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let Some(dir) = dir else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file() && is_video_file(path))
+        .collect();
+    files.sort_by_cached_key(|path| file_name(path).to_lowercase());
+    files
+}
+
+fn is_video_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            VIDEO_EXTENSIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(ext))
+        })
+        .unwrap_or(false)
+}
+
 /// "2. eng - Commentary  subrip" — one row of the subtitle-track menu.
 fn subtitle_track_label(track: &crate::player::decoder::SubtitleTrack) -> String {
     let mut label = format!("{}. ", track.ordinal + 1);
@@ -4780,6 +5139,22 @@ mod tests {
         assert_eq!(pixels[0], pixels[1]);
         assert_eq!(pixels[1], pixels[2]);
         assert_eq!(pixels[3], 127);
+    }
+
+    #[test]
+    fn the_library_lists_only_video_files_sorted_by_name() {
+        let dir = std::env::temp_dir().join(format!("mh3-library-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["b.mkv", "a.MP4", "notes.txt", "c.avi"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let names: Vec<String> = super::library_entries(Some(&dir))
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.MP4", "b.mkv", "c.avi"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(super::library_entries(None).is_empty());
     }
 
     #[test]

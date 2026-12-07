@@ -180,6 +180,10 @@ struct VideoStream {
     /// engine. Skipping its download and colour conversion keeps the jump
     /// short, because one GOP can hold dozens of frames.
     discard_before: Option<Duration>,
+    /// PQ/HLG pictures are tone mapped to SDR before they reach the screen.
+    tone: Option<super::hdr::ToneCurve>,
+    /// The transfer function is read once from the first decoded picture.
+    tone_checked: bool,
     #[cfg(test)]
     timings: VideoTimings,
 }
@@ -298,6 +302,8 @@ impl Media {
                         hardware_confirmed: false,
                         deinterlace: false,
                         discard_before: None,
+                        tone: None,
+                        tone_checked: false,
                         #[cfg(test)]
                         timings: VideoTimings::default(),
                     }),
@@ -1373,6 +1379,16 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
         let frame = if hardware { &v.downloaded } else { &raw };
         (frame.format(), frame.width(), frame.height())
     };
+    // The transfer function comes from the decoder's own frame: a downloaded
+    // surface does not have to carry the colour properties with it.
+    let transfer = raw.color_transfer_characteristic();
+    if !v.tone_checked {
+        v.tone_checked = true;
+        v.tone = super::hdr::Hdr::of(transfer).map(super::hdr::ToneCurve::new);
+        if v.tone.is_some() {
+            crate::utils::logger::info("tone mapping HDR to SDR");
+        }
+    }
     if let Err(error) = v.ensure_scaler(format, width, height) {
         crate::utils::logger::warn(&format!("video scaler: {error}"));
         return None;
@@ -1393,6 +1409,9 @@ fn decode_video_frame(v: &mut VideoStream) -> Option<DecodedVideo> {
     let copying = std::time::Instant::now();
 
     let mut data = pack_rgba(rgba);
+    if let Some(curve) = v.tone.as_ref() {
+        curve.apply(&mut data);
+    }
     if v.deinterlace {
         blend_deinterlace(&mut data, width, height);
     }
