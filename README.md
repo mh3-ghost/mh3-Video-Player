@@ -21,6 +21,9 @@ deflate stream inside saved PNGs)
   Playback → Audio output. Switching preserves position, pause, speed, selected
   tracks and A-B looping; an unavailable device leaves the current output intact.
   The control bar draws a live waveform of the output after volume and mute.
+- **Channel layout** — Audio → Channel layout sends the decoded sound to the
+  speakers as Stereo, Mono (both channels to the centre), swapped left/right,
+  left only or right only. The choice is saved and applied to every file.
 - **A/V sync** — the master clock comes from *audio samples actually played*;
   video frames are scheduled against it and late frames are dropped, so picture
   and sound cannot drift.
@@ -48,6 +51,8 @@ deflate stream inside saved PNGs)
   `<name>_frame_001.png` (File → Screenshots picks another folder): a real PNG with per-row filtered scanlines, deflated
   through `miniz_oxide`. The container, CRC and filters are written in
   `utils/screenshot.rs`, so no image codec stack is pulled in.
+- **Copy file path** — File → Copy file path puts the path of the playing file
+  on the clipboard.
 - **Subtitles** — an `.srt`, `.ass`, `.ssa` or `.vtt` next to the video is
   picked up automatically (any letter case), or load one by hand; `V` hides and
   shows it. Parsing is in `utils/subtitle.rs`, drawing in `ui/controls.rs`.
@@ -57,8 +62,23 @@ deflate stream inside saved PNGs)
   forms and reordered right-to-left in `utils/text.rs`, because egui has no
   shaping or bidi pass of its own.
   Subtitles → Appearance controls text color, background opacity and outline.
+- **Bitmap subtitles** — PGS (Blu-ray), VobSub/DVD and DVB subtitle tracks are
+  decoded into pictures by a background worker in `player/bitmap_subs.rs` and
+  drawn over the video, so films without a text track show subtitles too.
+  A cache of up to 64 MiB / 1,024 completed cues restores recently decoded
+  pictures immediately on repeat seeks; uncached regions still need decoding.
+- **Single instance** — a second launch hands its files to the running window
+  and exits; independent request files under
+  `%LOCALAPPDATA%\MH3VideoPlayer\requests` keep simultaneous launches separate.
+- **Mini player** — `Ctrl+Shift+M` switches to a compact 420×260 always-on-top
+  layout. Restore returns to the previous window, maximized or fullscreen mode;
+  the ordinary window size is kept for the next session.
+- **Display stays awake** — playback holds the display and the system awake and
+  releases them when it pauses, so a long film never trips the screen saver.
 - **Picture adjustments** — brightness, contrast, saturation and gamma update
   the current frame even while paused; View → Adjustments also provides zoom.
+- **Drag to pan** — a zoomed picture is moved by dragging it with the mouse and
+  the view is clamped to the frame, so no gap shows at the edges.
 - **Network sources** — open HTTP(S), RTSP, RTMP, TCP or UDP URLs from File →
   Open URL. M3U/M3U8 playlists accept URLs and resolve relative file paths
   against the playlist's folder. Network sources keep the local open-dialog
@@ -119,9 +139,10 @@ or distribute it, place the DLLs from `C:/vcpkg/installed/x64-windows/bin`
 next to the executable. `cargo run` locates the build's DLLs automatically.
 
 For a distributable Windows package, use the `Release` GitHub Actions workflow
-by pushing a tag such as `v0.1.5`. It creates a ZIP containing the EXE, FFmpeg
+by pushing a tag such as `v0.1.6`. It creates a ZIP containing the EXE, FFmpeg
 DLLs, README, MIT license and FFmpeg's LGPL notice, builds the MSI, and attaches
-both files to the GitHub release.
+both files and `SHA256SUMS.txt` to the GitHub release. The tag must exactly match
+the Cargo package version. Formatting, Clippy and tests each gate publication.
 
 To build a per-user MSI, run `scripts\build-msi.ps1`. If WiX Toolset 3.14.1 is
 not installed, the script downloads it into `target\wix314`; set `WIX3_BIN` or

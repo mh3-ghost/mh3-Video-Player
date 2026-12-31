@@ -92,6 +92,63 @@ impl Equalizer {
     }
 }
 
+/// Which channels reach the speakers. `Stereo` passes the decoded signal
+/// through untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChannelMode {
+    #[default]
+    Stereo,
+    /// Both channels mixed to the centre of a stereo pair.
+    Mono,
+    /// Left and right exchanged.
+    Swap,
+    /// Left channel on both sides.
+    Left,
+    /// Right channel on both sides.
+    Right,
+}
+
+impl ChannelMode {
+    pub const ALL: [Self; 5] = [
+        Self::Stereo,
+        Self::Mono,
+        Self::Swap,
+        Self::Left,
+        Self::Right,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stereo => "Stereo",
+            Self::Mono => "Mono",
+            Self::Swap => "Swap left / right",
+            Self::Left => "Left only",
+            Self::Right => "Right only",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "stereo" | "off" => Some(Self::Stereo),
+            "mono" => Some(Self::Mono),
+            "swap" => Some(Self::Swap),
+            "left" => Some(Self::Left),
+            "right" => Some(Self::Right),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stereo => "stereo",
+            Self::Mono => "mono",
+            Self::Swap => "swap",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub volume: f32,
@@ -175,12 +232,16 @@ pub struct Settings {
     pub equalizer: Equalizer,
     /// Compress the dynamic range so quiet dialogue stays audible.
     pub night_mode: bool,
+    /// Which channels reach the speakers.
+    pub channel_mode: ChannelMode,
     /// Play the playlist in random order.
     pub shuffle: bool,
     /// Wrap around when the playlist ends.
     pub repeat_all: bool,
     /// Interface language.
     pub language: crate::utils::i18n::Language,
+    /// Free OpenSubtitles API key used by the online subtitle search.
+    pub opensubtitles_api_key: String,
 }
 
 impl Default for Settings {
@@ -230,9 +291,11 @@ impl Default for Settings {
             normalize_audio: false,
             equalizer: Equalizer::Flat,
             night_mode: false,
+            channel_mode: ChannelMode::Stereo,
             shuffle: false,
             repeat_all: false,
             language: crate::utils::i18n::Language::English,
+            opensubtitles_api_key: String::new(),
         }
     }
 }
@@ -418,6 +481,11 @@ impl Settings {
                     }
                 }
                 "night_mode" => settings.night_mode = value.eq_ignore_ascii_case("true"),
+                "channel_mode" => {
+                    if let Some(mode) = ChannelMode::parse(value) {
+                        settings.channel_mode = mode;
+                    }
+                }
                 "shuffle" => settings.shuffle = value.eq_ignore_ascii_case("true"),
                 "repeat_all" => settings.repeat_all = value.eq_ignore_ascii_case("true"),
                 "language" => {
@@ -425,6 +493,7 @@ impl Settings {
                         settings.language = language;
                     }
                 }
+                "opensubtitles_api_key" => settings.opensubtitles_api_key = value.to_string(),
                 "history" => {
                     if let Some(history) = parse_history(value) {
                         settings
@@ -608,9 +677,14 @@ impl Settings {
         out.push_str(&format!("normalize_audio={}\n", self.normalize_audio));
         out.push_str(&format!("equalizer={}\n", self.equalizer.as_str()));
         out.push_str(&format!("night_mode={}\n", self.night_mode));
+        out.push_str(&format!("channel_mode={}\n", self.channel_mode.as_str()));
         out.push_str(&format!("shuffle={}\n", self.shuffle));
         out.push_str(&format!("repeat_all={}\n", self.repeat_all));
         out.push_str(&format!("language={}\n", self.language.tag()));
+        out.push_str(&format!(
+            "opensubtitles_api_key={}\n",
+            self.opensubtitles_api_key
+        ));
         for history in &self.playback_history {
             out.push_str("history=");
             out.push_str(&encode_path(&history.path));
@@ -967,5 +1041,21 @@ mod tests {
             "history=ff|12|2\n",
         ));
         assert!(settings.playback_history.is_empty());
+    }
+
+    #[test]
+    fn channel_mode_round_trips_and_rejects_unknown_values() {
+        for mode in super::ChannelMode::ALL {
+            let settings = Settings {
+                channel_mode: mode,
+                ..Settings::default()
+            };
+            let loaded = Settings::parse(&settings.serialize());
+            assert_eq!(loaded.channel_mode, mode, "mode {}", mode.as_str());
+        }
+        assert_eq!(
+            Settings::parse("channel_mode=bogus\n").channel_mode,
+            super::ChannelMode::Stereo
+        );
     }
 }

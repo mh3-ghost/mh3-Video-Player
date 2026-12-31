@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod bitmap_subs;
 pub mod clip;
 pub mod clip_mp4;
 mod convert;

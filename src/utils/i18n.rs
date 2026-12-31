@@ -384,6 +384,55 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ["Audio tone", "رنگ صدا", "Klangfarbe", "Tono de audio"],
     ),
     (
+        "Channel layout",
+        [
+            "Channel layout",
+            "چیدمان کانال",
+            "Kanalaufteilung",
+            "Distribución de canales",
+        ],
+    ),
+    ("Stereo", ["Stereo", "استریو", "Stereo", "Estéreo"]),
+    ("Mono", ["Mono", "مونو", "Mono", "Mono"]),
+    (
+        "Swap left / right",
+        [
+            "Swap left / right",
+            "جابه‌جایی چپ و راست",
+            "Links/rechts tauschen",
+            "Intercambiar izquierda/derecha",
+        ],
+    ),
+    ("Left only", ["Left only", "فقط چپ", "Nur links", "Solo izquierda"]),
+    ("Right only", ["Right only", "فقط راست", "Nur rechts", "Solo derecha"]),
+    (
+        "Audio channels: {}",
+        [
+            "Audio channels: {}",
+            "کانال‌های صدا: {}",
+            "Audiokanäle: {}",
+            "Canales de audio: {}",
+        ],
+    ),
+    (
+        "Copy file path",
+        [
+            "Copy file path",
+            "کپی مسیر فایل",
+            "Dateipfad kopieren",
+            "Copiar ruta del archivo",
+        ],
+    ),
+    (
+        "Copied path: {}",
+        [
+            "Copied path: {}",
+            "مسیر کپی شد: {}",
+            "Pfad kopiert: {}",
+            "Ruta copiada: {}",
+        ],
+    ),
+    (
         "System default",
         [
             "System default",
@@ -827,12 +876,12 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ],
     ),
     (
-        "Back to the full player (Ctrl+M)",
+        "Back to the full player (Ctrl+Shift+M)",
         [
-            "Back to the full player (Ctrl+M)",
-            "بازگشت به پخش‌کننده‌ی کامل (Ctrl+M)",
-            "Zurück zum großen Player (Strg+M)",
-            "Volver al reproductor (Ctrl+M)",
+            "Back to the full player (Ctrl+Shift+M)",
+            "بازگشت به پخش‌کننده‌ی کامل (Ctrl+Shift+M)",
+            "Zurück zum großen Player (Strg+Umschalt+M)",
+            "Volver al reproductor (Ctrl+Mayús+M)",
         ],
     ),
     ("About", ["About", "درباره", "Über", "Acerca de"]),
@@ -1436,6 +1485,24 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ),
     ("Fit", ["Fit", "تناسب", "Einpassen", "Ajustar"]),
     (
+        "Unknown playlist format: {}",
+        [
+            "Unknown playlist format: {}",
+            "فرمت لیست پخش ناشناخته: {}",
+            "Unbekanntes Wiedergabelisten-Format: {}",
+            "Formato de lista de reproducción desconocido: {}",
+        ],
+    ),
+    ("Search subtitles online", ["Search subtitles online", "جست‌وجوی زیرنویس آنلاین", "Untertitel online suchen", "Buscar subtítulos en línea"]),
+    ("Search for: {}", ["Search for: {}", "جست‌وجوی: {}", "Suchen nach: {}", "Buscar: {}"]),
+    ("OpenSubtitles API key", ["OpenSubtitles API key", "کلید API اوپن‌سابتایتل", "OpenSubtitles-API-Schlüssel", "Clave API de OpenSubtitles"]),
+    ("Free key at opensubtitles.com/api", ["Free key at opensubtitles.com/api", "کلید رایگان در opensubtitles.com/api", "Kostenloser Schlüssel auf opensubtitles.com/api", "Clave gratis en opensubtitles.com/api"]),
+    ("Searching…", ["Searching…", "در حال جست‌وجو…", "Suche…", "Buscando…"]),
+    ("Search", ["Search", "جست‌وجو", "Suchen", "Buscar"]),
+    ("Needs an OpenSubtitles API key", ["Needs an OpenSubtitles API key", "به کلید API اوپن‌سابتایتل نیاز است", "Ein OpenSubtitles-API-Schlüssel wird benötigt", "Necesita una clave API de OpenSubtitles"]),
+    ("Online search needs a local video file", ["Online search needs a local video file", "جست‌وجوی آنلاین به فایل ویدیوی محلی نیاز دارد", "Die Onlinesuche benötigt eine lokale Videodatei", "La búsqueda en línea necesita un archivo de video local"]),
+    ("Searching subtitles…", ["Searching subtitles…", "در حال جست‌وجوی زیرنویس…", "Suche Untertitel…", "Buscando subtítulos…"]),
+    (
         "No subtitles loaded",
         [
             "No subtitles loaded",
@@ -1698,6 +1765,10 @@ const TABLE: &[(&str, [&str; 4])] = &[
     ),
     ("Seek {}", ["Seek {}", "پرش به {}", "Springe zu {}", "Ir a {}"]),
     (
+        "Seek step",
+        ["Seek step", "گام پرش", "Sprungweite", "Paso de salto"],
+    ),
+    (
         "Path",
         ["Path", "مسیر", "Pfad", "Ruta"],
     ),
@@ -1800,12 +1871,12 @@ const TABLE: &[(&str, [&str; 4])] = &[
         ["Mini player off", "پخش‌کننده‌ی کوچک خاموش", "Mini-Player aus", "Mini reproductor off"],
     ),
     (
-        "Mini player: press the pin to restore",
+        "Mini player: click Restore to return",
         [
-            "Mini player: press the pin to restore",
-            "پخش‌کننده‌ی کوچک: برای بازگشت، سنجاق را بزنید",
-            "Mini-Player: zum Wiederherstellen auf die Nadel klicken",
-            "Mini reproductor: pulsa el alfiler para restaurar",
+            "Mini player: click Restore to return",
+            "پخش‌کننده‌ی کوچک: برای بازگشت، روی «بازگرداندن» کلیک کنید",
+            "Mini-Player: zum Zurückkehren auf Wiederherstellen klicken",
+            "Mini reproductor: pulsa Restaurar para volver",
         ],
     ),
     (

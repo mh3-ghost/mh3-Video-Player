@@ -2,7 +2,7 @@
 //! UI reads.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -14,7 +14,7 @@ use winit::event_loop::EventLoopProxy;
 use crate::player::audio::{AudioBuffer, AudioOutput};
 use crate::player::decoder::{read_subtitle_window, Media, MediaInfo, SubtitleEvent};
 use crate::player::sync::{SharedSync, Sync};
-use crate::utils::settings::Equalizer;
+use crate::utils::settings::{ChannelMode, Equalizer};
 
 /// A decoded picture handed from the decode thread to the renderer.
 pub struct Frame {
@@ -37,7 +37,7 @@ pub enum Command {
     /// Open the audio stream at this position among the file's audio streams.
     SetAudioTrack(usize),
     /// Read cues from this subtitle stream, `None` to stop.
-    SetSubtitleTrack(Option<usize>),
+    SetSubtitleTrack(Option<usize>, u64),
     /// Repeat the segment between two positions. `None` clears the loop.
     /// Handled by the decode thread so it also works while the UI is busy.
     SetAbLoop(Option<(Duration, Duration)>),
@@ -51,6 +51,8 @@ pub enum Command {
     SetEqualizer(Equalizer),
     /// Compress the dynamic range so quiet dialogue stays audible.
     SetNightMode(bool),
+    /// Route the decoded channels to the speakers.
+    SetChannelMode(ChannelMode),
     /// Wake the event loop whenever a new picture is queued, so the window can
     /// repaint once per frame instead of polling at twice the frame rate.
     SetWaker(EventLoopProxy<()>),
@@ -97,8 +99,20 @@ pub struct Player {
     normalize: bool,
     equalizer: Equalizer,
     night_mode: bool,
+    /// Channel routing applied to every decoded audio block.
+    channel_mode: ChannelMode,
     /// Prefer D3D11VA for the next file; the decoder falls back to software.
     hardware_decoding: bool,
+    /// File currently open, needed by the bitmap subtitle worker.
+    path: Option<PathBuf>,
+    /// Sender shared with the bitmap subtitle worker.
+    sub_tx: Option<Sender<SubtitleEvent>>,
+    /// Stops the bitmap subtitle worker when the track or file changes.
+    bitmap_stop: Option<Arc<AtomicBool>>,
+    /// Changes whenever the selected subtitle source changes.
+    subtitle_source_generation: u64,
+    /// Shared with bitmap workers so seeks also work while paused or at EOF.
+    subtitle_timeline: Arc<AtomicU64>,
     /// Event-loop wake-up handed to each decode thread.
     waker: Option<EventLoopProxy<()>>,
     playlist: Vec<PathBuf>,
@@ -153,7 +167,13 @@ impl Player {
             normalize: false,
             equalizer: Equalizer::Flat,
             night_mode: false,
+            channel_mode: ChannelMode::Stereo,
             hardware_decoding: true,
+            path: None,
+            sub_tx: None,
+            bitmap_stop: None,
+            subtitle_source_generation: 0,
+            subtitle_timeline: Arc::new(AtomicU64::new(0)),
             waker: None,
             playlist: Vec::new(),
             last_tick: Instant::now(),
@@ -271,6 +291,8 @@ impl Player {
         self.ended.store(false, Ordering::Relaxed);
         self.sync.set_ended(false);
         self.sync.reset_clock(start.position);
+        self.subtitle_source_generation = self.subtitle_source_generation.wrapping_add(1);
+        self.subtitle_timeline.fetch_add(1, Ordering::AcqRel);
         self.sync.set_frame_pts(None);
         self.subtitle_track = start.subtitle_track;
         self.ab_loop = start.ab_loop;
@@ -306,12 +328,17 @@ impl Player {
         let (sub_tx, sub_rx) = mpsc::channel::<SubtitleEvent>();
         self.subs = Some(sub_rx);
         self.pending_subs.clear();
+        self.path = Some(path.clone());
+        self.sub_tx = Some(sub_tx.clone());
+        self.stop_bitmap_reader();
 
         let sync = self.sync.clone();
         let info = self.info.clone();
         let commands_rx = self.spawn_commands();
         let audio_buffer = self.audio.as_ref().map(|a| a.buffer.clone());
         let ended = self.ended.clone();
+        let subtitle_source_generation = self.subtitle_source_generation;
+        let subtitle_timeline = self.subtitle_timeline.clone();
 
         // Queue restoration before the worker starts, so a device change never
         // plays the beginning of the file or briefly resumes a paused session.
@@ -321,8 +348,12 @@ impl Player {
             self.send(Command::Seek(start.position));
         }
         if start.subtitle_track.is_some() {
-            self.send(Command::SetSubtitleTrack(start.subtitle_track));
+            self.send(Command::SetSubtitleTrack(
+                start.subtitle_track,
+                subtitle_source_generation,
+            ));
         }
+        self.start_bitmap_reader();
         if start.ab_loop.is_some() {
             self.send(Command::SetAbLoop(start.ab_loop));
         }
@@ -331,6 +362,7 @@ impl Player {
         self.send(Command::SetNormalize(self.normalize));
         self.send(Command::SetEqualizer(self.equalizer));
         self.send(Command::SetNightMode(self.night_mode));
+        self.send(Command::SetChannelMode(self.channel_mode));
         if let Some(waker) = self.waker.clone() {
             self.send(Command::SetWaker(waker));
         }
@@ -345,6 +377,8 @@ impl Player {
                 sub_tx,
                 audio_buffer,
                 ended,
+                subtitle_source_generation,
+                subtitle_timeline,
             );
         }));
 
@@ -460,8 +494,63 @@ impl Player {
 
     /// Read cues from a subtitle stream of the file, `None` to stop reading.
     pub fn set_subtitle_track(&mut self, ordinal: Option<usize>) {
+        self.stop_bitmap_reader();
+        self.subtitle_source_generation = self.subtitle_source_generation.wrapping_add(1);
+        self.subtitle_timeline.fetch_add(1, Ordering::AcqRel);
+        self.pending_subs.clear();
         self.subtitle_track = ordinal;
-        self.send(Command::SetSubtitleTrack(ordinal));
+        self.send(Command::SetSubtitleTrack(
+            ordinal,
+            self.subtitle_source_generation,
+        ));
+        self.start_bitmap_reader();
+    }
+
+    /// Bitmap caches must be rebuilt after a seek or subtitle source change.
+    pub fn subtitle_generation(&self) -> u64 {
+        self.subtitle_timeline.load(Ordering::Acquire)
+    }
+
+    fn stop_bitmap_reader(&mut self) {
+        if let Some(stop) = self.bitmap_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Bitmap tracks (PGS, VobSub, DVB) are decoded by their own thread, since
+    /// the picture arrives as image rectangles the text path cannot shape.
+    fn start_bitmap_reader(&mut self) {
+        self.stop_bitmap_reader();
+        let (Some(ordinal), Some(path), Some(tx)) =
+            (self.subtitle_track, self.path.clone(), self.sub_tx.clone())
+        else {
+            return;
+        };
+        let bitmap = self
+            .info
+            .lock()
+            .ok()
+            .and_then(|info| {
+                info.as_ref()
+                    .and_then(|info| info.subtitle_tracks.get(ordinal).cloned())
+            })
+            .map(|track| crate::player::decoder::is_bitmap_subtitle(&track.codec))
+            .unwrap_or(false);
+        if !bitmap {
+            return;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.bitmap_stop = Some(stop.clone());
+        let sync = self.sync.clone();
+        crate::player::bitmap_subs::spawn(
+            path.to_string_lossy().into_owned(),
+            ordinal,
+            Arc::new(move || sync.position()),
+            self.subtitle_timeline.clone(),
+            self.subtitle_source_generation,
+            tx,
+            stop,
+        );
     }
 
     /// Repeat the segment between two positions, or clear it with `None`.
@@ -498,6 +587,12 @@ impl Player {
     pub fn set_night_mode(&mut self, on: bool) {
         self.night_mode = on;
         self.send(Command::SetNightMode(on));
+    }
+
+    /// Route the decoded channels: stereo, mono mix, swapped, or one side only.
+    pub fn set_channel_mode(&mut self, mode: ChannelMode) {
+        self.channel_mode = mode;
+        self.send(Command::SetChannelMode(mode));
     }
 
     /// Let the decode thread wake the event loop when a picture is ready, so
@@ -569,10 +664,16 @@ impl Player {
                 self.pending_subs.push(event);
             }
         }
+        let source = self.subtitle_source_generation;
+        let timeline = self.subtitle_generation();
+        self.pending_subs.retain(|event| {
+            event.generation == source && (event.image.is_none() || event.timeline == timeline)
+        });
         std::mem::take(&mut self.pending_subs)
     }
 
     fn stop_thread(&mut self) {
+        self.stop_bitmap_reader();
         let _ = self.commands.send(Command::Shutdown);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -668,6 +769,8 @@ fn decode_loop(
     subs: Sender<SubtitleEvent>,
     audio: Option<Arc<AudioBuffer>>,
     ended: Arc<AtomicBool>,
+    mut subtitle_source_generation: u64,
+    subtitle_timeline: Arc<AtomicU64>,
 ) {
     let mut pending_video: Option<crate::player::decoder::DecodedVideo> = None;
     // Set by the UI so every queued picture wakes the event loop for a repaint.
@@ -705,30 +808,34 @@ fn decode_loop(
     let mut fps_cap: Option<Duration> = None;
     let mut last_shown_at: Option<Instant> = None;
 
-    let spawn_backfill =
-        |subs: &Sender<SubtitleEvent>, info: &SharedInfo, ordinal: usize, target: Duration| {
-            let path = info
-                .lock()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|entry| entry.path.clone()));
-            if let Some(path) = path {
-                let from = target.saturating_sub(Duration::from_secs(20));
-                let to = target + Duration::from_secs(10);
-                let tx = subs.clone();
-                std::thread::spawn(
-                    move || match read_subtitle_window(&path, ordinal, from, to) {
-                        Ok(cues) => {
-                            for cue in cues {
-                                if tx.send(cue).is_err() {
-                                    break;
-                                }
+    let spawn_backfill = |subs: &Sender<SubtitleEvent>,
+                          info: &SharedInfo,
+                          ordinal: usize,
+                          target: Duration,
+                          generation: u64| {
+        let path = info
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|entry| entry.path.clone()));
+        if let Some(path) = path {
+            let from = target.saturating_sub(Duration::from_secs(20));
+            let to = target + Duration::from_secs(10);
+            let tx = subs.clone();
+            std::thread::spawn(
+                move || match read_subtitle_window(&path, ordinal, from, to) {
+                    Ok(cues) => {
+                        for mut cue in cues {
+                            cue.generation = generation;
+                            if tx.send(cue).is_err() {
+                                break;
                             }
                         }
-                        Err(e) => crate::utils::logger::warn(&format!("subtitle backfill: {e}")),
-                    },
-                );
-            }
-        };
+                    }
+                    Err(e) => crate::utils::logger::warn(&format!("subtitle backfill: {e}")),
+                },
+            );
+        }
+    };
 
     loop {
         // ---- commands ----
@@ -767,6 +874,7 @@ fn decode_loop(
                         a.set_paused(true);
                     }
                     sync.reset_clock(Duration::ZERO);
+                    subtitle_timeline.fetch_add(1, Ordering::AcqRel);
                     if let Some(a) = audio.as_ref() {
                         a.clear();
                     }
@@ -780,7 +888,13 @@ fn decode_loop(
                     audio_eof = !media.has_audio();
                     video_eof = !has_video;
                     if let Some(ord) = active_sub {
-                        spawn_backfill(&subs, &info, ord, Duration::ZERO);
+                        spawn_backfill(
+                            &subs,
+                            &info,
+                            ord,
+                            Duration::ZERO,
+                            subtitle_source_generation,
+                        );
                     }
                 }
                 Ok(Command::Seek(target)) => {
@@ -797,6 +911,7 @@ fn decode_loop(
                         a.set_paused(resync.is_some() || !playing);
                     }
                     sync.reset_clock(target);
+                    subtitle_timeline.fetch_add(1, Ordering::AcqRel);
                     // A video seek freezes the clock so the pre-roll cannot make
                     // the first new picture look late.
                     if resync.is_some() {
@@ -808,7 +923,7 @@ fn decode_loop(
                     video_eof = !has_video;
                     wall_anchor = Instant::now();
                     if let Some(ord) = active_sub {
-                        spawn_backfill(&subs, &info, ord, target);
+                        spawn_backfill(&subs, &info, ord, target, subtitle_source_generation);
                     }
                 }
                 Ok(Command::SeekRelative(delta)) => {
@@ -830,6 +945,7 @@ fn decode_loop(
                         a.set_paused(resync.is_some() || !playing);
                     }
                     sync.reset_clock(target);
+                    subtitle_timeline.fetch_add(1, Ordering::AcqRel);
                     // A video seek freezes the clock so the pre-roll cannot make
                     // the first new picture look late.
                     if resync.is_some() {
@@ -841,7 +957,7 @@ fn decode_loop(
                     video_eof = !has_video;
                     wall_anchor = Instant::now();
                     if let Some(ord) = active_sub {
-                        spawn_backfill(&subs, &info, ord, target);
+                        spawn_backfill(&subs, &info, ord, target, subtitle_source_generation);
                     }
                 }
                 Ok(Command::SetSpeed(speed)) => {
@@ -893,12 +1009,13 @@ fn decode_loop(
                             a.set_eof(false);
                         }
                         sync.reset_clock(target);
+                        subtitle_timeline.fetch_add(1, Ordering::AcqRel);
                         sync.set_ended(false);
                         ended.store(false, Ordering::Relaxed);
                         audio_eof = !media.has_audio();
                         video_eof = !has_video;
                         if let Some(ord) = active_sub {
-                            spawn_backfill(&subs, &info, ord, target);
+                            spawn_backfill(&subs, &info, ord, target, subtitle_source_generation);
                         }
                     }
                 }
@@ -932,12 +1049,13 @@ fn decode_loop(
                             pending_video = None;
                             hide_before = Some(pos);
                             sync.reset_clock(pos);
+                            subtitle_timeline.fetch_add(1, Ordering::AcqRel);
                             sync.set_ended(false);
                             ended.store(false, Ordering::Relaxed);
                             audio_eof = !media.has_audio();
                             video_eof = !has_video;
                             if let Some(ord) = active_sub {
-                                spawn_backfill(&subs, &info, ord, pos);
+                                spawn_backfill(&subs, &info, ord, pos, subtitle_source_generation);
                             }
                         }
                         Err(e) => {
@@ -945,16 +1063,23 @@ fn decode_loop(
                         }
                     }
                 }
-                Ok(Command::SetSubtitleTrack(ordinal)) => {
+                Ok(Command::SetSubtitleTrack(ordinal, generation)) => {
                     if let Err(e) = media.set_subtitle_track(ordinal) {
                         crate::utils::logger::warn(&format!("subtitle track: {e}"));
                     }
                     active_sub = ordinal;
+                    subtitle_source_generation = generation;
                     // The demuxer only carries what is still ahead, so the lines
                     // around the playhead are read from a second demuxer on its
                     // own thread; playback keeps running meanwhile.
                     if let Some(ordinal) = ordinal {
-                        spawn_backfill(&subs, &info, ordinal, sync.position());
+                        spawn_backfill(
+                            &subs,
+                            &info,
+                            ordinal,
+                            sync.position(),
+                            subtitle_source_generation,
+                        );
                     }
                 }
                 Ok(Command::SetAbLoop(range)) => {
@@ -980,12 +1105,13 @@ fn decode_loop(
                                 buf.set_paused(!playing);
                             }
                             sync.reset_clock(a);
+                            subtitle_timeline.fetch_add(1, Ordering::AcqRel);
                             sync.set_ended(false);
                             ended.store(false, Ordering::Relaxed);
                             audio_eof = !media.has_audio();
                             video_eof = !has_video;
                             if let Some(ord) = active_sub {
-                                spawn_backfill(&subs, &info, ord, a);
+                                spawn_backfill(&subs, &info, ord, a, subtitle_source_generation);
                             }
                         }
                     } else {
@@ -1015,6 +1141,7 @@ fn decode_loop(
                         crate::utils::logger::warn(&format!("audio night mode: {error}"));
                     }
                 }
+                Ok(Command::SetChannelMode(mode)) => media.set_channel_mode(mode),
                 Ok(Command::SetWaker(proxy)) => waker = Some(proxy),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
@@ -1023,7 +1150,8 @@ fn decode_loop(
 
         // Subtitle packets become cues as they arrive; the UI keeps them and
         // only needs them just before they are shown.
-        while let Some(event) = media.next_subtitle_event() {
+        while let Some(mut event) = media.next_subtitle_event() {
+            event.generation = subtitle_source_generation;
             if subs.send(event).is_err() {
                 return;
             }
@@ -1118,12 +1246,13 @@ fn decode_loop(
                     buf.set_eof(false);
                 }
                 sync.reset_clock(a);
+                subtitle_timeline.fetch_add(1, Ordering::AcqRel);
                 sync.set_ended(false);
                 ended.store(false, Ordering::Relaxed);
                 audio_eof = !media.has_audio();
                 video_eof = !has_video;
                 if let Some(ord) = active_sub {
-                    spawn_backfill(&subs, &info, ord, a);
+                    spawn_backfill(&subs, &info, ord, a, subtitle_source_generation);
                 }
                 continue;
             }
@@ -1149,6 +1278,7 @@ fn decode_loop(
                     a.set_paused(false);
                 }
                 sync.reset_clock(Duration::ZERO);
+                subtitle_timeline.fetch_add(1, Ordering::AcqRel);
                 sync.set_ended(false);
                 ended.store(false, Ordering::Relaxed);
                 audio_eof = !media.has_audio();
@@ -1156,7 +1286,13 @@ fn decode_loop(
                 pending_video = None;
                 hide_before = None;
                 if let Some(ord) = active_sub {
-                    spawn_backfill(&subs, &info, ord, Duration::ZERO);
+                    spawn_backfill(
+                        &subs,
+                        &info,
+                        ord,
+                        Duration::ZERO,
+                        subtitle_source_generation,
+                    );
                 }
                 continue;
             }
@@ -1330,6 +1466,90 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_source_changes_reject_inflight_old_events() {
+        let mut player = test_player(false, Instant::now());
+        let (tx, rx) = mpsc::channel();
+        player.subs = Some(rx);
+        let cue = |generation, timeline, text: &str| SubtitleEvent {
+            generation,
+            timeline,
+            start: Duration::ZERO,
+            end: Duration::from_secs(2),
+            text: text.to_string(),
+            image: None,
+        };
+        tx.send(cue(0, 0, "old queued")).unwrap();
+        player.set_subtitle_track(Some(1));
+        let source = player.subtitle_source_generation;
+        let timeline = player.subtitle_generation();
+        tx.send(cue(0, 0, "old backfill")).unwrap();
+        tx.send(cue(source, timeline, "new track")).unwrap();
+        let events = player.drain_subtitles();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].text, "new track");
+
+        let image = Arc::new(crate::player::decoder::SubtitleImage {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            video_width: 1,
+            video_height: 1,
+            rgba: vec![255; 4],
+        });
+        let mut old_bitmap = cue(source, timeline, "");
+        old_bitmap.image = Some(image.clone());
+        tx.send(old_bitmap).unwrap();
+        player.subtitle_timeline.fetch_add(1, Ordering::AcqRel);
+        let mut new_bitmap = cue(source, player.subtitle_generation(), "");
+        new_bitmap.image = Some(image);
+        tx.send(new_bitmap).unwrap();
+        let events = player.drain_subtitles();
+        assert_eq!(
+            events.len(),
+            1,
+            "bitmap results from before a seek are stale"
+        );
+        assert_eq!(events[0].timeline, player.subtitle_generation());
+
+        player.set_subtitle_track(None);
+        tx.send(cue(source, timeline, "late disabled track"))
+            .unwrap();
+        assert!(player.drain_subtitles().is_empty());
+    }
+
+    #[test]
+    fn paused_seeks_publish_a_new_subtitle_timeline() -> Result<()> {
+        let video = TestVideo::new();
+        let mut player = test_player(false, Instant::now());
+        player.open_from(
+            video.0.clone(),
+            PlaybackStart {
+                position: Duration::from_secs(2),
+                playing: false,
+                audio_track: 0,
+                subtitle_track: None,
+                ab_loop: None,
+            },
+        )?;
+        let until = Instant::now() + Duration::from_secs(2);
+        // The initial restore seek is itself a revision. Wait for it before
+        // testing a separate paused backward seek.
+        while player.subtitle_generation() < 2 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let before = player.subtitle_generation();
+        player.seek(Duration::from_secs(1));
+        while player.subtitle_generation() == before && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(player.subtitle_generation() > before);
+        assert!(!player.sync.is_playing());
+        assert_eq!(player.sync.position(), Duration::from_secs(1));
+        Ok(())
+    }
+
+    #[test]
     fn reopening_a_session_preserves_pause_position_and_preferences() -> Result<()> {
         let video = TestVideo::new();
         let mut player = test_player(false, Instant::now());
@@ -1448,7 +1668,13 @@ mod tests {
             normalize: false,
             equalizer: Equalizer::Flat,
             night_mode: false,
+            channel_mode: ChannelMode::Stereo,
             hardware_decoding: true,
+            path: None,
+            sub_tx: None,
+            bitmap_stop: None,
+            subtitle_source_generation: 0,
+            subtitle_timeline: Arc::new(AtomicU64::new(0)),
             waker: None,
             playlist: Vec::new(),
             last_tick: now,

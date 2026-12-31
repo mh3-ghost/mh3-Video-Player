@@ -1,4 +1,4 @@
-# MH3 Video Player 0.1.5 (Windows x64)
+# MH3 Video Player 0.1.6 (Windows x64)
 
 A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpeg).
 
@@ -43,6 +43,20 @@ A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpe
 - Browse the videos in a folder and open them as a playlist from
   View › Media library; the chosen folder is remembered.
 - The mouse wheel over the video changes the volume in 5% steps.
+- Audio › Channel layout routes the decoded sound to the speakers: Stereo,
+  Mono (both channels to the centre), Swap left / right, Left only or Right
+  only. The choice is remembered between runs and applied to every file.
+- Bitmap subtitle tracks (PGS from Blu-ray, VobSub/DVD, DVB) are decoded into
+  pictures and drawn over the video, so films without a text track show
+  subtitles too.
+- Only one window runs at a time: a second launch hands its files to the open
+  window and exits. Set `MH3_VIDEO_PLAYER_INSTANCE` to a different name to run
+  two copies side by side.
+- Playback keeps the display and the system awake, and lets them sleep again
+  when you pause, so a long film never trips the screen saver.
+- File › Copy file path copies the path of the playing file to the clipboard.
+- Pan a zoomed picture by dragging it with the mouse, the way a map is moved;
+  the view is clamped to the frame, so no gap ever shows at the edges.
 - Copy the current picture to the clipboard with `Ctrl+C`.
 - Burst capture: ten frames two seconds apart in one go, from the Playback menu.
 - The arrow-key seek step is selectable (2, 5, 10 or 30 seconds) and Shift
@@ -54,12 +68,12 @@ A desktop video player for Windows, written in Rust (winit + wgpu + egui + FFmpe
 
 ## Download and install
 
-`mh3-video-player-v0.1.5-windows-x64.zip` — unzip it anywhere and run
+`mh3-video-player-v0.1.6-windows-x64.zip` — unzip it anywhere and run
 `mh3-video-player.exe`. Windows 10 or 11, 64-bit. No codec pack and no Visual C++
 redistributable is needed: the FFmpeg DLLs, the C++ runtime and the license file
 are inside the zip.
 
-`mh3-video-player-0.1.5-windows-x64.msi` — installer for a single user: no
+`mh3-video-player-0.1.6-windows-x64.msi` — installer for a single user: no
 administrator rights, installs under your local app data, adds a Start menu
 shortcut, and uninstalls from Settings › Apps. The MSI is validated with the
 Windows Installer ICE checks when it is built.
@@ -69,7 +83,7 @@ then **Run anyway**.
 
 ---
 
-# پخش‌کننده ویدیو MH3 نسخه ۰.۱.۵ (ویندوز ۶۴ بیتی)
+# پخش‌کننده ویدیو MH3 نسخه ۰.۱.۶ (ویندوز ۶۴ بیتی)
 
 یک پخش‌کننده‌ی ویدیوی دسکتاپ برای ویندوز، نوشته‌شده با Rust (winit + wgpu + egui + FFmpeg).
 
@@ -111,6 +125,19 @@ then **Run anyway**.
 - مرور فایل‌های ویدیویی یک پوشه و باز کردن آن‌ها به‌صورت لیست پخش از
   View › Media library؛ پوشه‌ی انتخابی یادش می‌ماند.
 - چرخ ماوس روی تصویر، صدا را در گام‌های ۵٪ کم و زیاد می‌کند.
+- چیدمان کانال در منوی Audio، صدای رمزگشایی‌شده را به بلندگوها می‌فرستد: استریو،
+  مونو (هر دو کانال در مرکز)، جابه‌جایی چپ و راست، فقط چپ یا فقط راست. انتخاب
+  بین اجراها حفظ می‌شود و روی هر فایل اعمال می‌شود.
+- ترک‌های زیرنویس تصویری (PGS از بلوری، VobSub/DVD و DVB) به تصویر تبدیل و روی
+  ویدیو کشیده می‌شوند، پس فیلم‌هایی که ترک متنی ندارند هم زیرنویس نشان می‌دهند.
+- در هر لحظه فقط یک پنجره اجرا می‌شود: اجرای دوم فایل‌هایش را به پنجره‌ی باز
+  می‌فرستد و خودش بسته می‌شود. با گذاشتن `MH3_VIDEO_PLAYER_INSTANCE` روی نامی
+  دیگر می‌توان دو نسخه را همزمان اجرا کرد.
+- هنگام پخش، نمایشگر و سیستم بیدار می‌مانند و با توقف پخش دوباره آزاد می‌شوند،
+  بنابراین یک فیلم بلند اسکرین‌سیور را فعال نمی‌کند.
+- File › Copy file path مسیر فایل در حال پخش را در کلیپ‌بورد می‌گذارد.
+- جابه‌جایی تصویر زوم‌شده با کشیدن ماوس، مثل حرکت دادن نقشه؛ نما به کادر تصویر
+  محدود می‌ماند و هیچ‌وقت لبه‌ها خالی نمی‌شوند.
 - کپی تصویر فعلی در کلیپ‌بورد با `Ctrl+C`.
 - عکس‌برداری پیاپی: ده تصویر با فاصله‌ی دو ثانیه، از منوی Playback.
 - گام جابه‌جایی با کلیدهای جهت قابل انتخاب است (۲، ۵، ۱۰ یا ۳۰ ثانیه) و Shift
@@ -122,12 +149,12 @@ then **Run anyway**.
 
 ## دانلود و نصب
 
-فایل `mh3-video-player-v0.1.5-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
+فایل `mh3-video-player-v0.1.6-windows-x64.zip` — آن را در هر مسیری از حالت فشرده
 خارج کنید و `mh3-video-player.exe` را اجرا کنید. ویندوز ۱۰ یا ۱۱، نسخه ۶۴ بیتی.
 هیچ کدک جداگانه و هیچ Visual C++ Redistributable لازم نیست: DLLهای FFmpeg،
 ران‌تایم C++ و فایل مجوز همه داخل zip هستند.
 
-فایل `mh3-video-player-0.1.5-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
+فایل `mh3-video-player-0.1.6-windows-x64.msi` — نصب‌کننده‌ی تک‌کاربره: به دسترسی
 مدیر نیاز ندارد، زیر پوشه‌ی داده‌های محلی نصب می‌شود، میان‌بر منوی Start می‌سازد و
 از Settings › Apps حذف می‌شود. هنگام ساخت، MSI با بررسی‌های ICE ویندوز اعتبارسنجی
 می‌شود.

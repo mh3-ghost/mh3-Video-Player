@@ -25,7 +25,7 @@ use ffmpeg_next::{Packet, Rational};
 
 use crate::player::convert::{pack_rgba, Converter};
 use crate::player::hw::{self, HardwareDevice};
-use crate::utils::settings::Equalizer;
+use crate::utils::settings::{ChannelMode, Equalizer};
 
 /// Preferred output device sample rate.
 pub const AUDIO_RATE: u32 = 48_000;
@@ -72,9 +72,29 @@ pub struct SubtitleTrack {
 /// One subtitle line, in media time.
 #[derive(Clone, Debug)]
 pub struct SubtitleEvent {
+    /// Source revision assigned by the player before delivery.
+    pub generation: u64,
+    /// Seek revision; bitmap cues from an earlier position are discarded.
+    pub timeline: u64,
     pub start: Duration,
     pub end: Duration,
     pub text: String,
+    /// Set for bitmap subtitles (PGS, VobSub, DVB), which carry a picture
+    /// instead of text.
+    pub image: Option<std::sync::Arc<SubtitleImage>>,
+}
+
+/// A decoded bitmap subtitle, positioned in video pixels.
+#[derive(Clone, Debug)]
+pub struct SubtitleImage {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub video_width: u32,
+    pub video_height: u32,
+    /// Straight RGBA8 pixels, `width * height * 4` long.
+    pub rgba: Vec<u8>,
 }
 
 /// One chapter marker from the container.
@@ -143,6 +163,8 @@ pub struct Media {
     equalizer: Equalizer,
     /// Night compressor for quiet dialogue.
     night_mode: bool,
+    /// Which channels reach the speakers.
+    channel_mode: ChannelMode,
 }
 
 /// How many decoded frames we may take out of a decoder in one go while trying
@@ -385,6 +407,7 @@ impl Media {
                 normalize: false,
                 equalizer: Equalizer::Flat,
                 night_mode: false,
+                channel_mode: ChannelMode::Stereo,
             },
             info,
         ))
@@ -778,8 +801,20 @@ impl Media {
         }
     }
 
+    pub fn set_channel_mode(&mut self, mode: ChannelMode) {
+        self.channel_mode = mode;
+    }
+
     /// Next block of decoded, packed `f32` samples.
     pub fn next_audio_block(&mut self) -> Option<DecodedAudio> {
+        let mut block = self.next_unrouted_audio_block()?;
+        if let Some((_, channels)) = self.audio_output {
+            apply_channel_mode(&mut block.samples, channels as usize, self.channel_mode);
+        }
+        Some(block)
+    }
+
+    fn next_unrouted_audio_block(&mut self) -> Option<DecodedAudio> {
         loop {
             if !self.audio_suppressed {
                 if let Some(block) = self.held_audio.take() {
@@ -856,6 +891,29 @@ impl Media {
         if let Some(block) = self.filter_audio_block(block) {
             self.ready_audio.push_back(block);
         }
+    }
+}
+
+/// Route the interleaved output samples according to the chosen channel mode.
+/// Only stereo output has anything to route; a mono device passes through.
+fn apply_channel_mode(samples: &mut [f32], channels: usize, mode: ChannelMode) {
+    if channels != 2 || mode == ChannelMode::Stereo {
+        return;
+    }
+    for frame in samples.as_chunks_mut::<2>().0 {
+        let (left, right) = (frame[0], frame[1]);
+        let (out_left, out_right) = match mode {
+            ChannelMode::Stereo => (left, right),
+            ChannelMode::Mono => {
+                let mid = (left + right) * 0.5;
+                (mid, mid)
+            }
+            ChannelMode::Swap => (right, left),
+            ChannelMode::Left => (left, left),
+            ChannelMode::Right => (right, right),
+        };
+        frame[0] = out_left;
+        frame[1] = out_right;
     }
 }
 
@@ -1159,19 +1217,32 @@ fn subtitle_codec_name(parameters: ffmpeg_next::codec::Parameters) -> String {
 }
 
 /// Which subtitle payload shapes we know how to read.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SubKind {
     /// Timed text: SubRip and WebVTT payloads are the text itself.
     Plain,
     /// ASS/SSA: comma-separated fields, the text is last.
     Ass,
+    /// Picture-based: decoded by the subtitle decoder into RGBA rectangles.
+    Bitmap,
+}
+
+/// Whether a subtitle codec carries a picture rather than text.
+pub fn is_bitmap_subtitle(codec: &str) -> bool {
+    matches!(
+        codec,
+        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "dvdsub" | "vobsub"
+    )
 }
 
 fn sub_kind(codec: &str) -> Option<SubKind> {
     match codec {
         "subrip" | "srt" | "webvtt" | "text" => Some(SubKind::Plain),
         "ass" | "ssa" => Some(SubKind::Ass),
-        // Bitmap subtitles (PGS, DVD) would need image decoding and drawing.
+        // The picture is decoded per packet and drawn over the video.
+        "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "dvdsub" | "vobsub" => {
+            Some(SubKind::Bitmap)
+        }
         _ => None,
     }
 }
@@ -1262,6 +1333,9 @@ fn visible_in(start: Duration, end: Duration, from: Duration, to: Duration) -> b
 
 /// Turn one subtitle packet into a cue, when it carries text we can draw.
 fn subtitle_event(packet: &Packet, sub: &SubStream) -> Option<SubtitleEvent> {
+    if matches!(sub.kind, SubKind::Bitmap) {
+        return None;
+    }
     let start = packet
         .pts()
         .map(|pts| ts_to_duration(pts, sub.time_base))
@@ -1274,9 +1348,12 @@ fn subtitle_event(packet: &Packet, sub: &SubStream) -> Option<SubtitleEvent> {
     };
     let text = subtitle_text(packet.data()?, sub.kind)?;
     Some(SubtitleEvent {
+        generation: 0,
+        timeline: 0,
         start,
         end: start + span.max(Duration::from_millis(200)),
         text,
+        image: None,
     })
 }
 
@@ -1287,6 +1364,7 @@ fn subtitle_text(payload: &[u8], kind: SubKind) -> Option<String> {
         .trim();
     let body = match kind {
         SubKind::Plain => raw,
+        SubKind::Bitmap => return None,
         SubKind::Ass => {
             // Standalone Dialogue lines have a start-time field where Matroska
             // packets have a layer number (or an empty layer for SSA).
@@ -2215,10 +2293,75 @@ mod tests {
     }
 
     #[test]
-    fn only_text_codecs_are_offered() {
-        assert!(sub_kind("hdmv_pgs_subtitle").is_none());
-        assert!(sub_kind("dvd_subtitle").is_none());
-        assert!(sub_kind("subrip").is_some());
-        assert!(sub_kind("ass").is_some());
+    fn queued_and_paused_audio_is_routed_once_at_delivery() -> Result<()> {
+        let file = TestFile::new("wav");
+        write_test_wav(&file.0);
+        let (mut media, _) = Media::open(file.path_str(), Some((48_000, 2)), false)?;
+        media.set_channel_mode(ChannelMode::Swap);
+        let block = || DecodedAudio {
+            pts: None,
+            samples: vec![0.2, 0.8, -0.4, 0.4],
+        };
+        media.queue_audio_block(block());
+        assert_eq!(
+            media.next_audio_block().unwrap().samples,
+            [0.8, 0.2, 0.4, -0.4]
+        );
+
+        media.set_audio_suppressed(true);
+        media.queue_audio_block(block());
+        media.set_channel_mode(ChannelMode::Right);
+        media.set_audio_suppressed(false);
+        assert_eq!(
+            media.next_audio_block().unwrap().samples,
+            [0.8, 0.8, 0.4, 0.4],
+            "held samples must use the mode selected when playback resumes"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn channel_modes_route_a_stereo_pair() {
+        let source = [0.2, 0.8, -0.4, 0.4];
+        let mut samples = source;
+        apply_channel_mode(&mut samples, 2, ChannelMode::Stereo);
+        assert_eq!(samples, source);
+
+        let mut samples = source;
+        apply_channel_mode(&mut samples, 2, ChannelMode::Mono);
+        assert!((samples[0] - 0.5).abs() < 1e-6);
+        assert_eq!(samples[0], samples[1]);
+        assert!((samples[2] - 0.0).abs() < 1e-6);
+        assert_eq!(samples[2], samples[3]);
+
+        let mut samples = source;
+        apply_channel_mode(&mut samples, 2, ChannelMode::Swap);
+        assert_eq!(samples, [0.8, 0.2, 0.4, -0.4]);
+
+        let mut samples = source;
+        apply_channel_mode(&mut samples, 2, ChannelMode::Left);
+        assert_eq!(samples, [0.2, 0.2, -0.4, -0.4]);
+
+        let mut samples = source;
+        apply_channel_mode(&mut samples, 2, ChannelMode::Right);
+        assert_eq!(samples, [0.8, 0.8, 0.4, 0.4]);
+
+        // A mono device has no second channel to route.
+        let mut samples = source;
+        apply_channel_mode(&mut samples, 1, ChannelMode::Swap);
+        assert_eq!(samples, source);
+    }
+
+    #[test]
+    fn bitmap_codecs_are_offered_as_pictures() {
+        assert!(matches!(
+            sub_kind("hdmv_pgs_subtitle"),
+            Some(SubKind::Bitmap)
+        ));
+        assert!(matches!(sub_kind("dvd_subtitle"), Some(SubKind::Bitmap)));
+        assert!(is_bitmap_subtitle("hdmv_pgs_subtitle"));
+        assert!(!is_bitmap_subtitle("subrip"));
+        assert!(matches!(sub_kind("subrip"), Some(SubKind::Plain)));
+        assert!(matches!(sub_kind("ass"), Some(SubKind::Ass)));
     }
 }

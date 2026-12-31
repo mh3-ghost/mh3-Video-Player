@@ -27,10 +27,19 @@ use crate::utils::i18n::Language;
 use crate::utils::logger;
 use crate::utils::media_keys::{MediaKey, MediaKeys};
 use crate::utils::screenshot;
-use crate::utils::settings::{Equalizer, Settings, VideoFit};
+use crate::utils::settings::{ChannelMode, Equalizer, Settings, VideoFit};
 use crate::utils::subtitle::Subtitles;
 use crate::utils::theme::{self, Theme};
 use controls::{ControlAction, ControlBar, ControlState, RtlMenu};
+
+pub const NORMAL_MIN_WINDOW_SIZE: winit::dpi::LogicalSize<u32> = winit::dpi::LogicalSize {
+    width: 640,
+    height: 400,
+};
+const MINI_WINDOW_SIZE: winit::dpi::LogicalSize<u32> = winit::dpi::LogicalSize {
+    width: 420,
+    height: 260,
+};
 
 /// Neon swatches offered next to the free color picker in the Appearance
 /// window. They are plain accents, so the same hue tints the whole chrome.
@@ -215,7 +224,15 @@ struct Interaction {
     /// Seconds of "controls visible" time left after the last mouse move.
     controls_until: f64,
     fullscreen: bool,
+    fullscreen_was_maximized: bool,
     last_cursor: Option<egui::Pos2>,
+}
+
+/// Placement to return to when the temporary mini layout is closed.
+struct MiniRestore {
+    size: winit::dpi::PhysicalSize<u32>,
+    fullscreen: Option<Fullscreen>,
+    maximized: bool,
 }
 
 /// A deferred change from the playlist panel, applied after the rows are drawn.
@@ -228,6 +245,19 @@ enum PlaylistAction {
     Save,
     Load,
     Clear,
+}
+
+type BitmapCue = (
+    Duration,
+    Duration,
+    Arc<crate::player::decoder::SubtitleImage>,
+);
+type BitmapTexture = Option<(usize, egui::TextureHandle)>;
+
+enum PrimarySubtitleSource {
+    Off,
+    Internal(usize),
+    External(Subtitles),
 }
 
 /// The top-level application.
@@ -246,6 +276,16 @@ pub struct App {
     applied_adjustments: [f32; 4],
     settings: Settings,
     subtitles: Subtitles,
+    /// Bitmap subtitle images (PGS, VobSub) waiting to be shown, by media time.
+    bitmap_cues: Vec<BitmapCue>,
+    /// Texture of the bitmap subtitle currently on screen, keyed by image.
+    bitmap_texture: BitmapTexture,
+    /// Timeline epoch represented by the cached bitmap cues.
+    last_bitmap_generation: u64,
+    /// Last time the second-instance queue file was polled.
+    forward_poll: std::time::Instant,
+    /// Whether the display is currently held awake for playback.
+    awake: bool,
     /// Files opened together; next/previous and auto-advance walk this list.
     queue: Vec<PathBuf>,
     queue_index: usize,
@@ -286,6 +326,8 @@ pub struct App {
     flip_h: bool,
     flip_v: bool,
     zoom: f32,
+    /// Visible-window offset in texture units, moved by dragging the picture.
+    pan: egui::Vec2,
     /// A-B loop points.
     ab_a: Option<std::time::Duration>,
     ab_b: Option<std::time::Duration>,
@@ -319,6 +361,9 @@ pub struct App {
     burst: Option<BurstCapture>,
     /// System-wide media buttons: play/pause, next, previous, stop.
     media_keys: MediaKeys,
+    /// Notification-area icon. While it is present the window's close button
+    /// hides the player instead of quitting.
+    tray: Option<crate::utils::tray::TrayIcon>,
     /// Where that panel ended up last frame, so the mouse wheel over it scrolls
     /// the list instead of turning the volume down.
     playlist_rect: egui::Rect,
@@ -330,7 +375,9 @@ pub struct App {
     /// Windows Manage: the compact always-on-top layout and the size to
     /// restore when it is switched off.
     mini: bool,
-    mini_size: Option<winit::dpi::PhysicalSize<u32>>,
+    mini_restore: Option<MiniRestore>,
+    /// Last ordinary window size; temporary mini/fullscreen sizes are not saved.
+    windowed_size: winit::dpi::PhysicalSize<u32>,
     /// Wall-clock moment the sleep timer pauses playback.
     sleep_at: Option<std::time::Instant>,
     /// Pause when the current file ends instead of at a set time.
@@ -345,6 +392,8 @@ pub struct App {
     normalize_audio: bool,
     equalizer: Equalizer,
     night_mode: bool,
+    /// Which channels reach the speakers.
+    channel_mode: ChannelMode,
     exit_requested: bool,
     /// Started from the command line with nothing else queued: close the
     /// window when that playback ends, the way a command-line player does.
@@ -372,6 +421,9 @@ pub struct App {
     subtitle_fetch: Option<Receiver<anyhow::Result<PathBuf>>>,
     show_subtitle_url: bool,
     subtitle_url_text: String,
+    /// Pending OpenSubtitles search on a worker thread.
+    show_opensubtitles: bool,
+    opensubtitles_language: String,
     /// The latest release tag being fetched from GitHub.
     update_check: Option<Receiver<anyhow::Result<String>>>,
     show_update: bool,
@@ -428,6 +480,7 @@ impl App {
             settings.flip_v,
             settings.zoom,
         );
+        let pan = egui::Vec2::ZERO;
         let recent = settings.recent.clone();
         let window_size = settings.window;
         let hardware_decoding = settings.hardware_decoding;
@@ -438,6 +491,7 @@ impl App {
         let normalize_audio = settings.normalize_audio;
         let equalizer = settings.equalizer;
         let night_mode = settings.night_mode;
+        let channel_mode = settings.channel_mode;
         // A file handed over on the command line is a one-shot session; opening
         // anything from inside the window clears this.
         let launched_with_files = !files.is_empty();
@@ -473,6 +527,11 @@ impl App {
             applied_adjustments: [0.0, 1.0, 1.0, 1.0],
             settings,
             subtitles: Subtitles::empty(),
+            bitmap_cues: Vec::new(),
+            bitmap_texture: None,
+            last_bitmap_generation: 0,
+            forward_poll: std::time::Instant::now(),
+            awake: false,
             queue: Vec::new(),
             queue_index: 0,
             advanced_from: None,
@@ -495,6 +554,7 @@ impl App {
             flip_h,
             flip_v,
             zoom,
+            pan,
             ab_a: None,
             ab_b: None,
             bookmarks: Vec::new(),
@@ -516,11 +576,15 @@ impl App {
             jump_focus: false,
             show_history: false,
             mini: false,
-            mini_size: None,
+            mini_restore: None,
+            windowed_size: window_size
+                .map(|(w, h)| winit::dpi::PhysicalSize::new(w, h))
+                .unwrap_or_else(|| window.inner_size()),
             show_media_info: false,
             show_playlist: playlist_panel,
             burst: None,
             media_keys: MediaKeys::new(),
+            tray: crate::utils::tray::install(waker.clone()),
             playlist_rect: egui::Rect::NOTHING,
             sleep_at: None,
             sleep_end_of_file: false,
@@ -530,6 +594,7 @@ impl App {
             normalize_audio,
             equalizer,
             night_mode,
+            channel_mode,
             exit_requested: false,
             close_when_finished: launched_with_files,
             interaction: Interaction::default(),
@@ -545,6 +610,8 @@ impl App {
             subtitle_fetch: None,
             show_subtitle_url: false,
             subtitle_url_text: String::new(),
+            show_opensubtitles: false,
+            opensubtitles_language: String::new(),
             update_check: None,
             show_update: false,
             update_message: None,
@@ -566,6 +633,7 @@ impl App {
         app.player.set_normalize(app.settings.normalize_audio);
         app.player.set_equalizer(app.settings.equalizer);
         app.player.set_night_mode(app.settings.night_mode);
+        app.player.set_channel_mode(app.settings.channel_mode);
         app.player.set_waker(waker);
         app.media_keys.set_enabled(app.settings.media_keys);
         app.player.set_recent(recent);
@@ -648,7 +716,14 @@ impl App {
                 }
                 match event {
                     WindowEvent::CloseRequested => {
-                        self.exit_requested = true;
+                        if self.tray.is_some() {
+                            // The icon keeps the app reachable: close hides it.
+                            if let Some(window) = &self.window {
+                                window.set_visible(false);
+                            }
+                        } else {
+                            self.exit_requested = true;
+                        }
                         elwt.set_control_flow(ControlFlow::Wait);
                     }
                     WindowEvent::Resized(size) => {
@@ -656,6 +731,16 @@ impl App {
                             gfx.resize(size.width, size.height);
                         }
                         if let Some(window) = &self.window {
+                            let minimum: winit::dpi::PhysicalSize<u32> =
+                                NORMAL_MIN_WINDOW_SIZE.to_physical(window.scale_factor());
+                            if !self.mini
+                                && !self.interaction.fullscreen
+                                && !window.is_maximized()
+                                && size.width >= minimum.width
+                                && size.height >= minimum.height
+                            {
+                                self.windowed_size = size;
+                            }
                             window.request_redraw();
                         }
                     }
@@ -717,6 +802,20 @@ impl App {
                     // winit 0.29 exits through the event loop target.
                     elwt.exit();
                     return;
+                }
+                self.poll_forwarded_files();
+                if let Some(command) = crate::utils::tray::poll() {
+                    match command {
+                        crate::utils::tray::TrayCommand::Show => {
+                            if let Some(window) = &self.window {
+                                window.set_visible(true);
+                                window.focus_window();
+                                window.request_redraw();
+                            }
+                        }
+                        crate::utils::tray::TrayCommand::TogglePlay => self.player.toggle_play(),
+                        crate::utils::tray::TrayCommand::Exit => self.exit_requested = true,
+                    }
                 }
                 // Repaint at the rate the picture actually changes. Waiting
                 // with `WaitUntil` lets the loop sleep instead of spinning
@@ -888,12 +987,20 @@ impl App {
     }
 
     fn toggle_fullscreen(&mut self) {
+        // Fullscreen is a full-player mode, not a fullscreen mini layout.
+        if self.mini {
+            self.restore_from_mini(false);
+        }
         let Some(window) = &self.window else { return };
         if self.interaction.fullscreen {
             window.set_fullscreen(None);
             self.interaction.fullscreen = false;
             self.flash(tr!("Fullscreen off"));
         } else {
+            self.interaction.fullscreen_was_maximized = window.is_maximized();
+            if !window.is_maximized() {
+                self.windowed_size = window.inner_size();
+            }
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
             self.interaction.fullscreen = true;
             self.flash(tr!("Fullscreen on"));
@@ -902,25 +1009,54 @@ impl App {
 
     /// Shrink the window into a small always-on-top player, or restore it.
     fn toggle_mini(&mut self) {
-        let Some(window) = &self.window else { return };
         if self.mini {
-            if let Some(size) = self.mini_size {
-                let _ = window.request_inner_size(size);
-            }
-            window.set_window_level(if self.always_on_top {
-                WindowLevel::AlwaysOnTop
-            } else {
-                WindowLevel::Normal
-            });
-            self.mini = false;
+            self.restore_from_mini(true);
             self.flash(tr!("Mini player off"));
         } else {
-            self.mini_size = Some(window.inner_size());
-            window.set_window_level(WindowLevel::AlwaysOnTop);
-            let _ = window.request_inner_size(winit::dpi::LogicalSize::new(420.0_f32, 260.0_f32));
+            let Some(window) = &self.window else { return };
+            let fullscreen = window.fullscreen();
+            let maximized = if fullscreen.is_some() {
+                self.interaction.fullscreen_was_maximized
+            } else {
+                window.is_maximized()
+            };
+            if fullscreen.is_none() && !maximized {
+                self.windowed_size = window.inner_size();
+            }
+            self.mini_restore = Some(MiniRestore {
+                size: self.windowed_size,
+                fullscreen,
+                maximized,
+            });
             self.mini = true;
-            self.flash(tr!("Mini player: press the pin to restore"));
+            self.interaction.fullscreen = false;
+            window.set_fullscreen(None);
+            window.set_maximized(false);
+            // The ordinary 640x400 minimum would otherwise prevent shrinking.
+            window.set_min_inner_size(Some(MINI_WINDOW_SIZE));
+            window.set_window_level(WindowLevel::AlwaysOnTop);
+            let _ = window.request_inner_size(MINI_WINDOW_SIZE);
+            self.flash(tr!("Mini player: click Restore to return"));
         }
+    }
+
+    fn restore_from_mini(&mut self, restore_fullscreen: bool) {
+        let Some(window) = &self.window else { return };
+        self.mini = false;
+        window.set_min_inner_size(Some(NORMAL_MIN_WINDOW_SIZE));
+        if let Some(restore) = self.mini_restore.take() {
+            let _ = window.request_inner_size(restore.size);
+            window.set_maximized(restore.maximized);
+            self.interaction.fullscreen_was_maximized = restore.maximized;
+            let fullscreen = restore.fullscreen.filter(|_| restore_fullscreen);
+            self.interaction.fullscreen = fullscreen.is_some();
+            window.set_fullscreen(fullscreen);
+        }
+        window.set_window_level(if self.always_on_top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        });
     }
 
     /// Nudge the playback rate up or down the preset list.
@@ -1236,6 +1372,57 @@ impl App {
         self.status = tr!("Downloading subtitles…").to_string();
     }
 
+    /// Search OpenSubtitles for the current file and load the first hit.
+    fn search_opensubtitles(&mut self) {
+        if self.subtitle_fetch.is_some() {
+            return;
+        }
+        let key = self.settings.opensubtitles_api_key.trim().to_string();
+        if key.is_empty() {
+            self.status = tr!("Needs an OpenSubtitles API key").to_string();
+            return;
+        }
+        let Some(info) = self.player.info() else {
+            self.status = tr!("Online search needs a local video file").to_string();
+            return;
+        };
+        let video = PathBuf::from(&info.path);
+        let Some(stem) = video
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+        else {
+            self.status = tr!("Online search needs a local video file").to_string();
+            return;
+        };
+        if is_remote_source(&video) {
+            self.status = tr!("Online search needs a local video file").to_string();
+            return;
+        }
+        let query = stem.replace(['.', '_'], " ");
+        let dir = video
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(std::env::temp_dir);
+        let target = dir.join(format!("{stem}.opensubtitles.srt"));
+        let language = if self.opensubtitles_language.trim().is_empty() {
+            self.settings.language.tag().to_string()
+        } else {
+            self.opensubtitles_language.trim().to_string()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let outcome = (|| -> anyhow::Result<PathBuf> {
+                let id = crate::utils::opensubtitles::find(&key, &query, &language)?;
+                let bytes = crate::utils::opensubtitles::fetch(&key, id)?;
+                std::fs::write(&target, &bytes)?;
+                Ok(target)
+            })();
+            let _ = tx.send(outcome);
+        });
+        self.subtitle_fetch = Some(rx);
+        self.status = tr!("Searching subtitles…").to_string();
+    }
+
     /// Pick up a finished subtitle download, if there is one.
     fn poll_subtitle_fetch(&mut self) -> bool {
         let Some(rx) = self.subtitle_fetch.as_ref() else {
@@ -1251,6 +1438,7 @@ impl App {
             Ok(path) => {
                 self.load_subtitles(&path);
                 self.show_subtitle_url = false;
+                self.show_opensubtitles = false;
             }
             Err(error) => {
                 logger::warn(&format!("subtitle download failed: {error}"));
@@ -1368,7 +1556,31 @@ impl App {
     fn load_sibling_subtitles(&mut self, video: &std::path::Path) {
         match Subtitles::sibling_for(video) {
             Some(path) => self.load_subtitles(&path),
-            None => self.subtitles = Subtitles::empty(),
+            None => self.switch_primary_subtitles(PrimarySubtitleSource::Off),
+        }
+    }
+
+    /// Every primary-source change invalidates both kinds of rendered cues and
+    /// the decoder/backfill work that belonged to the previous selection.
+    fn switch_primary_subtitles(&mut self, source: PrimarySubtitleSource) {
+        // A completed URL/search request must not undo a later manual choice.
+        self.subtitle_fetch = None;
+        replace_primary_subtitles(
+            source,
+            &mut self.subtitles,
+            &mut self.sub_source,
+            &mut self.bitmap_cues,
+            &mut self.bitmap_texture,
+        );
+        self.player.set_subtitle_track(self.sub_source);
+        self.last_bitmap_generation = self.player.subtitle_generation();
+    }
+
+    fn refresh_bitmap_generation(&mut self, generation: u64) {
+        if self.last_bitmap_generation != generation {
+            self.bitmap_cues.clear();
+            self.bitmap_texture = None;
+            self.last_bitmap_generation = generation;
         }
     }
 
@@ -1381,13 +1593,13 @@ impl App {
                     path.display()
                 ));
                 self.status = crate::utils::i18n::fill("Subtitles: {}", &[&file_name(path)]);
-                self.subtitles = subtitles;
+                self.switch_primary_subtitles(PrimarySubtitleSource::External(subtitles));
             }
             Err(e) => {
                 logger::warn(&format!("subtitles {}: {e}", path.display()));
                 self.status =
                     crate::utils::i18n::fill("Cannot load subtitles: {}", &[&e.to_string()]);
-                self.subtitles = Subtitles::empty();
+                self.switch_primary_subtitles(PrimarySubtitleSource::Off);
             }
         }
     }
@@ -1439,7 +1651,7 @@ impl App {
     }
 
     fn toggle_subtitles(&mut self) {
-        if self.subtitles.is_empty() {
+        if self.subtitles.is_empty() && self.sub_source.is_none() {
             self.status = tr!("No subtitles loaded");
             self.flash(tr!("No subtitles loaded"));
             return;
@@ -1598,6 +1810,7 @@ impl App {
             self.saturation = 1.0;
             self.settings.gamma = 1.0;
             self.zoom = 1.0;
+            self.pan = egui::Vec2::ZERO;
             self.flash(tr!("Picture adjustments reset"));
         }
         self.settings.brightness = self.brightness;
@@ -1654,7 +1867,7 @@ impl App {
         self.settings.always_on_top = on;
         self.settings.save();
         if let Some(w) = &self.window {
-            w.set_window_level(if on {
+            w.set_window_level(if on || self.mini {
                 WindowLevel::AlwaysOnTop
             } else {
                 WindowLevel::Normal
@@ -1980,6 +2193,70 @@ impl App {
         ));
     }
 
+    /// Route the decoded channels and remember the choice.
+    fn set_channel_mode(&mut self, mode: ChannelMode) {
+        self.channel_mode = mode;
+        self.player.set_channel_mode(mode);
+        self.settings.channel_mode = mode;
+        self.settings.save();
+        self.flash(crate::utils::i18n::fill(
+            "Audio channels: {}",
+            &[crate::utils::i18n::raw(mode.label())],
+        ));
+    }
+
+    /// Draw a bitmap subtitle image over the video, scaled to the picture.
+    fn draw_bitmap_subtitle(
+        &mut self,
+        ui: &egui::Ui,
+        video: egui::Rect,
+        image: &std::sync::Arc<crate::player::decoder::SubtitleImage>,
+    ) {
+        let key = std::sync::Arc::as_ptr(image) as usize;
+        let texture = match &self.bitmap_texture {
+            Some((cached, texture)) if *cached == key => texture.clone(),
+            _ => {
+                let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                    [image.width as usize, image.height as usize],
+                    &image.rgba,
+                );
+                let texture =
+                    ui.ctx()
+                        .load_texture("bitmap_subtitle", pixels, egui::TextureOptions::LINEAR);
+                self.bitmap_texture = Some((key, texture.clone()));
+                texture
+            }
+        };
+        let scale_x = video.width() / image.video_width.max(1) as f32;
+        let scale_y = video.height() / image.video_height.max(1) as f32;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(
+                video.min.x + image.x as f32 * scale_x,
+                video.min.y + image.y as f32 * scale_y,
+            ),
+            egui::vec2(image.width as f32 * scale_x, image.height as f32 * scale_y),
+        );
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    }
+
+    /// Put the current file's path on the clipboard.
+    fn copy_current_path(&mut self) {
+        let Some(path) = self.queue.get(self.queue_index) else {
+            return;
+        };
+        let text = path.display().to_string();
+        self.egui_ctx.copy_text(text.clone());
+        self.flash(crate::utils::i18n::fill(
+            "Copied path: {}",
+            &[crate::utils::i18n::raw(&text)],
+        ));
+    }
+
     fn open_jump(&mut self) {
         self.jump_text = format_time(self.player.sync().position());
         self.show_jump = true;
@@ -2232,43 +2509,62 @@ impl App {
 
     fn load_playlist(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Playlist", &["m3u", "m3u8"])
+            .add_filter("Playlist", &["m3u", "m3u8", "pls", "xspf", "cue"])
             .pick_file()
         {
-            if let Ok(content) = std::fs::read_to_string(&path) {
-                let files: Vec<PathBuf> = content
-                    .trim_start_matches('\u{feff}')
-                    .lines()
-                    .map(|l| l.trim())
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(|entry| {
-                        let source = PathBuf::from(entry);
-                        if is_remote_source(&source) || source.is_absolute() {
-                            source
-                        } else {
-                            path.parent()
-                                .unwrap_or(std::path::Path::new("."))
-                                .join(source)
-                        }
-                    })
-                    .filter(|p| is_remote_source(p) || p.is_file())
-                    .collect();
-                if !files.is_empty() {
-                    self.queue = files;
-                    self.queue_index = 0;
-                    if let Some(first) = self.queue.first().cloned() {
-                        self.load_path(first);
-                    }
-                    self.status = crate::utils::i18n::fill(
-                        "Playlist: {} file(s)",
-                        &[&self.queue.len().to_string()],
-                    );
+            let Ok(content) = std::fs::read_to_string(&path) else {
+                return;
+            };
+            let Some(playlist) = crate::utils::playlist::parse(&path, &content) else {
+                self.status =
+                    crate::utils::i18n::fill("Unknown playlist format: {}", &[&file_name(&path)]);
+                return;
+            };
+            let files: Vec<PathBuf> = playlist
+                .entries
+                .into_iter()
+                .filter(|p| is_remote_source(p) || p.is_file())
+                .collect();
+            if !files.is_empty() {
+                self.queue = files;
+                self.queue_index = 0;
+                if let Some(first) = self.queue.first().cloned() {
+                    self.load_path(first);
                 }
+                self.status = crate::utils::i18n::fill(
+                    "Playlist: {} file(s)",
+                    &[&self.queue.len().to_string()],
+                );
             }
         }
     }
 
     // -------------------------------------------------------------- playlist
+
+    /// Receive interactive opens even while the window is hidden in the tray.
+    fn poll_forwarded_files(&mut self) {
+        if self.forward_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.forward_poll = std::time::Instant::now();
+        let forwarded = crate::utils::instance::take_forwarded();
+        let Some(first) =
+            append_forwarded_sources(&mut self.queue, &mut self.queue_index, forwarded)
+        else {
+            return;
+        };
+        self.close_when_finished = false;
+        self.pan = egui::Vec2::ZERO;
+        self.secondary_subtitles = Subtitles::empty();
+        self.occluded = false;
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.focus_window();
+            window.request_redraw();
+        }
+        self.load_path(first);
+    }
 
     fn add_files(&mut self) {
         let mut dialog = rfd::FileDialog::new().add_filter("Video", VIDEO_EXTENSIONS);
@@ -2426,7 +2722,7 @@ impl App {
     /// The playlist side panel. Every change is deferred so the rows can borrow
     /// the queue while they are drawn.
     fn playlist_panel(&mut self, ctx: &egui::Context) {
-        if !self.show_playlist {
+        if !self.show_playlist || self.mini {
             return;
         }
         let entries = self.queue.clone();
@@ -2635,6 +2931,7 @@ impl App {
         // Anything opened from inside the window is an interactive session: it
         // keeps the window open when the file ends.
         self.close_when_finished = false;
+        self.pan = egui::Vec2::ZERO;
         self.secondary_subtitles = Subtitles::empty();
         match self.queue.iter().position(|queued| *queued == path) {
             Some(index) => self.queue_index = index,
@@ -2651,6 +2948,7 @@ impl App {
         logger::info(&format!("opening {}", path.display()));
         match self.player.open(path.clone()) {
             Ok(()) => {
+                self.switch_primary_subtitles(PrimarySubtitleSource::Off);
                 if let Some(gfx) = self.gfx.as_mut() {
                     self.texture.clear(&mut gfx.egui_renderer);
                 }
@@ -2696,8 +2994,6 @@ impl App {
                 self.settings.push_recent(&path);
                 self.settings.save();
                 self.advanced_from = None;
-                self.sub_source = None;
-                self.subtitles = Subtitles::empty();
                 if !is_remote_source(&path) {
                     self.load_sibling_subtitles(&path);
                 }
@@ -2710,8 +3006,9 @@ impl App {
                             .cloned()
                     });
                     if let Some(track) = track {
-                        self.player.set_subtitle_track(Some(track.ordinal));
-                        self.sub_source = Some(track.ordinal);
+                        self.switch_primary_subtitles(PrimarySubtitleSource::Internal(
+                            track.ordinal,
+                        ));
                         self.status = crate::utils::i18n::fill(
                             "Subtitles: track {}",
                             &[&(track.ordinal + 1).to_string()],
@@ -2809,9 +3106,18 @@ impl App {
             // Keep the hue moving even when a paused video asks for no frames.
             ctx.request_repaint();
         }
-        // Cues decoded since the last frame join whichever track is on.
+        // A seek/loop invalidates images whose duration was inferred on the old
+        // timeline. The engine also filters events from previous sources.
+        self.refresh_bitmap_generation(self.player.subtitle_generation());
         for event in self.player.drain_subtitles() {
-            self.subtitles.push_cue(event.start, event.end, event.text);
+            match event.image {
+                Some(image) => {
+                    // A seek can finish between the epoch read and the drain.
+                    self.refresh_bitmap_generation(event.timeline);
+                    cache_bitmap_cue(&mut self.bitmap_cues, (event.start, event.end, image));
+                }
+                None => self.subtitles.push_cue(event.start, event.end, event.text),
+            }
         }
         // Rebuilt below from the bars that are actually drawn this frame; the
         // subtitle overlay uses `last_bottom_inset` (measured on the previous
@@ -2844,6 +3150,13 @@ impl App {
             self.flash("Sleep timer: paused");
         }
 
+        // Keep the display awake while a video actually plays.
+        let active = has_file && playing;
+        if active != self.awake {
+            crate::utils::instance::keep_awake(active);
+            self.awake = active;
+        }
+
         // Periodic checkpoint: only while something actually moves, so a paused
         // player stops rewriting the settings file.
         if has_file
@@ -2864,6 +3177,11 @@ impl App {
             .secondary_subtitles
             .text_at(snapshot.position, self.secondary_delay_ms)
             .map(|line| line.to_string());
+        // Bitmap subtitle (PGS, VobSub) covering this position, if any.
+        let bitmap_at = subtitle_position(snapshot.position, self.subtitle_delay_ms);
+        self.bitmap_cues
+            .retain(|(_, end, _)| end.saturating_add(Duration::from_secs(5)) > bitmap_at);
+        let bitmap_line = bitmap_subtitle_at(&self.bitmap_cues, bitmap_at, self.subtitles.enabled);
 
         let preview_time = self.control_bar.preview_position(snapshot.duration);
         let preview_path = info.as_ref().map(|entry| entry.path.clone());
@@ -2921,6 +3239,14 @@ impl App {
                         if ui.button(tr!("Open URL...")).clicked() {
                             ui.close_menu();
                             self.open_url_dialog();
+                        }
+                        let has_current = self.queue.get(self.queue_index).is_some();
+                        if ui
+                            .add_enabled(has_current, egui::Button::new(tr!("Copy file path")))
+                            .clicked()
+                        {
+                            ui.close_menu();
+                            self.copy_current_path();
                         }
                         ui.rtl_menu(tr!("Screenshots"), |ui| {
                             if ui.button(tr!("Choose folder...")).clicked() {
@@ -3257,6 +3583,17 @@ impl App {
                         if output_menu.response.clicked() {
                             self.audio_devices = Player::output_devices();
                         }
+                        ui.rtl_menu(tr!("Channel layout"), |ui| {
+                            for mode in ChannelMode::ALL {
+                                if ui
+                                    .radio(self.channel_mode == mode, tr!(mode.label()))
+                                    .clicked()
+                                {
+                                    self.set_channel_mode(mode);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
                         ui.rtl_menu(tr!("Audio delay"), |ui| {
                             if ui.button("-100 ms").clicked() {
                                 self.set_audio_delay(self.audio_delay_ms - 100);
@@ -3326,6 +3663,10 @@ impl App {
                             ui.close_menu();
                             self.show_subtitle_url = true;
                         }
+                        if ui.button(tr!("Search subtitles online…")).clicked() {
+                            ui.close_menu();
+                            self.show_opensubtitles = true;
+                        }
                         if ui
                             .add_enabled(
                                 !self.secondary_subtitles.is_empty(),
@@ -3337,7 +3678,7 @@ impl App {
                             ui.close_menu();
                         }
                         let mut enabled = self.subtitles.enabled;
-                        let loaded = !self.subtitles.is_empty();
+                        let loaded = !self.subtitles.is_empty() || self.sub_source.is_some();
                         if ui
                             .add_enabled(
                                 loaded,
@@ -3454,9 +3795,9 @@ impl App {
                                         }
                                         let active = self.sub_source == Some(track.ordinal);
                                         if ui.selectable_label(active, name).clicked() {
-                                            self.subtitles = Subtitles::empty();
-                                            self.player.set_subtitle_track(Some(track.ordinal));
-                                            self.sub_source = Some(track.ordinal);
+                                            self.switch_primary_subtitles(
+                                                PrimarySubtitleSource::Internal(track.ordinal),
+                                            );
                                             self.status = crate::utils::i18n::fill(
                                                 "Subtitles: track {}",
                                                 &[&(track.ordinal + 1).to_string()],
@@ -3465,12 +3806,13 @@ impl App {
                                         }
                                     }
                                     if ui
-                                        .selectable_label(self.sub_source.is_none(), tr!("Off"))
+                                        .selectable_label(
+                                            self.sub_source.is_none() && self.subtitles.is_empty(),
+                                            tr!("Off"),
+                                        )
                                         .clicked()
                                     {
-                                        self.subtitles = Subtitles::empty();
-                                        self.player.set_subtitle_track(None);
-                                        self.sub_source = None;
+                                        self.switch_primary_subtitles(PrimarySubtitleSource::Off);
                                         ui.close_menu();
                                     }
                                 });
@@ -3591,6 +3933,9 @@ impl App {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 let mut picture_rect: Option<egui::Rect> = None;
+                let mut drag_uv =
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+                let mut drag_rect = rect;
                 if let Some(tex) = self.texture.id() {
                     let (vw, vh) = self.texture.size();
                     if vw > 0 && vh > 0 {
@@ -3642,7 +3987,13 @@ impl App {
                                 egui::vec2(uv.width() / z, uv.height() / z),
                             );
                         }
-                        // Subtitles follow the visible picture area.
+                        // Pan: slide the visible window inside the frame.
+                        if self.pan != egui::Vec2::ZERO {
+                            uv = uv.translate(self.pan);
+                        }
+                        uv = clamp_uv(uv);
+                        drag_uv = uv;
+                        drag_rect = image_rect;
                         picture_rect = Some(image_rect);
                         draw_video_textured(
                             ui.painter(),
@@ -3671,6 +4022,11 @@ impl App {
                 }
                 if snapshot.ended {
                     controls::overlay_badge(painter, rect, "End of file");
+                }
+
+                // Bitmap subtitles draw first, as images over the picture.
+                if let (Some(video), Some(image)) = (picture_rect, bitmap_line) {
+                    self.draw_bitmap_subtitle(ui, video, &image);
                 }
 
                 // Subtitles sit on the picture itself, not on the letterbox.
@@ -3716,8 +4072,29 @@ impl App {
                 }
 
                 // Click on the picture toggles play/pause (single click).
-                let response =
-                    ui.interact(rect, ui.id().with("video_surface"), egui::Sense::click());
+                let response = ui.interact(
+                    rect,
+                    ui.id().with("video_surface"),
+                    egui::Sense::click_and_drag(),
+                );
+                // Drag the picture while zoomed in, the way a map is moved.
+                if response.dragged()
+                    && self.zoom > 1.001
+                    && drag_rect.width() > 0.0
+                    && drag_rect.height() > 0.0
+                {
+                    let delta = response.drag_delta();
+                    let max = egui::vec2(
+                        ((1.0 - drag_uv.width()) * 0.5).max(0.0),
+                        ((1.0 - drag_uv.height()) * 0.5).max(0.0),
+                    );
+                    self.pan -= egui::vec2(
+                        delta.x / drag_rect.width() * drag_uv.width(),
+                        delta.y / drag_rect.height() * drag_uv.height(),
+                    );
+                    self.pan.x = self.pan.x.clamp(-max.x, max.x);
+                    self.pan.y = self.pan.y.clamp(-max.y, max.y);
+                }
                 if response.clicked() && has_file {
                     self.player.toggle_play();
                 }
@@ -3756,6 +4133,11 @@ impl App {
         if !show_bar {
             self.control_bar.reset_waveform();
         }
+        // In fullscreen the pointer hides with the controls, like a cinema
+        // player, and comes back on any movement.
+        if !show_bar && self.interaction.fullscreen {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
 
         if self.mini {
             // Compact strip: play/pause, position and the way back out.
@@ -3789,7 +4171,7 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .button(tr!("Restore"))
-                                .on_hover_text(tr!("Back to the full player (Ctrl+M)"))
+                                .on_hover_text(tr!("Back to the full player (Ctrl+Shift+M)"))
                                 .clicked()
                             {
                                 self.toggle_mini();
@@ -4472,6 +4854,62 @@ impl App {
             }
         }
 
+        if self.show_opensubtitles {
+            let mut open = self.show_opensubtitles;
+            let mut search = false;
+            let busy = self.subtitle_fetch.is_some();
+            let mut key = self.settings.opensubtitles_api_key.clone();
+            let mut language = self.opensubtitles_language.clone();
+            let file_name = self
+                .player
+                .info()
+                .map(|info| {
+                    std::path::Path::new(&info.path)
+                        .file_stem()
+                        .map(|stem| stem.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| info.path.clone())
+                })
+                .unwrap_or_else(|| "—".to_string());
+            egui::Window::new(tr!("Search subtitles online"))
+                .open(&mut open)
+                .default_width(440.0)
+                .show(ctx, |ui| {
+                    ui.label(crate::utils::i18n::fill("Search for: {}", &[&file_name]));
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("Language"));
+                        ui.add(egui::TextEdit::singleline(&mut language).desired_width(80.0));
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("OpenSubtitles API key"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut key)
+                                .password(true)
+                                .desired_width(200.0),
+                        );
+                    });
+                    ui.label(tr!("Free key at opensubtitles.com/api"));
+                    ui.add_space(6.0);
+                    ui.add_enabled(
+                        !busy,
+                        egui::Button::new(if busy {
+                            tr!("Searching…")
+                        } else {
+                            tr!("Search")
+                        }),
+                    )
+                    .clicked()
+                    .then(|| search = true);
+                });
+            self.show_opensubtitles = open;
+            self.opensubtitles_language = language;
+            self.settings.opensubtitles_api_key = key.trim().to_string();
+            if search {
+                self.search_opensubtitles();
+            }
+        }
+
         if self.show_library {
             let mut open = self.show_library;
             let mut choose = false;
@@ -4694,12 +5132,17 @@ impl App {
         // Take the newest picture and upload it before the UI runs, so the
         // first paint of this frame already samples the new texture.
         self.player.poll();
-        let adjustments = [
+        let mut adjustments = [
             self.brightness,
             self.contrast,
             self.saturation,
             self.settings.gamma,
         ];
+        // Holding `\` shows the decoded picture, so an edit can be compared
+        // with the original without resetting the sliders.
+        if egui_ctx.input(|i| i.key_down(egui::Key::Backslash)) {
+            adjustments = [0.0, 1.0, 1.0, 1.0];
+        }
         let mut new_frame = false;
         if let Some(frame) = self.player.take_frame_owned() {
             self.source_frame = Some(frame);
@@ -4825,6 +5268,29 @@ fn theme_card(
     response.clicked()
 }
 
+/// Keep the zoom/pan window inside the picture so no gap shows at the edges.
+fn clamp_uv(uv: egui::Rect) -> egui::Rect {
+    let mut min = uv.min;
+    let mut max = uv.max;
+    if min.x < 0.0 {
+        max.x -= min.x;
+        min.x = 0.0;
+    }
+    if max.x > 1.0 {
+        min.x -= max.x - 1.0;
+        max.x = 1.0;
+    }
+    if min.y < 0.0 {
+        max.y -= min.y;
+        min.y = 0.0;
+    }
+    if max.y > 1.0 {
+        min.y -= max.y - 1.0;
+        max.y = 1.0;
+    }
+    egui::Rect::from_min_max(min, max)
+}
+
 /// The bottom control bar stays on screen in a window and only fades out in
 /// fullscreen, where the picture gets the whole display.
 fn bar_visible(fullscreen: bool, controls_active: bool) -> bool {
@@ -4890,6 +5356,122 @@ const VIDEO_EXTENSIONS: &[&str] = &[
 ];
 
 /// Video files in `dir`, sorted by name, for the media library.
+/// Expand one second-instance batch and start at its first appended row, even
+/// when that same source already appears earlier in the playlist.
+fn append_forwarded_sources(
+    queue: &mut Vec<PathBuf>,
+    queue_index: &mut usize,
+    incoming: Vec<PathBuf>,
+) -> Option<PathBuf> {
+    let mut files = Vec::new();
+    for path in incoming {
+        expand_forwarded_source(path, &mut Vec::new(), &mut files);
+    }
+    let first = files.first()?.clone();
+    *queue_index = queue.len();
+    queue.extend(files);
+    Some(first)
+}
+
+fn expand_forwarded_source(path: PathBuf, ancestors: &mut Vec<PathBuf>, files: &mut Vec<PathBuf>) {
+    if is_remote_source(&path) {
+        files.push(path);
+        return;
+    }
+    if path.is_dir() {
+        files.extend(library_entries(Some(&path)));
+        return;
+    }
+    if !path.is_file() {
+        return;
+    }
+    let playlist = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            ["m3u", "m3u8", "pls", "xspf", "cue"]
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        });
+    if !playlist {
+        files.push(path);
+        return;
+    }
+    let identity = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    // Nested lists may refer back to themselves. Also cap their nesting to
+    // avoid exhausting the call stack on a malformed collection of lists.
+    if ancestors.contains(&identity) || ancestors.len() >= 32 {
+        return;
+    }
+    let Ok(body) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Some(playlist) = crate::utils::playlist::parse(&path, &body) else {
+        return;
+    };
+    ancestors.push(identity);
+    for entry in playlist.entries {
+        expand_forwarded_source(entry, ancestors, files);
+    }
+    ancestors.pop();
+}
+
+fn replace_primary_subtitles(
+    source: PrimarySubtitleSource,
+    subtitles: &mut Subtitles,
+    sub_source: &mut Option<usize>,
+    bitmap_cues: &mut Vec<BitmapCue>,
+    bitmap_texture: &mut BitmapTexture,
+) {
+    let (replacement, track) = match source {
+        PrimarySubtitleSource::Off => (Subtitles::empty(), None),
+        PrimarySubtitleSource::Internal(ordinal) => (Subtitles::empty(), Some(ordinal)),
+        PrimarySubtitleSource::External(subtitles) => (subtitles, None),
+    };
+    *subtitles = replacement;
+    *sub_source = track;
+    bitmap_cues.clear();
+    *bitmap_texture = None;
+}
+
+/// Match text subtitle timing: a positive delay looks earlier in the track.
+fn subtitle_position(position: Duration, delay_ms: i32) -> Duration {
+    let delay = Duration::from_millis(u64::from(delay_ms.unsigned_abs()));
+    if delay_ms >= 0 {
+        position.saturating_sub(delay)
+    } else {
+        position.saturating_add(delay)
+    }
+}
+
+fn cache_bitmap_cue(cues: &mut Vec<BitmapCue>, cue: BitmapCue) {
+    // Unknown-duration images arrive promptly, followed by the same start
+    // with a corrected end once a clear/next display packet is decoded.
+    if let Some(previous) = cues.iter_mut().find(|previous| previous.0 == cue.0) {
+        *previous = cue;
+    } else {
+        cues.push(cue);
+    }
+    if cues.len() > 240 {
+        cues.drain(..120);
+    }
+}
+
+fn bitmap_subtitle_at(
+    cues: &[BitmapCue],
+    position: Duration,
+    enabled: bool,
+) -> Option<Arc<crate::player::decoder::SubtitleImage>> {
+    enabled
+        .then(|| {
+            cues.iter()
+                .filter(|(start, end, _)| *start <= position && position < *end)
+                .max_by_key(|(start, _, _)| *start)
+                .map(|(_, _, image)| image.clone())
+        })
+        .flatten()
+}
+
 fn library_entries(dir: Option<&std::path::Path>) -> Vec<PathBuf> {
     let Some(dir) = dir else {
         return Vec::new();
@@ -4971,13 +5553,16 @@ impl Drop for App {
             self.settings.resume_secs = self.player.sync().position().as_secs_f64();
             self.save_current_playback_history();
         }
-        if !self.interaction.fullscreen {
-            if let Some(window) = &self.window {
-                let size = window.inner_size();
-                if size.width >= 200 && size.height >= 150 {
-                    self.settings.window = Some((size.width, size.height));
-                }
-            }
+        if let Some(window) = &self.window {
+            let size = session_window_size(
+                self.windowed_size,
+                window.inner_size(),
+                self.mini
+                    || self.interaction.fullscreen
+                    || window.is_maximized()
+                    || window.is_minimized().unwrap_or(false),
+            );
+            self.settings.window = Some((size.width, size.height));
         }
         self.settings.recent = self.player.playlist().to_vec();
         self.settings.playlist = self.queue.clone();
@@ -4990,6 +5575,19 @@ impl Drop for App {
         self.settings.shuffle = self.shuffle;
         self.settings.repeat_all = self.repeat_all;
         self.settings.save();
+    }
+}
+
+/// Keep temporary layouts and minimized dimensions out of the next session.
+fn session_window_size(
+    windowed: winit::dpi::PhysicalSize<u32>,
+    current: winit::dpi::PhysicalSize<u32>,
+    temporary: bool,
+) -> winit::dpi::PhysicalSize<u32> {
+    if temporary || current.width < 200 || current.height < 150 {
+        windowed
+    } else {
+        current
     }
 }
 
@@ -5111,6 +5709,226 @@ mod tests {
         adjust_frame_rgba, controls_visible, volume_after_wheel, ControlAction, ControlBar,
         ControlState,
     };
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn temporary_window_sizes_do_not_replace_the_saved_session_size() {
+        use winit::dpi::PhysicalSize;
+        let ordinary = PhysicalSize::new(1100, 700);
+        for current in [
+            PhysicalSize::new(420, 260),
+            PhysicalSize::new(1920, 1080),
+            PhysicalSize::new(0, 0),
+        ] {
+            assert_eq!(
+                super::session_window_size(ordinary, current, true),
+                ordinary
+            );
+        }
+        let resized = PhysicalSize::new(900, 600);
+        assert_eq!(
+            super::session_window_size(ordinary, resized, false),
+            resized
+        );
+        assert_eq!(
+            super::session_window_size(ordinary, PhysicalSize::new(0, 0), false),
+            ordinary
+        );
+    }
+
+    fn bitmap_image() -> Arc<crate::player::decoder::SubtitleImage> {
+        Arc::new(crate::player::decoder::SubtitleImage {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+            video_width: 1,
+            video_height: 1,
+            rgba: vec![255; 4],
+        })
+    }
+
+    #[test]
+    fn forwarded_batches_expand_in_order_and_start_at_the_first_appended_row() {
+        let dir = std::env::temp_dir().join(format!(
+            "mh3-forwarded-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        for name in [
+            "first.mp4",
+            "last.mkv",
+            "folder/b.mp4",
+            "folder/a.MKV",
+            "folder/notes.txt",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(
+            dir.join("nested.pls"),
+            "[playlist]\nFile2=missing.mp4\nFile1=https://example.org/nested\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("batch.m3u"),
+            "first.mp4\nnested.pls\nfolder\ncycle.m3u\nlast.mkv\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("cycle.m3u"), "batch.m3u\n").unwrap();
+        let old = PathBuf::from("https://example.org/existing");
+        let first = dir.join("first.mp4");
+        let remote = PathBuf::from("https://example.org/live.m3u8");
+        let mut queue = vec![old.clone(), first.clone()];
+        let mut index = 0;
+        let selected = super::append_forwarded_sources(
+            &mut queue,
+            &mut index,
+            vec![dir.join("missing"), dir.join("batch.m3u"), remote.clone()],
+        );
+        assert_eq!(selected, Some(first.clone()));
+        assert_eq!(index, 2);
+        assert_eq!(
+            queue,
+            [
+                old,
+                first.clone(),
+                first,
+                PathBuf::from("https://example.org/nested"),
+                dir.join("folder/a.MKV"),
+                dir.join("folder/b.mp4"),
+                dir.join("last.mkv"),
+                remote,
+            ]
+        );
+        let unchanged = queue.clone();
+        assert_eq!(
+            super::append_forwarded_sources(&mut queue, &mut index, vec![dir.join("missing")]),
+            None
+        );
+        assert_eq!(queue, unchanged);
+        assert_eq!(index, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bitmap_delay_matches_text_timing_and_end_is_exclusive() {
+        let start = Duration::from_secs(5);
+        let end = Duration::from_secs(6);
+        let cues = vec![(start, end, bitmap_image())];
+        let mut text = crate::utils::subtitle::Subtitles::empty();
+        text.push_cue(start, end, "line".into());
+        for delay in [-1000, 0, 1000] {
+            for milliseconds in [0, 3999, 4000, 4999, 5000, 5999, 6000, 6999, 7000] {
+                let position = Duration::from_millis(milliseconds);
+                assert_eq!(
+                    super::bitmap_subtitle_at(
+                        &cues,
+                        super::subtitle_position(position, delay),
+                        true,
+                    )
+                    .is_some(),
+                    text.text_at(position, delay).is_some(),
+                    "position {milliseconds}, delay {delay}",
+                );
+            }
+        }
+        assert_eq!(
+            super::subtitle_position(Duration::ZERO, 1000),
+            Duration::ZERO
+        );
+        assert_eq!(
+            super::subtitle_position(Duration::MAX, -1000),
+            Duration::MAX
+        );
+        assert!(super::bitmap_subtitle_at(&cues, start, false).is_none());
+    }
+
+    #[test]
+    fn corrected_bitmap_end_replaces_the_provisional_cue() {
+        let image = bitmap_image();
+        let start = Duration::from_secs(5);
+        let mut cues = Vec::new();
+        super::cache_bitmap_cue(&mut cues, (start, Duration::from_secs(10), image.clone()));
+        super::cache_bitmap_cue(&mut cues, (start, Duration::from_secs(6), image));
+        assert_eq!(cues.len(), 1);
+        assert!(super::bitmap_subtitle_at(&cues, Duration::from_secs(6), true).is_none());
+    }
+
+    #[test]
+    fn changing_primary_source_drops_old_text_bitmap_cues_and_texture() {
+        let ctx = egui::Context::default();
+        let mut subtitles = crate::utils::subtitle::Subtitles::empty();
+        let mut track = Some(1);
+        let mut cues = Vec::new();
+        let mut external = crate::utils::subtitle::Subtitles::empty();
+        external.push_cue(Duration::ZERO, Duration::from_secs(1), "external".into());
+        external.path = Some(PathBuf::from("downloaded.srt"));
+        for (source, expected_track, expected_path) in [
+            (super::PrimarySubtitleSource::Internal(2), Some(2), None),
+            (
+                super::PrimarySubtitleSource::External(external),
+                None,
+                Some(PathBuf::from("downloaded.srt")),
+            ),
+            (super::PrimarySubtitleSource::Off, None, None),
+        ] {
+            subtitles.push_cue(Duration::ZERO, Duration::from_secs(1), "old".into());
+            cues.push((Duration::ZERO, Duration::from_secs(1), bitmap_image()));
+            let mut texture = Some((
+                1,
+                ctx.load_texture(
+                    "old-subtitle",
+                    egui::ColorImage::new([1, 1], egui::Color32::WHITE),
+                    egui::TextureOptions::LINEAR,
+                ),
+            ));
+            super::replace_primary_subtitles(
+                source,
+                &mut subtitles,
+                &mut track,
+                &mut cues,
+                &mut texture,
+            );
+            assert_eq!(track, expected_track);
+            assert_eq!(subtitles.path, expected_path);
+            assert!(cues.is_empty());
+            assert!(texture.is_none());
+            if subtitles.path.is_some() {
+                assert_eq!(subtitles.text_at(Duration::ZERO, 0), Some("external"));
+            } else {
+                assert!(subtitles.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn zoom_pan_window_never_leaves_the_picture() {
+        // A zoomed window dragged past the top-left edge is pushed back inside.
+        let uv = super::clamp_uv(egui::Rect::from_min_max(
+            egui::pos2(-0.2, -0.1),
+            egui::pos2(0.3, 0.4),
+        ));
+        assert_eq!(uv.min, egui::pos2(0.0, 0.0));
+        assert!((uv.width() - 0.5).abs() < 1e-6);
+        assert!((uv.height() - 0.5).abs() < 1e-6);
+
+        let uv = super::clamp_uv(egui::Rect::from_min_max(
+            egui::pos2(0.7, 0.6),
+            egui::pos2(1.2, 1.1),
+        ));
+        assert_eq!(uv.max, egui::pos2(1.0, 1.0));
+        assert!((uv.width() - 0.5).abs() < 1e-6);
+
+        // A full-frame window is already inside and stays put.
+        let full = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+        assert_eq!(super::clamp_uv(full), full);
+    }
 
     #[test]
     fn the_wheel_steps_the_volume_and_stops_at_the_ends() {

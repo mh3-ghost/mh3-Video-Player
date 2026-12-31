@@ -41,13 +41,20 @@ fn main() -> anyhow::Result<()> {
 
     // Every argument is a playlist entry; the first one starts playing.
     let files: Vec<String> = std::env::args().skip(1).collect();
+    // A second launch hands its files to the running window and exits; if the
+    // handoff lands nowhere the launch starts its own window instead.
+    let instance = utils::instance::acquire();
+    if instance.is_none() && utils::instance::hand_off(&files) {
+        return Ok(());
+    }
+    let _instance = instance;
     let event_loop = EventLoop::new()?;
     let window = Arc::new(
         WindowBuilder::new()
             .with_title("MH3 Video Player")
             .with_window_icon(Some(app_icon()?))
             .with_inner_size(winit::dpi::LogicalSize::new(1280.0, 780.0))
-            .with_min_inner_size(winit::dpi::LogicalSize::new(640.0, 400.0))
+            .with_min_inner_size(ui::NORMAL_MIN_WINDOW_SIZE)
             .build(&event_loop)?,
     );
 
