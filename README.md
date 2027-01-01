@@ -119,6 +119,48 @@ deflate stream inside saved PNGs)
 - **Stable GPU texture** — one video texture is created and then updated in
   place; no per-frame allocation.
 
+## Extended library and playback tools
+
+- **Editable shortcuts:** Help → Keyboard shortcuts opens the binding editor.
+  Select Change and press a key combination; conflicts are rejected. Clear
+  disables an action, and Restore default shortcuts resets the complete set.
+- **Media library:** View → Media library supports persistent multiple folders,
+  recursive background scans, thumbnail cards, search, and watched/unfinished
+  filters. Right-click a card to change its watched status. Scans can be cancelled.
+- **Per-video choices:** audio track, subtitle source, and audio/subtitle timing
+  are restored for each video. View → Playback preferences accepts preferred
+  audio and subtitle language codes in priority order, for example **fa,en**.
+- **Subtitle transcript:** Subtitles → Subtitle transcript searches cue text,
+  copies text, and seeks to a selected line with the current subtitle delay.
+  Internal text tracks contain the cues decoded so far; an external subtitle
+  file provides the entire transcript. Bitmap tracks have no searchable text.
+- **Subtitle synchronization:** Subtitles → Synchronize subtitles accepts two
+  matching subtitle/video reference times. It corrects offset and clock drift,
+  exports an adjusted UTF-8 SRT, and loads it with zero additional delay.
+- **Network playback:** remote opens run in the background, with cancellable I/O,
+  timeout, a bounded compressed-packet buffer, and up to six reconnect attempts
+  with backoff. Playback preferences controls buffer duration, timeout and retry.
+  Actual buffered duration can be lower than requested when memory/packet caps
+  are reached. A network error is displayed and does not advance the playlist.
+- **Windows integration:** the existing media-key preference enables Windows
+  system media controls, including title, playback state and seek position.
+  Legacy global keys remain a fallback when Windows integration is unavailable.
+  Playback preferences → Default apps registers MH3 as a potential file handler
+  for the current user and opens Windows Settings for the user's choice.
+- **Local subtitle generation:** Subtitles → Generate subtitles locally selects
+  a whisper.cpp **whisper-cli executable** and compatible **local model**, then
+  extracts the selected audio track into a temporary mono 16 kHz WAV and creates
+  an SRT in a background job. Progress and cancellation are supported. Models
+  are supplied by the user; the player does not download them or upload audio.
+  A multilingual model is required for Persian (an .en model is English only).
+  Decoded audio is limited to 2 GiB per job. Transcription quality and speed depend
+  on the selected model and computer; generated text should be reviewed.
+
+Additional state is stored under %APPDATA%/mh3-video-player in
+shortcuts.txt, preferences.txt, library.bin and transcription.txt.
+Library thumbnails use a bounded disk cache. Per-file track choices are kept
+for up to 1,000 source paths and do not modify the media files.
+
 ## Build
 
 FFmpeg is installed through **vcpkg** at `C:/vcpkg`. `.cargo/config.toml` already

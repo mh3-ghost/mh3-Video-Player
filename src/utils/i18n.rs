@@ -2454,6 +2454,933 @@ const TABLE: &[(&str, [&str; 4])] = &[
         "Folder: {}",
         ["Folder: {}", "پوشه: {}", "Ordner: {}", "Carpeta: {}"],
     ),
+    (
+        "Add library folder...",
+        [
+            "Add library folder...",
+            "افزودن پوشه به کتابخانه…",
+            "Bibliotheksordner hinzufügen...",
+            "Añadir carpeta a la biblioteca...",
+        ],
+    ),
+    (
+        "Refresh library",
+        [
+            "Refresh library",
+            "به‌روزرسانی کتابخانه",
+            "Bibliothek aktualisieren",
+            "Actualizar biblioteca",
+        ],
+    ),
+    (
+        "Cancel scan",
+        [
+            "Cancel scan",
+            "لغو پویش",
+            "Suche abbrechen",
+            "Cancelar exploración",
+        ],
+    ),
+    (
+        "Library folders",
+        [
+            "Library folders",
+            "پوشه‌های کتابخانه",
+            "Bibliotheksordner",
+            "Carpetas de la biblioteca",
+        ],
+    ),
+    (
+        "Remove folder from library",
+        [
+            "Remove folder from library",
+            "حذف پوشه از کتابخانه",
+            "Ordner aus Bibliothek entfernen",
+            "Quitar carpeta de la biblioteca",
+        ],
+    ),
+    (
+        "Folder unavailable",
+        [
+            "Folder unavailable",
+            "پوشه در دسترس نیست",
+            "Ordner nicht verfügbar",
+            "Carpeta no disponible",
+        ],
+    ),
+    (
+        "Search library...",
+        [
+            "Search library...",
+            "جست‌وجو در کتابخانه…",
+            "Bibliothek durchsuchen...",
+            "Buscar en la biblioteca...",
+        ],
+    ),
+    (
+        "Scanning folders...",
+        [
+            "Scanning folders...",
+            "در حال پویش پوشه‌ها…",
+            "Ordner werden durchsucht...",
+            "Explorando carpetas...",
+        ],
+    ),
+    (
+        "Library limit reached (20,000 videos)",
+        [
+            "Library limit reached (20,000 videos)",
+            "ظرفیت کتابخانه پر شد (۲۰٬۰۰۰ ویدیو)",
+            "Bibliothekslimit erreicht (20.000 Videos)",
+            "Límite de biblioteca alcanzado (20.000 vídeos)",
+        ],
+    ),
+    (
+        "Unavailable folders or files",
+        [
+            "Unavailable folders or files",
+            "پوشه‌ها یا فایل‌های خارج از دسترس",
+            "Nicht verfügbare Ordner oder Dateien",
+            "Carpetas o archivos no disponibles",
+        ],
+    ),
+    (
+        "No matching videos",
+        [
+            "No matching videos",
+            "ویدیوی منطبقی یافت نشد",
+            "Keine passenden Videos",
+            "No hay vídeos coincidentes",
+        ],
+    ),
+    (
+        "Watched",
+        [
+            "Watched",
+            "دیده‌شده",
+            "Angesehen",
+            "Visto",
+        ],
+    ),
+    (
+        "Unwatched",
+        [
+            "Unwatched",
+            "دیده‌نشده",
+            "Nicht angesehen",
+            "No visto",
+        ],
+    ),
+    (
+        "Unfinished",
+        [
+            "Unfinished",
+            "ناتمام",
+            "Nicht beendet",
+            "Sin terminar",
+        ],
+    ),
+    (
+        "All videos",
+        [
+            "All videos",
+            "همهٔ ویدیوها",
+            "Alle Videos",
+            "Todos los vídeos",
+        ],
+    ),
+    (
+        "Mark as watched",
+        [
+            "Mark as watched",
+            "علامت‌گذاری به‌عنوان دیده‌شده",
+            "Als angesehen markieren",
+            "Marcar como visto",
+        ],
+    ),
+    (
+        "Mark as unwatched",
+        [
+            "Mark as unwatched",
+            "علامت‌گذاری به‌عنوان دیده‌نشده",
+            "Als nicht angesehen markieren",
+            "Marcar como no visto",
+        ],
+    ),
+    (
+        "Continue at",
+        [
+            "Continue at",
+            "ادامه از",
+            "Fortsetzen bei",
+            "Continuar en",
+        ],
+    ),
+    (
+        "Subtitle transcript",
+        [
+            "Subtitle transcript",
+            "متن زیرنویس",
+            "Untertiteltranskript",
+            "Transcripción de subtítulos",
+        ],
+    ),
+    (
+        "For internal tracks, only decoded lines are available. Bitmap tracks have no searchable text.",
+        [
+            "For internal tracks, only decoded lines are available. Bitmap tracks have no searchable text.",
+            "از ترک‌های داخلی، فقط خط‌های رمزگشایی‌شده در دسترس‌اند. ترک‌های تصویری متن قابل جست‌وجو ندارند.",
+            "Bei internen Spuren sind nur dekodierte Zeilen verfügbar. Bitmap-Spuren haben keinen durchsuchbaren Text.",
+            "En las pistas internas solo están disponibles las líneas decodificadas. Las pistas de imagen no tienen texto que se pueda buscar.",
+        ],
+    ),
+    (
+        "Copy matching text",
+        [
+            "Copy matching text",
+            "کپی متن منطبق",
+            "Passenden Text kopieren",
+            "Copiar texto coincidente",
+        ],
+    ),
+    (
+        "Synchronize timing…",
+        [
+            "Synchronize timing…",
+            "همگام‌سازی زمان‌بندی…",
+            "Zeitpunkte synchronisieren…",
+            "Sincronizar tiempos…",
+        ],
+    ),
+    (
+        "No matching subtitle lines",
+        [
+            "No matching subtitle lines",
+            "خط زیرنویس منطبقی یافت نشد",
+            "Keine passenden Untertitelzeilen",
+            "No hay líneas de subtítulos coincidentes",
+        ],
+    ),
+    (
+        "Seek to this line",
+        [
+            "Seek to this line",
+            "رفتن به این خط",
+            "Zu dieser Zeile springen",
+            "Ir a esta línea",
+        ],
+    ),
+    (
+        "Copy",
+        [
+            "Copy",
+            "کپی",
+            "Kopieren",
+            "Copiar",
+        ],
+    ),
+    (
+        "Two-point subtitle synchronization",
+        [
+            "Two-point subtitle synchronization",
+            "همگام‌سازی دونقطه‌ای زیرنویس",
+            "Zweipunkt-Untertitelsynchronisierung",
+            "Sincronización de subtítulos con dos puntos",
+        ],
+    ),
+    (
+        "Match two subtitle lines with the times they are spoken in the video. All times are in seconds.",
+        [
+            "Match two subtitle lines with the times they are spoken in the video. All times are in seconds.",
+            "زمان دو خط زیرنویس را با زمان گفتن آن‌ها در ویدیو تطبیق دهید. همهٔ زمان‌ها بر حسب ثانیه‌اند.",
+            "Ordnen Sie zwei Untertitelzeilen ihren Sprechzeiten im Video zu. Alle Zeiten sind in Sekunden.",
+            "Ajusta dos líneas de subtítulos a los momentos en que se dicen en el vídeo. Todos los tiempos están en segundos.",
+        ],
+    ),
+    (
+        "Internal tracks export only the lines decoded so far. Load an external subtitle file to correct the entire track.",
+        [
+            "Internal tracks export only the lines decoded so far. Load an external subtitle file to correct the entire track.",
+            "از ترک‌های داخلی فقط خط‌های رمزگشایی‌شده تا این لحظه ذخیره می‌شوند. برای اصلاح کل ترک، یک فایل زیرنویس خارجی بارگذاری کنید.",
+            "Interne Spuren exportieren nur die bisher dekodierten Zeilen. Laden Sie eine externe Untertiteldatei, um die gesamte Spur zu korrigieren.",
+            "Las pistas internas solo exportan las líneas decodificadas hasta ahora. Carga un archivo de subtítulos externo para corregir toda la pista.",
+        ],
+    ),
+    (
+        "Subtitle time",
+        [
+            "Subtitle time",
+            "زمان زیرنویس",
+            "Untertitelzeit",
+            "Tiempo del subtítulo",
+        ],
+    ),
+    (
+        "Video time",
+        [
+            "Video time",
+            "زمان ویدیو",
+            "Videozeit",
+            "Tiempo del vídeo",
+        ],
+    ),
+    (
+        "Reference 1",
+        [
+            "Reference 1",
+            "مرجع ۱",
+            "Referenz 1",
+            "Referencia 1",
+        ],
+    ),
+    (
+        "Reference 2",
+        [
+            "Reference 2",
+            "مرجع ۲",
+            "Referenz 2",
+            "Referencia 2",
+        ],
+    ),
+    (
+        "Choose a subtitle line…",
+        [
+            "Choose a subtitle line…",
+            "انتخاب یک خط زیرنویس…",
+            "Untertitelzeile wählen…",
+            "Elegir una línea de subtítulos…",
+        ],
+    ),
+    (
+        "The line picker fills Reference 1. Enter Reference 2 from a later line, or copy its time from the transcript.",
+        [
+            "The line picker fills Reference 1. Enter Reference 2 from a later line, or copy its time from the transcript.",
+            "انتخاب خط، مرجع ۱ را پر می‌کند. مرجع ۲ را از خطی بعدتر وارد کنید یا زمان آن را از متن زیرنویس کپی کنید.",
+            "Die Zeilenauswahl füllt Referenz 1. Geben Sie Referenz 2 aus einer späteren Zeile ein oder kopieren Sie deren Zeit aus dem Transkript.",
+            "El selector rellena la Referencia 1. Introduce la Referencia 2 de una línea posterior o copia su tiempo de la transcripción.",
+        ],
+    ),
+    (
+        "Timing scale:",
+        [
+            "Timing scale:",
+            "ضریب زمان:",
+            "Zeitfaktor:",
+            "Escala de tiempo:",
+        ],
+    ),
+    (
+        "Offset:",
+        [
+            "Offset:",
+            "جابه‌جایی:",
+            "Versatz:",
+            "Desplazamiento:",
+        ],
+    ),
+    (
+        "Save adjusted SRT and load…",
+        [
+            "Save adjusted SRT and load…",
+            "ذخیره و بارگذاری SRT اصلاح‌شده…",
+            "Angepasste SRT speichern und laden…",
+            "Guardar y cargar SRT ajustado…",
+        ],
+    ),
+    (
+        "Use current video time",
+        [
+            "Use current video time",
+            "استفاده از زمان فعلی ویدیو",
+            "Aktuelle Videozeit verwenden",
+            "Usar el tiempo actual del vídeo",
+        ],
+    ),
+    (
+        "Generate subtitles locally",
+        [
+            "Generate subtitles locally",
+            "ساخت زیرنویس روی این رایانه",
+            "Untertitel lokal erzeugen",
+            "Generar subtítulos localmente",
+        ],
+    ),
+    (
+        "Choose whisper-cli and a whisper.cpp model. Speech recognition runs locally on this PC.",
+        [
+            "Choose whisper-cli and a whisper.cpp model. Speech recognition runs locally on this PC.",
+            "برنامهٔ whisper-cli و یک مدل whisper.cpp را انتخاب کنید. تشخیص گفتار روی همین رایانه انجام می‌شود.",
+            "Wählen Sie whisper-cli und ein whisper.cpp-Modell. Die Spracherkennung läuft lokal auf diesem PC.",
+            "Elige whisper-cli y un modelo de whisper.cpp. El reconocimiento de voz se ejecuta localmente en este equipo.",
+        ],
+    ),
+    (
+        "Video / audio file",
+        [
+            "Video / audio file",
+            "فایل ویدیو / صدا",
+            "Video- / Audiodatei",
+            "Archivo de vídeo / audio",
+        ],
+    ),
+    (
+        "whisper-cli executable",
+        [
+            "whisper-cli executable",
+            "فایل اجرایی whisper-cli",
+            "whisper-cli-Programmdatei",
+            "Ejecutable de whisper-cli",
+        ],
+    ),
+    (
+        "Whisper model",
+        [
+            "Whisper model",
+            "مدل Whisper",
+            "Whisper-Modell",
+            "Modelo de Whisper",
+        ],
+    ),
+    (
+        "Output SRT",
+        [
+            "Output SRT",
+            "فایل SRT خروجی",
+            "SRT-Ausgabe",
+            "SRT de salida",
+        ],
+    ),
+    (
+        "Browse…",
+        [
+            "Browse…",
+            "مرور…",
+            "Durchsuchen…",
+            "Examinar…",
+        ],
+    ),
+    (
+        "Speech language",
+        [
+            "Speech language",
+            "زبان گفتار",
+            "Gesprochene Sprache",
+            "Idioma del audio",
+        ],
+    ),
+    (
+        "Multilingual audio needs a multilingual model. Models ending in .en recognize English only.",
+        [
+            "Multilingual audio needs a multilingual model. Models ending in .en recognize English only.",
+            "صدای چندزبانه به مدل چندزبانه نیاز دارد. مدل‌هایی با پسوند .en فقط انگلیسی را تشخیص می‌دهند.",
+            "Mehrsprachiges Audio benötigt ein mehrsprachiges Modell. Modelle mit der Endung .en erkennen nur Englisch.",
+            "El audio multilingüe necesita un modelo multilingüe. Los modelos terminados en .en solo reconocen inglés.",
+        ],
+    ),
+    (
+        "Generate SRT",
+        [
+            "Generate SRT",
+            "ساخت SRT",
+            "SRT erzeugen",
+            "Generar SRT",
+        ],
+    ),
+    (
+        "Cancel transcription",
+        [
+            "Cancel transcription",
+            "لغو تبدیل گفتار به متن",
+            "Transkription abbrechen",
+            "Cancelar transcripción",
+        ],
+    ),
+    (
+        "Cancelling…",
+        [
+            "Cancelling…",
+            "در حال لغو…",
+            "Wird abgebrochen…",
+            "Cancelando…",
+        ],
+    ),
+    (
+        "Load generated subtitles",
+        [
+            "Load generated subtitles",
+            "بارگذاری زیرنویس ساخته‌شده",
+            "Erzeugte Untertitel laden",
+            "Cargar subtítulos generados",
+        ],
+    ),
+    (
+        "The active video changed. Load these subtitles only for the matching video.",
+        [
+            "The active video changed. Load these subtitles only for the matching video.",
+            "ویدیوی فعال عوض شده است. این زیرنویس را فقط برای ویدیوی مربوط به آن بارگذاری کنید.",
+            "Das aktive Video hat sich geändert. Laden Sie diese Untertitel nur für das passende Video.",
+            "El vídeo activo ha cambiado. Carga estos subtítulos solo para el vídeo correspondiente.",
+        ],
+    ),
+    (
+        "Replace subtitle file?",
+        [
+            "Replace subtitle file?",
+            "فایل زیرنویس جایگزین شود؟",
+            "Untertiteldatei ersetzen?",
+            "¿Reemplazar archivo de subtítulos?",
+        ],
+    ),
+    (
+        "Extracting audio",
+        [
+            "Extracting audio",
+            "در حال استخراج صدا",
+            "Audio wird extrahiert",
+            "Extrayendo audio",
+        ],
+    ),
+    (
+        "Recognizing speech",
+        [
+            "Recognizing speech",
+            "در حال تشخیص گفتار",
+            "Sprache wird erkannt",
+            "Reconociendo voz",
+        ],
+    ),
+    (
+        "Saving subtitles",
+        [
+            "Saving subtitles",
+            "در حال ذخیرهٔ زیرنویس",
+            "Untertitel werden gespeichert",
+            "Guardando subtítulos",
+        ],
+    ),
+    (
+        "Subtitles saved:",
+        [
+            "Subtitles saved:",
+            "زیرنویس ذخیره شد:",
+            "Untertitel gespeichert:",
+            "Subtítulos guardados:",
+        ],
+    ),
+    (
+        "Shortcut already used",
+        [
+            "Shortcut already used",
+            "این میانبر قبلاً استفاده شده است",
+            "Tastenkürzel bereits belegt",
+            "El atajo ya está en uso",
+        ],
+    ),
+    (
+        "Select Change, then press a key combination. Escape cancels.",
+        [
+            "Select Change, then press a key combination. Escape cancels.",
+            "«تغییر» را انتخاب کنید، سپس ترکیب کلیدها را فشار دهید. Escape لغو می‌کند.",
+            "Wählen Sie Ändern und drücken Sie eine Tastenkombination. Escape bricht ab.",
+            "Selecciona Cambiar y pulsa una combinación de teclas. Escape cancela.",
+        ],
+    ),
+    (
+        "Restore default shortcuts",
+        [
+            "Restore default shortcuts",
+            "بازگرداندن میانبرهای پیش‌فرض",
+            "Standardtastenkürzel wiederherstellen",
+            "Restaurar atajos predeterminados",
+        ],
+    ),
+    (
+        "Press keys…",
+        [
+            "Press keys…",
+            "کلیدها را فشار دهید…",
+            "Tasten drücken…",
+            "Pulsa las teclas…",
+        ],
+    ),
+    (
+        "Change",
+        [
+            "Change",
+            "تغییر",
+            "Ändern",
+            "Cambiar",
+        ],
+    ),
+    (
+        "Double click: fullscreen · Mouse wheel: volume",
+        [
+            "Double click: fullscreen · Mouse wheel: volume",
+            "دوبار کلیک: تمام‌صفحه · چرخ ماوس: بلندی صدا",
+            "Doppelklick: Vollbild · Mausrad: Lautstärke",
+            "Doble clic: pantalla completa · Rueda del ratón: volumen",
+        ],
+    ),
+    (
+        "Seek forward",
+        [
+            "Seek forward",
+            "پرش به جلو",
+            "Vorspulen",
+            "Avanzar",
+        ],
+    ),
+    (
+        "Seek backward",
+        [
+            "Seek backward",
+            "پرش به عقب",
+            "Zurückspulen",
+            "Retroceder",
+        ],
+    ),
+    (
+        "Volume up",
+        [
+            "Volume up",
+            "افزایش بلندی صدا",
+            "Lauter",
+            "Subir volumen",
+        ],
+    ),
+    (
+        "Volume down",
+        [
+            "Volume down",
+            "کاهش بلندی صدا",
+            "Leiser",
+            "Bajar volumen",
+        ],
+    ),
+    (
+        "Exit fullscreen",
+        [
+            "Exit fullscreen",
+            "خروج از تمام‌صفحه",
+            "Vollbild verlassen",
+            "Salir de pantalla completa",
+        ],
+    ),
+    (
+        "Jump to start",
+        [
+            "Jump to start",
+            "رفتن به آغاز",
+            "Zum Anfang springen",
+            "Ir al inicio",
+        ],
+    ),
+    (
+        "Jump to end",
+        [
+            "Jump to end",
+            "رفتن به پایان",
+            "Zum Ende springen",
+            "Ir al final",
+        ],
+    ),
+    (
+        "Slower",
+        [
+            "Slower",
+            "آهسته‌تر",
+            "Langsamer",
+            "Más lento",
+        ],
+    ),
+    (
+        "Faster",
+        [
+            "Faster",
+            "سریع‌تر",
+            "Schneller",
+            "Más rápido",
+        ],
+    ),
+    (
+        "Previous frame",
+        [
+            "Previous frame",
+            "فریم قبلی",
+            "Vorheriges Bild",
+            "Fotograma anterior",
+        ],
+    ),
+    (
+        "Next frame",
+        [
+            "Next frame",
+            "فریم بعدی",
+            "Nächstes Bild",
+            "Fotograma siguiente",
+        ],
+    ),
+    (
+        "Copy frame",
+        [
+            "Copy frame",
+            "کپی فریم",
+            "Bild kopieren",
+            "Copiar fotograma",
+        ],
+    ),
+    (
+        "Move subtitles up",
+        [
+            "Move subtitles up",
+            "بالا بردن زیرنویس",
+            "Untertitel nach oben",
+            "Subir subtítulos",
+        ],
+    ),
+    (
+        "Move subtitles down",
+        [
+            "Move subtitles down",
+            "پایین بردن زیرنویس",
+            "Untertitel nach unten",
+            "Bajar subtítulos",
+        ],
+    ),
+    (
+        "Subtitles earlier",
+        [
+            "Subtitles earlier",
+            "نمایش زودتر زیرنویس",
+            "Untertitel früher",
+            "Adelantar subtítulos",
+        ],
+    ),
+    (
+        "Subtitles later",
+        [
+            "Subtitles later",
+            "نمایش دیرتر زیرنویس",
+            "Untertitel später",
+            "Retrasar subtítulos",
+        ],
+    ),
+    (
+        "Smaller subtitles",
+        [
+            "Smaller subtitles",
+            "کوچک‌تر کردن زیرنویس",
+            "Kleinere Untertitel",
+            "Subtítulos más pequeños",
+        ],
+    ),
+    (
+        "Larger subtitles",
+        [
+            "Larger subtitles",
+            "بزرگ‌تر کردن زیرنویس",
+            "Größere Untertitel",
+            "Subtítulos más grandes",
+        ],
+    ),
+    (
+        "Next file",
+        [
+            "Next file",
+            "فایل بعدی",
+            "Nächste Datei",
+            "Archivo siguiente",
+        ],
+    ),
+    (
+        "Previous file",
+        [
+            "Previous file",
+            "فایل قبلی",
+            "Vorherige Datei",
+            "Archivo anterior",
+        ],
+    ),
+    (
+        "Next chapter",
+        [
+            "Next chapter",
+            "فصل بعدی",
+            "Nächstes Kapitel",
+            "Capítulo siguiente",
+        ],
+    ),
+    (
+        "Previous chapter",
+        [
+            "Previous chapter",
+            "فصل قبلی",
+            "Vorheriges Kapitel",
+            "Capítulo anterior",
+        ],
+    ),
+    (
+        "Mini player",
+        [
+            "Mini player",
+            "پخش‌کنندهٔ کوچک",
+            "Mini-Player",
+            "Minirreproductor",
+        ],
+    ),
+    (
+        "Go to time",
+        [
+            "Go to time",
+            "رفتن به زمان",
+            "Zu Zeit springen",
+            "Ir a tiempo",
+        ],
+    ),
+    (
+        "Playback preferences",
+        [
+            "Playback preferences",
+            "تنظیمات پخش",
+            "Wiedergabeeinstellungen",
+            "Preferencias de reproducción",
+        ],
+    ),
+    (
+        "Preferred audio languages",
+        [
+            "Preferred audio languages",
+            "زبان‌های ترجیحی صدا",
+            "Bevorzugte Audiosprachen",
+            "Idiomas de audio preferidos",
+        ],
+    ),
+    (
+        "Preferred subtitle languages",
+        [
+            "Preferred subtitle languages",
+            "زبان‌های ترجیحی زیرنویس",
+            "Bevorzugte Untertitelsprachen",
+            "Idiomas de subtítulos preferidos",
+        ],
+    ),
+    (
+        "Language codes in priority order, e.g. fa,en. Used for new videos.",
+        [
+            "Language codes in priority order, e.g. fa,en. Used for new videos.",
+            "کد زبان‌ها به‌ترتیب اولویت، مانند fa,en. برای ویدیوهای جدید استفاده می‌شود.",
+            "Sprachcodes in Prioritätsreihenfolge, z. B. fa,en. Gilt für neue Videos.",
+            "Códigos de idioma por orden de prioridad, p. ej. fa,en. Se usan para vídeos nuevos.",
+        ],
+    ),
+    (
+        "Reconnect network streams",
+        [
+            "Reconnect network streams",
+            "اتصال دوباره به جریان‌های شبکه",
+            "Netzwerkstreams erneut verbinden",
+            "Reconectar transmisiones de red",
+        ],
+    ),
+    (
+        "Network buffer (seconds)",
+        [
+            "Network buffer (seconds)",
+            "بافر شبکه (ثانیه)",
+            "Netzwerkpuffer (Sekunden)",
+            "Búfer de red (segundos)",
+        ],
+    ),
+    (
+        "Network timeout (seconds)",
+        [
+            "Network timeout (seconds)",
+            "مهلت انتظار شبکه (ثانیه)",
+            "Netzwerkzeitlimit (Sekunden)",
+            "Tiempo de espera de red (segundos)",
+        ],
+    ),
+    (
+        "Default apps...",
+        [
+            "Default apps...",
+            "برنامه‌های پیش‌فرض…",
+            "Standard-Apps...",
+            "Aplicaciones predeterminadas...",
+        ],
+    ),
+    (
+        "File associations registered. Choose MH3 Video Player in Windows Settings.",
+        [
+            "File associations registered. Choose MH3 Video Player in Windows Settings.",
+            "ارتباط فایل‌ها ثبت شد. MH3 Video Player را در تنظیمات ویندوز انتخاب کنید.",
+            "Dateizuordnungen registriert. Wählen Sie MH3 Video Player in den Windows-Einstellungen.",
+            "Asociaciones de archivos registradas. Elige MH3 Video Player en la configuración de Windows.",
+        ],
+    ),
+    (
+        "Connecting...",
+        [
+            "Connecting...",
+            "در حال اتصال…",
+            "Verbindung wird hergestellt...",
+            "Conectando...",
+        ],
+    ),
+    (
+        "Buffering",
+        [
+            "Buffering",
+            "در حال بافر کردن",
+            "Puffern",
+            "Almacenando en búfer",
+        ],
+    ),
+    (
+        "Reconnecting",
+        [
+            "Reconnecting",
+            "در حال اتصال دوباره",
+            "Erneute Verbindung",
+            "Reconectando",
+        ],
+    ),
+    (
+        "Network playback failed",
+        [
+            "Network playback failed",
+            "پخش از شبکه ناموفق بود",
+            "Netzwerkwiedergabe fehlgeschlagen",
+            "Error de reproducción de red",
+        ],
+    ),
+    (
+        "Generate subtitles locally...",
+        [
+            "Generate subtitles locally...",
+            "ساخت زیرنویس روی این رایانه…",
+            "Untertitel lokal erzeugen...",
+            "Generar subtítulos localmente...",
+        ],
+    ),
+    (
+        "Synchronize subtitles...",
+        [
+            "Synchronize subtitles...",
+            "همگام‌سازی زیرنویس…",
+            "Untertitel synchronisieren...",
+            "Sincronizar subtítulos...",
+        ],
+    ),
+    (
+        "Search subtitles online…",
+        [
+            "Search subtitles online…",
+            "جست‌وجوی آنلاین زیرنویس…",
+            "Untertitel online suchen…",
+            "Buscar subtítulos en línea…",
+        ],
+    ),
 ];
 
 #[cfg(test)]

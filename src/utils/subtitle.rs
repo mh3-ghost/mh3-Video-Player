@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// One subtitle line with the times it is on screen.
+#[derive(Clone, Debug)]
 pub struct Cue {
     pub start: Duration,
     pub end: Duration,
@@ -11,6 +12,7 @@ pub struct Cue {
 }
 
 /// A loaded subtitle track. An empty one is a valid "nothing to show" state.
+#[derive(Clone)]
 pub struct Subtitles {
     pub path: Option<PathBuf>,
     pub enabled: bool,
@@ -95,6 +97,64 @@ impl Subtitles {
         self.cues.len()
     }
 
+    /// Cues in source time, for the transcript and synchronization tools.
+    pub fn cues(&self) -> &[Cue] {
+        &self.cues
+    }
+
+    /// A separate track with a linear timing correction. The original is untouched.
+    pub fn retimed(&self, timing: TimingTransform) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            timing.scale.is_finite() && timing.scale > 0.0 && timing.offset.is_finite(),
+            "invalid subtitle timing correction"
+        );
+        let mut cues = Vec::with_capacity(self.cues.len());
+        for cue in &self.cues {
+            let end = timing.seconds(cue.end.as_secs_f64());
+            if end <= 0.0 {
+                continue;
+            }
+            let start = timing.seconds(cue.start.as_secs_f64()).max(0.0);
+            anyhow::ensure!(
+                end.is_finite() && end < u64::MAX as f64,
+                "corrected subtitle time is too large"
+            );
+            if end > start {
+                cues.push(Cue {
+                    start: Duration::from_secs_f64(start),
+                    end: Duration::from_secs_f64(end),
+                    text: cue.text.clone(),
+                });
+            }
+        }
+        anyhow::ensure!(
+            !cues.is_empty(),
+            "the timing correction puts every cue before the video starts"
+        );
+        Ok(Self {
+            path: self.path.clone(),
+            enabled: self.enabled,
+            cues,
+        })
+    }
+
+    /// Portable UTF-8 SRT output. Millisecond rounding cannot create zero-length cues.
+    pub fn to_srt(&self) -> String {
+        let mut out = String::new();
+        for (index, cue) in self.cues.iter().enumerate() {
+            let start = cue.start.as_millis();
+            let end = cue.end.as_millis().max(start + 1);
+            out.push_str(&format!(
+                "{}\n{} --> {}\n{}\n\n",
+                index + 1,
+                srt_clock(start),
+                srt_clock(end),
+                cue.text
+            ));
+        }
+        out
+    }
+
     /// The text that belongs at `pos`, if a cue covers it. `delay_ms` shifts
     /// timing: positive shows subtitles later, negative earlier.
     pub fn text_at(&self, pos: Duration, delay_ms: i32) -> Option<&str> {
@@ -120,6 +180,54 @@ impl Subtitles {
             .find(|cue| adjusted < cue.end)
             .map(|cue| cue.text.as_str())
     }
+}
+
+/// Map source subtitle time to video time using two matching spoken sentences.
+#[derive(Clone, Copy, Debug)]
+pub struct TimingTransform {
+    pub scale: f64,
+    pub offset: f64,
+}
+
+impl TimingTransform {
+    pub fn from_anchors(
+        subtitle_a: f64,
+        video_a: f64,
+        subtitle_b: f64,
+        video_b: f64,
+    ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            [subtitle_a, video_a, subtitle_b, video_b]
+                .iter()
+                .all(|v| v.is_finite() && *v >= 0.0),
+            "reference times must be finite and non-negative"
+        );
+        anyhow::ensure!(
+            subtitle_b > subtitle_a && video_b > video_a,
+            "the second reference must be later than the first in both subtitle and video"
+        );
+        let scale = (video_b - video_a) / (subtitle_b - subtitle_a);
+        let offset = video_a - subtitle_a * scale;
+        anyhow::ensure!(
+            scale.is_finite() && scale > 0.0 && offset.is_finite(),
+            "invalid reference interval"
+        );
+        Ok(Self { scale, offset })
+    }
+
+    pub fn seconds(self, source_seconds: f64) -> f64 {
+        source_seconds * self.scale + self.offset
+    }
+}
+
+fn srt_clock(milliseconds: u128) -> String {
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        milliseconds / 3_600_000,
+        milliseconds / 60_000 % 60,
+        milliseconds / 1000 % 60,
+        milliseconds % 1000
+    )
 }
 
 impl Default for Subtitles {
@@ -432,5 +540,71 @@ mod tests {
     fn invalid_or_huge_timestamps_do_not_panic() {
         assert_eq!(parse_time("18446744073709551615:00:00.00"), None);
         assert_eq!(parse_time("00:00:10.invalid"), None);
+    }
+
+    #[test]
+    fn two_references_correct_both_offset_and_clock_drift() {
+        let timing = TimingTransform::from_anchors(10.0, 12.0, 110.0, 114.0).unwrap();
+        assert!((timing.scale - 1.02).abs() < 1e-10);
+        assert!((timing.seconds(60.0) - 63.0).abs() < 1e-10);
+        let mut source = Subtitles::empty();
+        source.push_cue(
+            Duration::from_secs(60),
+            Duration::from_secs(65),
+            "سلام".into(),
+        );
+        let corrected = source.retimed(timing).unwrap();
+        assert_eq!(corrected.cues()[0].start, Duration::from_secs(63));
+        assert_eq!(corrected.cues()[0].end, Duration::from_millis(68_100));
+        assert_eq!(source.cues()[0].start, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn synchronization_rejects_ambiguous_or_backward_references() {
+        for anchors in [
+            (1.0, 2.0, 1.0, 3.0),
+            (1.0, 2.0, 2.0, 1.0),
+            (-1.0, 0.0, 2.0, 3.0),
+            (f64::NAN, 0.0, 2.0, 3.0),
+        ] {
+            assert!(
+                TimingTransform::from_anchors(anchors.0, anchors.1, anchors.2, anchors.3).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn corrected_srt_round_trips_and_clips_negative_cues() {
+        let mut source = Subtitles::empty();
+        source.push_cue(Duration::ZERO, Duration::from_secs(1), "discard".into());
+        source.push_cue(
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            "فارسی\nEnglish".into(),
+        );
+        let corrected = source
+            .retimed(TimingTransform {
+                scale: 1.0,
+                offset: -3.0,
+            })
+            .unwrap();
+        assert_eq!(corrected.len(), 1);
+        assert_eq!(corrected.cues()[0].start, Duration::ZERO);
+        let serialized = corrected.to_srt();
+        assert!(serialized.contains("00:00:00,000 --> 00:00:01,000"));
+        let reparsed = parse(&serialized);
+        assert_eq!(reparsed.len(), 1);
+        assert_eq!(reparsed[0].text, "فارسی\nEnglish");
+    }
+
+    #[test]
+    fn srt_output_preserves_submillisecond_cues_as_at_least_one_millisecond() {
+        let mut source = Subtitles::empty();
+        source.push_cue(
+            Duration::from_micros(100),
+            Duration::from_micros(200),
+            "short".into(),
+        );
+        assert!(source.to_srt().contains("00:00:00,000 --> 00:00:00,001"));
     }
 }

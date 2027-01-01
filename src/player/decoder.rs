@@ -7,6 +7,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -25,6 +26,7 @@ use ffmpeg_next::{Packet, Rational};
 
 use crate::player::convert::{pack_rgba, Converter};
 use crate::player::hw::{self, HardwareDevice};
+use crate::player::network::{self, IoControl, NetworkOptions, PacketPoll, PacketReader};
 use crate::utils::settings::{ChannelMode, Equalizer};
 
 /// Preferred output device sample rate.
@@ -129,7 +131,10 @@ pub struct MediaInfo {
 }
 
 pub struct Media {
-    input: Input,
+    input: Arc<Mutex<Input>>,
+    reader: Option<PacketReader>,
+    reader_setup: Option<(Arc<IoControl>, NetworkOptions)>,
+    waiting_for_packet: bool,
     video: Option<VideoStream>,
     audio: Option<AudioStream>,
     /// Demuxer position of the last packet we read, used for EOF detection.
@@ -270,7 +275,29 @@ impl Media {
 
         let input = ffmpeg_next::format::input(&Path::new(path))
             .map_err(|e| anyhow!("failed to open {path}: {e}"))?;
+        Self::from_input(path, input, audio_output, hardware)
+    }
 
+    pub fn open_network(
+        path: &str,
+        audio_output: Option<(u32, u16)>,
+        hardware: bool,
+        control: Arc<IoControl>,
+        options: NetworkOptions,
+    ) -> Result<(Self, MediaInfo)> {
+        ffmpeg_next::init().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
+        let input = network::open_input(path, &control)?;
+        let (mut media, info) = Self::from_input(path, input, audio_output, hardware)?;
+        media.reader_setup = Some((control, options));
+        Ok((media, info))
+    }
+
+    fn from_input(
+        path: &str,
+        input: Input,
+        audio_output: Option<(u32, u16)>,
+        hardware: bool,
+    ) -> Result<(Self, MediaInfo)> {
         let duration = {
             let d = input.duration();
             if d > 0 {
@@ -390,7 +417,10 @@ impl Media {
 
         Ok((
             Self {
-                input,
+                input: Arc::new(Mutex::new(input)),
+                reader: None,
+                reader_setup: None,
+                waiting_for_packet: false,
                 video,
                 audio,
                 eof: false,
@@ -513,12 +543,12 @@ impl Media {
     /// Returns the new codec name, even when audio output is unavailable.
     pub fn set_audio_track(&mut self, ordinal: usize) -> Result<Option<String>> {
         let Some((rate, channels)) = self.audio_output else {
-            return Ok(audio_streams(&self.input)
+            return Ok(audio_streams(&self.input.lock().unwrap())
                 .nth(ordinal)
                 .map(|stream| stream.parameters().id().name().to_string()));
         };
         self.audio = build_audio_stream(
-            &self.input,
+            &self.input.lock().unwrap(),
             ordinal,
             rate,
             channels,
@@ -564,7 +594,7 @@ impl Media {
     /// Bitmap subtitle streams are not supported and simply select nothing.
     pub fn set_subtitle_track(&mut self, ordinal: Option<usize>) -> Result<()> {
         self.subtitle = match ordinal {
-            Some(ordinal) => build_subtitle_stream(&self.input, ordinal)?,
+            Some(ordinal) => build_subtitle_stream(&self.input.lock().unwrap(), ordinal)?,
             None => None,
         };
         self.sub_events.clear();
@@ -580,6 +610,9 @@ impl Media {
     /// the first frames handed out may still belong to the moments before
     /// `target`; the caller drops those by timestamp.
     pub fn seek(&mut self, target: Duration) -> Duration {
+        if let Some(reader) = self.reader.as_mut() {
+            reader.prepare_seek(target);
+        }
         // `Input::seek` calls `avformat_seek_file` with stream index -1, whose
         // timestamps are in AV_TIME_BASE units (microseconds). Passing the
         // stream's own time base here makes every seek land at the start of the
@@ -589,12 +622,26 @@ impl Media {
         // bound ffmpeg happily lands on the next keyframe, which overshoots the
         // requested position by a whole GOP.
         let min = ts.saturating_sub(5_000_000);
-        if self.input.seek(ts, min..ts).is_err() {
-            // Some containers reject a closed range; fall back to a plain seek.
-            let _ = self.input.seek(ts, ts.saturating_sub(1)..i64::MAX);
+        {
+            let mut input = self.input.lock().unwrap();
+            if let Some(reader) = self.reader.as_ref() {
+                reader.control.begin();
+            }
+            input.clear_interrupt();
+            if input.seek(ts, min..ts).is_err() {
+                // Some containers reject a closed range; fall back to a plain seek.
+                if let Some(reader) = self.reader.as_ref() {
+                    reader.control.begin();
+                }
+                let _ = input.seek(ts, ts.saturating_sub(1)..i64::MAX);
+            }
+        }
+        if let Some(reader) = self.reader.as_ref() {
+            reader.finish_seek();
         }
         self.flush();
         self.eof = false;
+        self.waiting_for_packet = false;
         self.audio_discard_before = Some(target);
         if let Some(v) = self.video.as_mut() {
             v.discard_before = Some(target);
@@ -652,12 +699,24 @@ impl Media {
     /// of the decoder and keep them in `ready_video` / `ready_audio`; when even
     /// that is impossible the packet is parked in `pending` and retried later.
     fn pump(&mut self) {
+        self.waiting_for_packet = false;
         loop {
             let packet = match self.pending.take() {
                 Some(packet) => packet,
+                None if self.reader.is_some() => match self.reader.as_mut().unwrap().poll() {
+                    PacketPoll::Packet(packet) => packet,
+                    PacketPoll::Eof => {
+                        self.eof = true;
+                        return;
+                    }
+                    PacketPoll::Pending | PacketPoll::Failed => {
+                        self.waiting_for_packet = true;
+                        return;
+                    }
+                },
                 None => {
                     let mut packet = Packet::empty();
-                    match packet.read(&mut self.input) {
+                    match packet.read(&mut self.input.lock().unwrap()) {
                         Ok(()) => packet,
                         // A fatal demuxer error (e.g. a failed seek on a
                         // non-seekable source) is treated as end-of-stream
@@ -769,7 +828,33 @@ impl Media {
 
     /// True when a packet is parked because the decoder had no room for it.
     fn blocked(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.waiting_for_packet
+    }
+
+    pub fn configure_network(&self, options: NetworkOptions) {
+        if let Some(reader) = self.reader.as_ref() {
+            reader.configure(options);
+        }
+    }
+
+    pub fn start_network_reader(&mut self) {
+        if let Some((control, options)) = self.reader_setup.take() {
+            self.reader = Some(PacketReader::start(self.input.clone(), control, options));
+        }
+    }
+
+    pub fn network_buffer(&self) -> Option<(f32, bool)> {
+        self.reader
+            .as_ref()
+            .map(|reader| (reader.buffered_seconds(), reader.primed()))
+    }
+
+    pub fn network_error(&self) -> Option<String> {
+        self.reader.as_ref().and_then(PacketReader::error)
+    }
+
+    pub fn network_starved(&self) -> bool {
+        self.reader.is_some() && self.waiting_for_packet && !self.eof
     }
 
     /// Next decoded video frame, if the decoder has one ready.

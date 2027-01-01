@@ -1,6 +1,8 @@
 //! Window, event loop and the egui UI.
 
 pub mod controls;
+mod library;
+mod subtitle_tools;
 
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -26,8 +28,10 @@ use crate::utils::format::{
 use crate::utils::i18n::Language;
 use crate::utils::logger;
 use crate::utils::media_keys::{MediaKey, MediaKeys};
+use crate::utils::preferences::{language_matches, FilePreferences, Preferences, SubtitleChoice};
 use crate::utils::screenshot;
 use crate::utils::settings::{ChannelMode, Equalizer, Settings, VideoFit};
+use crate::utils::shortcuts::{Action, Bindings, Chord, Editor};
 use crate::utils::subtitle::Subtitles;
 use crate::utils::theme::{self, Theme};
 use controls::{ControlAction, ControlBar, ControlState, RtlMenu};
@@ -260,6 +264,15 @@ enum PrimarySubtitleSource {
     External(Subtitles),
 }
 
+fn shortcut_label(bindings: &Bindings, label: &str, action: Action) -> String {
+    let keys = bindings.label(action);
+    if keys.is_empty() {
+        tr!(label)
+    } else {
+        format!("{}   {}", tr!(label), keys)
+    }
+}
+
 /// The top-level application.
 pub struct App {
     window: Option<Arc<Window>>,
@@ -275,6 +288,15 @@ pub struct App {
     adjusted: Vec<u8>,
     applied_adjustments: [f32; 4],
     settings: Settings,
+    preferences: Preferences,
+    bindings: Bindings,
+    shortcut_editor: Editor,
+    show_preferences: bool,
+    library: library::LibraryWindow,
+    subtitle_tools: subtitle_tools::SubtitleTools,
+    media_session: Option<crate::utils::windows_integration::MediaSession>,
+    selected_audio_track: Option<usize>,
+    keyboard_modifiers: egui::Modifiers,
     subtitles: Subtitles,
     /// Bitmap subtitle images (PGS, VobSub) waiting to be shown, by media time.
     bitmap_cues: Vec<BitmapCue>,
@@ -428,10 +450,6 @@ pub struct App {
     update_check: Option<Receiver<anyhow::Result<String>>>,
     show_update: bool,
     update_message: Option<String>,
-    /// Folder browser over the files next to the current video.
-    show_library: bool,
-    library_dir: Option<PathBuf>,
-    library_entries: Vec<PathBuf>,
 }
 
 impl App {
@@ -526,6 +544,15 @@ impl App {
             adjusted: Vec::new(),
             applied_adjustments: [0.0, 1.0, 1.0, 1.0],
             settings,
+            preferences: Preferences::load(),
+            bindings: Bindings::load(),
+            shortcut_editor: Editor::default(),
+            show_preferences: false,
+            library: library::LibraryWindow::new(),
+            subtitle_tools: subtitle_tools::SubtitleTools::default(),
+            media_session: crate::utils::windows_integration::MediaSession::new(&window).ok(),
+            selected_audio_track: None,
+            keyboard_modifiers: egui::Modifiers::default(),
             subtitles: Subtitles::empty(),
             bitmap_cues: Vec::new(),
             bitmap_texture: None,
@@ -615,9 +642,6 @@ impl App {
             update_check: None,
             show_update: false,
             update_message: None,
-            show_library: false,
-            library_dir: None,
-            library_entries: Vec::new(),
             occluded: false,
         };
 
@@ -635,8 +659,9 @@ impl App {
         app.player.set_night_mode(app.settings.night_mode);
         app.player.set_channel_mode(app.settings.channel_mode);
         app.player.set_waker(waker);
-        app.media_keys.set_enabled(app.settings.media_keys);
+        app.update_media_controls();
         app.player.set_recent(recent);
+        app.apply_network_options();
         if let Some(window) = app.window.as_ref() {
             window.set_window_level(if always_on_top {
                 WindowLevel::AlwaysOnTop
@@ -754,14 +779,24 @@ impl App {
                         }
                     }
                     WindowEvent::DroppedFile(path) => self.open_dropped(path),
+                    WindowEvent::ModifiersChanged(modifiers) => {
+                        let state = modifiers.state();
+                        self.keyboard_modifiers = egui::Modifiers {
+                            alt: state.alt_key(),
+                            ctrl: state.control_key(),
+                            shift: state.shift_key(),
+                            mac_cmd: state.super_key(),
+                            command: state.control_key() || state.super_key(),
+                        };
+                    }
+                    WindowEvent::Focused(false) => {
+                        self.keyboard_modifiers = egui::Modifiers::default();
+                    }
                     WindowEvent::KeyboardInput { event, .. } => {
                         if event.state == ElementState::Pressed {
                             // While a text field (Open URL dialog) or the egui
                             // UI owns the keyboard, shortcuts must not fire:
                             // typing a path containing "p" would save a frame.
-                            if self.egui_ctx.wants_keyboard_input() {
-                                return;
-                            }
                             if let PhysicalKey::Code(code) = event.physical_key {
                                 self.on_key(code);
                             }
@@ -802,6 +837,11 @@ impl App {
                     // winit 0.29 exits through the event loop target.
                     elwt.exit();
                     return;
+                }
+                self.player.poll();
+                self.poll_media_session();
+                if let Some(path) = self.player.take_opened_path() {
+                    self.finish_open(path);
                 }
                 self.poll_forwarded_files();
                 if let Some(command) = crate::utils::tray::poll() {
@@ -868,101 +908,83 @@ impl App {
     }
 
     fn on_key(&mut self, code: KeyCode) {
-        let sync = self.player.sync();
-        match code {
-            KeyCode::Space => self.player.toggle_play(),
-            KeyCode::KeyC if self.egui_ctx.input(|i| i.modifiers.ctrl) => self.copy_frame(),
-            KeyCode::ArrowRight => {
-                if self.egui_ctx.input(|i| i.modifiers.ctrl) {
-                    self.jump_chapter(true);
+        let modifiers = self.keyboard_modifiers;
+        if self.shortcut_editor.capture.is_some() {
+            self.shortcut_editor
+                .capture_key(code, modifiers, &mut self.bindings);
+            return;
+        }
+        if self.egui_ctx.wants_keyboard_input() {
+            return;
+        }
+        let Some(action) =
+            Chord::from_key(code, modifiers).and_then(|chord| self.bindings.action(&chord))
+        else {
+            return;
+        };
+        match action {
+            Action::PlayPause => self.player.toggle_play(),
+            Action::Stop => self.player.stop(),
+            Action::SeekForward | Action::SeekBackward => {
+                let sign = if action == Action::SeekForward {
+                    1.0
                 } else {
-                    self.player.seek_relative(self.seek_step());
-                    let pos = self.player.sync().position();
-                    self.flash(format!("Seek {}", format_time(pos)));
-                }
+                    -1.0
+                };
+                self.player.seek_relative(sign * self.seek_step());
+                self.flash(format!(
+                    "Seek {}",
+                    format_time(self.player.sync().position())
+                ));
             }
-            KeyCode::ArrowLeft => {
-                if self.egui_ctx.input(|i| i.modifiers.ctrl) {
-                    self.jump_chapter(false);
+            Action::VolumeUp | Action::VolumeDown => {
+                let step = if action == Action::VolumeUp {
+                    0.05
                 } else {
-                    self.player.seek_relative(-self.seek_step());
-                    let pos = self.player.sync().position();
-                    self.flash(format!("Seek {}", format_time(pos)));
-                }
+                    -0.05
+                };
+                let v = (self.player.volume() + step).clamp(0.0, 3.0);
+                self.player.set_volume(v);
+                self.flash(volume_label(self.player.muted(), v));
             }
-            KeyCode::ArrowUp => {
-                if self.egui_ctx.input(|i| i.modifiers.ctrl) {
-                    self.set_subtitle_offset(self.subtitle_offset + 0.03);
-                } else {
-                    let v = (self.player.volume() + 0.05).clamp(0.0, 3.0);
-                    self.player.set_volume(v);
-                    self.flash(volume_label(self.player.muted(), v));
-                }
-            }
-            KeyCode::ArrowDown => {
-                if self.egui_ctx.input(|i| i.modifiers.ctrl) {
-                    self.set_subtitle_offset(self.subtitle_offset - 0.03);
-                } else {
-                    let v = (self.player.volume() - 0.05).clamp(0.0, 3.0);
-                    self.player.set_volume(v);
-                    self.flash(volume_label(self.player.muted(), v));
-                }
-            }
-            KeyCode::KeyM
-                if self
-                    .egui_ctx
-                    .input(|i| i.modifiers.ctrl && i.modifiers.shift) =>
-            {
-                self.toggle_mini()
-            }
-            KeyCode::KeyM => {
+            Action::Mute => {
                 self.player.toggle_mute();
                 self.flash(volume_label(self.player.muted(), self.player.volume()));
             }
-            KeyCode::KeyL if self.egui_ctx.input(|i| i.modifiers.ctrl) => {
-                self.show_playlist = !self.show_playlist;
-                if self.show_playlist {
-                    self.status = crate::utils::i18n::fill(
-                        "Playlist: {} file(s)",
-                        &[&self.queue.len().to_string()],
-                    );
-                }
-            }
-            KeyCode::KeyL => self.toggle_loop(),
-            KeyCode::KeyA => self.set_ab_a(),
-            KeyCode::KeyB => self.set_ab_b(),
-            KeyCode::KeyP => self.save_frame(),
-            KeyCode::KeyV => self.toggle_subtitles(),
-            KeyCode::KeyG if self.egui_ctx.input(|i| i.modifiers.ctrl) => self.open_jump(),
-            KeyCode::KeyG => self.set_subtitle_delay(self.subtitle_delay_ms - 100),
-            KeyCode::KeyH => self.set_subtitle_delay(self.subtitle_delay_ms + 100),
-            KeyCode::KeyZ => self.set_subtitle_scale(self.subtitle_scale - 0.1),
-            KeyCode::KeyX => self.set_subtitle_scale(self.subtitle_scale + 0.1),
-            KeyCode::PageDown => self.next_file(),
-            KeyCode::PageUp => self.previous_file(),
-            KeyCode::BracketLeft => self.change_speed(-1),
-            KeyCode::BracketRight => self.change_speed(1),
-            KeyCode::Comma => self.step_frames(-1),
-            KeyCode::Period => self.step_frames(1),
-            KeyCode::KeyF | KeyCode::F11 => self.toggle_fullscreen(),
-            KeyCode::Escape => {
+            Action::Fullscreen => self.toggle_fullscreen(),
+            Action::ExitFullscreen => {
                 if self.interaction.fullscreen {
                     self.toggle_fullscreen();
                 }
             }
-            KeyCode::Home => {
-                self.player.seek(Duration::ZERO);
-                self.flash("Seek 00:00");
-            }
-            KeyCode::End => {
-                let d = sync.duration();
-                self.player.seek(d);
-                self.flash(format!("Seek {}", format_time(d)));
-            }
-            KeyCode::KeyO if self.egui_ctx.input(|i| i.modifiers.ctrl) => self.pick_file(),
-            KeyCode::KeyS => self.show_stats = !self.show_stats,
-            KeyCode::F1 => self.show_shortcuts = !self.show_shortcuts,
-            _ => {}
+            Action::Start => self.player.seek(Duration::ZERO),
+            Action::End => self.player.seek(self.player.sync().duration()),
+            Action::OpenFile => self.pick_file(),
+            Action::SpeedDown => self.change_speed(-1),
+            Action::SpeedUp => self.change_speed(1),
+            Action::FrameBackward => self.step_frames(-1),
+            Action::FrameForward => self.step_frames(1),
+            Action::Loop => self.toggle_loop(),
+            Action::LoopA => self.set_ab_a(),
+            Action::LoopB => self.set_ab_b(),
+            Action::Screenshot => self.save_frame(),
+            Action::CopyFrame => self.copy_frame(),
+            Action::Subtitles => self.toggle_subtitles(),
+            Action::SubtitleUp => self.set_subtitle_offset(self.subtitle_offset + 0.03),
+            Action::SubtitleDown => self.set_subtitle_offset(self.subtitle_offset - 0.03),
+            Action::SubtitleEarlier => self.set_subtitle_delay(self.subtitle_delay_ms - 100),
+            Action::SubtitleLater => self.set_subtitle_delay(self.subtitle_delay_ms + 100),
+            Action::SubtitleSmaller => self.set_subtitle_scale(self.subtitle_scale - 0.1),
+            Action::SubtitleLarger => self.set_subtitle_scale(self.subtitle_scale + 0.1),
+            Action::Next => self.next_file(),
+            Action::Previous => self.previous_file(),
+            Action::Playlist => self.show_playlist = !self.show_playlist,
+            Action::ChapterNext => self.jump_chapter(true),
+            Action::ChapterPrevious => self.jump_chapter(false),
+            Action::Statistics => self.show_stats = !self.show_stats,
+            Action::Shortcuts => self.show_shortcuts = !self.show_shortcuts,
+            Action::Mini => self.toggle_mini(),
+            Action::Jump => self.open_jump(),
         }
     }
 
@@ -1496,21 +1518,8 @@ impl App {
         false
     }
 
-    /// Browse the video files in the current folder.
     fn open_library(&mut self) {
-        self.library_dir = self
-            .player
-            .info()
-            .map(|info| PathBuf::from(&info.path))
-            .and_then(|path| path.parent().map(|p| p.to_path_buf()))
-            .filter(|dir| dir.is_dir())
-            .or_else(|| self.settings.last_dir.clone().filter(|dir| dir.is_dir()));
-        self.refresh_library();
-        self.show_library = true;
-    }
-
-    fn refresh_library(&mut self) {
-        self.library_entries = library_entries(self.library_dir.as_deref());
+        self.library.open = true;
     }
 
     // ------------------------------------------------------------- open file
@@ -1563,6 +1572,7 @@ impl App {
     /// Every primary-source change invalidates both kinds of rendered cues and
     /// the decoder/backfill work that belonged to the previous selection.
     fn switch_primary_subtitles(&mut self, source: PrimarySubtitleSource) {
+        self.subtitle_tools.reset_track();
         // A completed URL/search request must not undo a later manual choice.
         self.subtitle_fetch = None;
         replace_primary_subtitles(
@@ -1919,9 +1929,9 @@ impl App {
             if has_file {
                 ui.separator();
                 let play_label = if playing {
-                    tr!("Pause   Space")
+                    shortcut_label(&self.bindings, "Pause", Action::PlayPause)
                 } else {
-                    tr!("Play   Space")
+                    shortcut_label(&self.bindings, "Play", Action::PlayPause)
                 };
                 if ui.button(play_label).clicked() {
                     ui.close_menu();
@@ -1931,7 +1941,14 @@ impl App {
                     ui.close_menu();
                     self.player.stop();
                 }
-                if ui.button(tr!("Save frame as image   P")).clicked() {
+                if ui
+                    .button(shortcut_label(
+                        &self.bindings,
+                        "Save frame as image",
+                        Action::Screenshot,
+                    ))
+                    .clicked()
+                {
                     ui.close_menu();
                     self.save_frame();
                 }
@@ -1951,7 +1968,7 @@ impl App {
                 if ui.button(media_label).clicked() {
                     ui.close_menu();
                     self.settings.media_keys = !self.settings.media_keys;
-                    self.media_keys.set_enabled(self.settings.media_keys);
+                    self.update_media_controls();
                     self.settings.save();
                 }
                 ui.rtl_menu(tr!("Seek step"), |ui| {
@@ -2000,7 +2017,14 @@ impl App {
             if has_file {
                 ui.rtl_menu(tr!("Video"), |ui| self.picture_context_menu(ui));
                 ui.rtl_menu(tr!("Playback"), |ui| self.playback_context_menu(ui));
-            } else if ui.button(tr!("Fullscreen   F11")).clicked() {
+            } else if ui
+                .button(shortcut_label(
+                    &self.bindings,
+                    "Fullscreen",
+                    Action::Fullscreen,
+                ))
+                .clicked()
+            {
                 ui.close_menu();
                 self.toggle_fullscreen();
             }
@@ -2010,7 +2034,10 @@ impl App {
 
     fn playlist_context_menu(&mut self, ui: &mut egui::Ui) {
         ui.rtl_menu(tr!("Playlist"), |ui| {
-            ui.checkbox(&mut self.show_playlist, tr!("Playlist panel   Ctrl+L"));
+            ui.checkbox(
+                &mut self.show_playlist,
+                shortcut_label(&self.bindings, "Playlist panel", Action::Playlist),
+            );
             if ui.button(tr!("Add files...")).clicked() {
                 ui.close_menu();
                 self.add_files();
@@ -2153,11 +2180,25 @@ impl App {
             }
         });
         if has_file {
-            if ui.button(tr!("Subtitles on / off   V")).clicked() {
+            if ui
+                .button(shortcut_label(
+                    &self.bindings,
+                    "Subtitles on / off",
+                    Action::Subtitles,
+                ))
+                .clicked()
+            {
                 ui.close_menu();
                 self.toggle_subtitles();
             }
-            if ui.button(tr!("Fullscreen   F11")).clicked() {
+            if ui
+                .button(shortcut_label(
+                    &self.bindings,
+                    "Fullscreen",
+                    Action::Fullscreen,
+                ))
+                .clicked()
+            {
                 ui.close_menu();
                 self.toggle_fullscreen();
             }
@@ -2167,9 +2208,19 @@ impl App {
             self.set_always_on_top(aot);
         }
         ui.separator();
-        ui.checkbox(&mut self.show_stats, tr!("Playback statistics   S"));
+        ui.checkbox(
+            &mut self.show_stats,
+            shortcut_label(&self.bindings, "Playback statistics", Action::Statistics),
+        );
         ui.checkbox(&mut self.show_media_info, tr!("Media information"));
-        if ui.button(tr!("Keyboard shortcuts   F1")).clicked() {
+        if ui
+            .button(shortcut_label(
+                &self.bindings,
+                "Keyboard shortcuts",
+                Action::Shortcuts,
+            ))
+            .clicked()
+        {
             ui.close_menu();
             self.show_shortcuts = true;
         }
@@ -2457,9 +2508,15 @@ impl App {
             return;
         };
         let path = PathBuf::from(&info.path);
+        self.remember_file_preferences(&path, info.audio_track);
         // A finished file starts over next time: storing the end position would
         // reopen it at a point where nothing is left to play.
         let mut position = self.player.sync().position();
+        let watched = self.player.sync().ended()
+            || (!info.duration.is_zero() && position >= info.duration.mul_f64(0.95));
+        if watched {
+            self.library.mark_finished(&path);
+        }
         if self.player.sync().ended()
             || (!info.duration.is_zero() && position + Duration::from_secs(2) >= info.duration)
         {
@@ -2948,121 +3005,369 @@ impl App {
         logger::info(&format!("opening {}", path.display()));
         match self.player.open(path.clone()) {
             Ok(()) => {
+                self.selected_audio_track = None;
                 self.switch_primary_subtitles(PrimarySubtitleSource::Off);
                 if let Some(gfx) = self.gfx.as_mut() {
                     self.texture.clear(&mut gfx.egui_renderer);
                 }
                 self.source_frame = None;
                 self.adjusted.clear();
-                if let Some(info) = self.player.info() {
-                    logger::info(&format!(
-                        "{}: {}x{} {}, {} audio track(s) {}, {} subtitle track(s), {:.2} fps",
-                        source_name(&path),
-                        info.width,
-                        info.height,
-                        info.video_codec,
-                        info.audio_tracks.len(),
-                        info.audio_codec,
-                        info.subtitle_tracks.len(),
-                        info.frame_rate
-                    ));
-                }
-                let info = self.player.info();
-                if let Some(info) = info {
-                    self.status = format!(
-                        "{} * {} * {} * {}",
-                        format_size(info.width, info.height),
-                        format_time(info.duration),
-                        if info.video_codec.is_empty() {
-                            info.audio_codec.clone()
-                        } else {
-                            info.video_codec.clone()
-                        },
-                        if is_remote_source(&path) {
-                            "Network stream".to_string()
-                        } else {
-                            format_bytes(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0))
-                        },
-                    );
+                if self.player.is_opening() {
+                    self.status = tr!("Connecting...");
                 } else {
-                    self.status =
-                        crate::utils::i18n::fill("Opened: {}", &[&path.display().to_string()]);
+                    self.finish_open(path);
                 }
-                if let Some(window) = &self.window {
-                    window.set_title(&format!("{} - MH3 Video Player", source_name(&path)));
-                }
-                self.settings.push_recent(&path);
-                self.settings.save();
-                self.advanced_from = None;
-                if !is_remote_source(&path) {
-                    self.load_sibling_subtitles(&path);
-                }
-                // Without an external file, read the file's own text subtitles.
-                if self.subtitles.is_empty() {
-                    let track = self.player.info().and_then(|info| {
-                        info.subtitle_tracks
-                            .iter()
-                            .find(|track| track.supported)
-                            .cloned()
-                    });
-                    if let Some(track) = track {
-                        self.switch_primary_subtitles(PrimarySubtitleSource::Internal(
-                            track.ordinal,
-                        ));
-                        self.status = crate::utils::i18n::fill(
-                            "Subtitles: track {}",
-                            &[&(track.ordinal + 1).to_string()],
-                        );
-                    }
-                }
-                // Resume from last position for this file.
-                self.ab_a = None;
-                self.ab_b = None;
-                self.player.set_ab_loop(None);
-                let history = self.settings.playback_history_for(&path);
-                self.bookmarks = history
-                    .as_ref()
-                    .map(|entry| entry.bookmarks.clone())
-                    .unwrap_or_default();
-                // Restore how this file was last watched before resuming.
-                if let Some(entry) = history.as_ref() {
-                    if (entry.speed - 1.0).abs() > 0.001 {
-                        self.player.set_speed(entry.speed);
-                        logger::info(&format!("file speed {:.2}x", entry.speed));
-                    }
-                    if (entry.volume - self.player.volume()).abs() > 0.001 {
-                        self.player.set_volume(entry.volume);
-                        logger::info(&format!("file volume {:.0}%", entry.volume * 100.0));
-                    }
-                }
-                let resume_position = history.map(|entry| entry.position).or_else(|| {
-                    (self.settings.resume_path.as_ref() == Some(&path)
-                        && self.settings.resume_secs.is_finite()
-                        && self.settings.resume_secs > 1.0)
-                        .then(|| std::time::Duration::from_secs_f64(self.settings.resume_secs))
-                });
-                let duration = self
-                    .player
-                    .info()
-                    .map(|info| info.duration)
-                    .unwrap_or_default();
-                // Skip the last two seconds: resuming there would show only the
-                // closing frames and immediately end the file again.
-                if let Some(pos) = resume_position.filter(|position| {
-                    *position > Duration::from_secs(1)
-                        && (duration.is_zero() || *position + Duration::from_secs(2) < duration)
-                }) {
-                    self.player.seek(pos);
-                    logger::info(&format!("resumed at {}", format_time(pos)));
-                    self.status = crate::utils::i18n::fill("{} (resumed)", &[&self.status]);
-                }
-                self.last_history_save = std::time::Instant::now();
             }
             Err(e) => {
                 logger::error(&format!("open failed: {e}"));
                 self.status = crate::utils::i18n::fill("Cannot open file: {}", &[&e.to_string()]);
             }
         }
+    }
+
+    fn apply_network_options(&mut self) {
+        let options = crate::player::network::NetworkOptions {
+            auto_reconnect: self.preferences.auto_reconnect,
+            buffer_seconds: self.preferences.buffer_seconds,
+            timeout_seconds: self.preferences.timeout_seconds,
+        };
+        if self.player.network_options() != options {
+            self.player.set_network_options(options);
+        }
+    }
+
+    fn update_media_controls(&mut self) {
+        if let Some(session) = &mut self.media_session {
+            session.set_enabled(self.settings.media_keys);
+        }
+        let smtc = self
+            .media_session
+            .as_ref()
+            .is_some_and(|session| session.is_enabled());
+        self.media_keys
+            .set_enabled(self.settings.media_keys && !smtc);
+    }
+
+    fn poll_media_session(&mut self) {
+        use crate::utils::windows_integration::MediaCommand;
+        let commands = self
+            .media_session
+            .as_mut()
+            .map(|session| session.poll())
+            .unwrap_or_default();
+        for command in commands {
+            match command {
+                MediaCommand::Play => {
+                    if !self.player.sync().is_playing() {
+                        self.player.toggle_play();
+                    }
+                }
+                MediaCommand::Pause => self.player.pause(),
+                MediaCommand::Stop => self.player.stop(),
+                MediaCommand::Next => self.next_file(),
+                MediaCommand::Previous => self.previous_file(),
+                MediaCommand::Seek(position) => self.player.seek(position),
+            }
+        }
+        let info = self.player.info();
+        if let Some(session) = &mut self.media_session {
+            let title = info
+                .as_ref()
+                .map(|info| source_name(std::path::Path::new(&info.path)))
+                .unwrap_or_default();
+            session.update(
+                &title,
+                self.player.sync().position(),
+                self.player.sync().duration(),
+                self.player.sync().is_playing(),
+            );
+        }
+    }
+
+    fn network_label(&self) -> Option<String> {
+        use crate::player::network::NetworkStatus;
+        match self.player.network_status() {
+            NetworkStatus::Idle | NetworkStatus::Playing { .. } => None,
+            NetworkStatus::Connecting => Some(tr!("Connecting...")),
+            NetworkStatus::Buffering {
+                buffered_seconds,
+                target_seconds,
+            } => Some(format!(
+                "{} {:.1} / {} s",
+                tr!("Buffering"),
+                buffered_seconds,
+                target_seconds
+            )),
+            NetworkStatus::Reconnecting {
+                attempt,
+                max_attempts,
+                delay_seconds,
+                error,
+            } => Some(format!(
+                "{} {}/{} ({} s): {}",
+                tr!("Reconnecting"),
+                attempt,
+                max_attempts,
+                delay_seconds,
+                error
+            )),
+            NetworkStatus::Failed(error) => {
+                Some(format!("{}: {}", tr!("Network playback failed"), error))
+            }
+        }
+    }
+
+    fn preferences_window(&mut self, ctx: &egui::Context) {
+        if !self.show_preferences {
+            return;
+        }
+        let mut open = self.show_preferences;
+        let mut changed = false;
+        let mut defaults = false;
+        egui::Window::new(tr!("Playback preferences"))
+            .open(&mut open)
+            .default_width(440.0)
+            .show(ctx, |ui| {
+                ui.label(tr!("Preferred audio languages"));
+                changed |= ui
+                    .text_edit_singleline(&mut self.preferences.preferred_audio)
+                    .changed();
+                ui.label(tr!("Preferred subtitle languages"));
+                changed |= ui
+                    .text_edit_singleline(&mut self.preferences.preferred_subtitle)
+                    .changed();
+                ui.label(tr!(
+                    "Language codes in priority order, e.g. fa,en. Used for new videos."
+                ));
+                ui.separator();
+                changed |= ui
+                    .checkbox(
+                        &mut self.preferences.auto_reconnect,
+                        tr!("Reconnect network streams"),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label(tr!("Network buffer (seconds)"));
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.preferences.buffer_seconds)
+                                .range(1..=30),
+                        )
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label(tr!("Network timeout (seconds)"));
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut self.preferences.timeout_seconds)
+                                .range(2..=60),
+                        )
+                        .changed();
+                });
+                if ui.button(tr!("Default apps...")).clicked() {
+                    defaults = true;
+                }
+            });
+        self.show_preferences = open;
+        if changed {
+            self.preferences.save();
+            self.apply_network_options();
+        }
+        if defaults {
+            self.status = match crate::utils::windows_integration::open_default_apps() {
+                Ok(()) => tr!(
+                    "File associations registered. Choose MH3 Video Player in Windows Settings."
+                ),
+                Err(error) => error.to_string(),
+            };
+        }
+    }
+
+    fn remember_file_preferences(&mut self, path: &std::path::Path, audio_track: usize) {
+        let subtitle = if let Some(ordinal) = self.sub_source {
+            SubtitleChoice::Internal(ordinal)
+        } else if let Some(path) = &self.subtitles.path {
+            SubtitleChoice::External(path.clone())
+        } else {
+            SubtitleChoice::Off
+        };
+        self.preferences.remember(
+            path.to_path_buf(),
+            FilePreferences {
+                audio_track: self.selected_audio_track.unwrap_or(audio_track),
+                subtitle,
+                subtitle_delay_ms: self.subtitle_delay_ms,
+                audio_delay_ms: self.audio_delay_ms,
+            },
+        );
+    }
+
+    fn restore_file_preferences(&mut self, path: &std::path::Path) {
+        let saved = self.preferences.files.get(path).cloned();
+        let Some(info) = self.player.info() else {
+            return;
+        };
+        let audio_track = saved
+            .as_ref()
+            .map(|file| file.audio_track)
+            .filter(|ordinal| {
+                info.audio_tracks
+                    .iter()
+                    .any(|track| track.ordinal == *ordinal)
+            })
+            .or_else(|| {
+                self.preferences
+                    .preferred_audio
+                    .split(',')
+                    .find_map(|language| {
+                        info.audio_tracks
+                            .iter()
+                            .find(|track| language_matches(language, &track.language))
+                            .map(|track| track.ordinal)
+                    })
+            });
+        self.selected_audio_track = audio_track;
+        if let Some(ordinal) = audio_track {
+            self.player.set_audio_track(ordinal);
+        }
+        self.subtitle_delay_ms = saved
+            .as_ref()
+            .map(|file| file.subtitle_delay_ms)
+            .unwrap_or(self.settings.subtitle_delay_ms);
+        self.audio_delay_ms = saved
+            .as_ref()
+            .map(|file| file.audio_delay_ms)
+            .unwrap_or(self.settings.audio_delay_ms);
+        self.player.sync().set_audio_delay(self.audio_delay_ms);
+        if let Some(file) = saved {
+            match file.subtitle {
+                SubtitleChoice::Off => {
+                    self.switch_primary_subtitles(PrimarySubtitleSource::Off);
+                    return;
+                }
+                SubtitleChoice::Internal(ordinal)
+                    if info
+                        .subtitle_tracks
+                        .iter()
+                        .any(|track| track.ordinal == ordinal && track.supported) =>
+                {
+                    self.switch_primary_subtitles(PrimarySubtitleSource::Internal(ordinal));
+                    return;
+                }
+                SubtitleChoice::External(path) if path.is_file() => {
+                    self.load_subtitles(&path);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ordinal) = self
+            .preferences
+            .preferred_subtitle
+            .split(',')
+            .find_map(|language| {
+                info.subtitle_tracks
+                    .iter()
+                    .find(|track| track.supported && language_matches(language, &track.language))
+                    .map(|track| track.ordinal)
+            })
+        {
+            self.switch_primary_subtitles(PrimarySubtitleSource::Internal(ordinal));
+            return;
+        }
+        if !is_remote_source(path) {
+            self.load_sibling_subtitles(path);
+        }
+        if self.subtitles.is_empty() {
+            if let Some(track) = info.subtitle_tracks.iter().find(|track| track.supported) {
+                self.switch_primary_subtitles(PrimarySubtitleSource::Internal(track.ordinal));
+            }
+        }
+    }
+
+    fn finish_open(&mut self, path: PathBuf) {
+        if let Some(info) = self.player.info() {
+            logger::info(&format!(
+                "{}: {}x{} {}, {} audio track(s) {}, {} subtitle track(s), {:.2} fps",
+                source_name(&path),
+                info.width,
+                info.height,
+                info.video_codec,
+                info.audio_tracks.len(),
+                info.audio_codec,
+                info.subtitle_tracks.len(),
+                info.frame_rate
+            ));
+        }
+        let info = self.player.info();
+        if let Some(info) = info {
+            self.status = format!(
+                "{} * {} * {} * {}",
+                format_size(info.width, info.height),
+                format_time(info.duration),
+                if info.video_codec.is_empty() {
+                    info.audio_codec.clone()
+                } else {
+                    info.video_codec.clone()
+                },
+                if is_remote_source(&path) {
+                    "Network stream".to_string()
+                } else {
+                    format_bytes(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0))
+                },
+            );
+        } else {
+            self.status = crate::utils::i18n::fill("Opened: {}", &[&path.display().to_string()]);
+        }
+        if let Some(window) = &self.window {
+            window.set_title(&format!("{} - MH3 Video Player", source_name(&path)));
+        }
+        self.settings.push_recent(&path);
+        self.settings.save();
+        self.advanced_from = None;
+        self.restore_file_preferences(&path);
+        // Resume from last position for this file.
+        self.ab_a = None;
+        self.ab_b = None;
+        self.player.set_ab_loop(None);
+        let history = self.settings.playback_history_for(&path);
+        self.bookmarks = history
+            .as_ref()
+            .map(|entry| entry.bookmarks.clone())
+            .unwrap_or_default();
+        // Restore how this file was last watched before resuming.
+        if let Some(entry) = history.as_ref() {
+            if (entry.speed - 1.0).abs() > 0.001 {
+                self.player.set_speed(entry.speed);
+                logger::info(&format!("file speed {:.2}x", entry.speed));
+            }
+            if (entry.volume - self.player.volume()).abs() > 0.001 {
+                self.player.set_volume(entry.volume);
+                logger::info(&format!("file volume {:.0}%", entry.volume * 100.0));
+            }
+        }
+        let resume_position = history.map(|entry| entry.position).or_else(|| {
+            (self.settings.resume_path.as_ref() == Some(&path)
+                && self.settings.resume_secs.is_finite()
+                && self.settings.resume_secs > 1.0)
+                .then(|| std::time::Duration::from_secs_f64(self.settings.resume_secs))
+        });
+        let duration = self
+            .player
+            .info()
+            .map(|info| info.duration)
+            .unwrap_or_default();
+        // Skip the last two seconds: resuming there would show only the
+        // closing frames and immediately end the file again.
+        if let Some(pos) = resume_position.filter(|position| {
+            *position > Duration::from_secs(1)
+                && (duration.is_zero() || *position + Duration::from_secs(2) < duration)
+        }) {
+            self.player.seek(pos);
+            logger::info(&format!("resumed at {}", format_time(pos)));
+            self.status = crate::utils::i18n::fill("{} (resumed)", &[&self.status]);
+        }
+        self.last_history_save = std::time::Instant::now();
     }
 
     // ------------------------------------------------------------------- UI
@@ -3303,14 +3608,14 @@ impl App {
                         ui.separator();
                         let in_queue = self.queue.len() > 1;
                         if ui
-                            .add_enabled(in_queue, egui::Button::new(tr!("Previous file   PageUp")))
+                            .add_enabled(in_queue, egui::Button::new(shortcut_label(&self.bindings, "Previous file", Action::Previous)))
                             .clicked()
                         {
                             ui.close_menu();
                             self.previous_file();
                         }
                         if ui
-                            .add_enabled(in_queue, egui::Button::new(tr!("Next file   PageDown")))
+                            .add_enabled(in_queue, egui::Button::new(shortcut_label(&self.bindings, "Next file", Action::Next)))
                             .clicked()
                         {
                             ui.close_menu();
@@ -3329,9 +3634,9 @@ impl App {
 
                     ui.rtl_menu(tr!("Playback"), |ui| {
                         let label = if playing {
-                            tr!("Pause   Space")
+                            shortcut_label(&self.bindings, "Pause", Action::PlayPause)
                         } else {
-                            tr!("Play   Space")
+                            shortcut_label(&self.bindings, "Play", Action::PlayPause)
                         };
                         if ui.button(label).clicked() {
                             self.player.toggle_play();
@@ -3342,7 +3647,7 @@ impl App {
                             ui.close_menu();
                         }
                         let mut looping = sync.is_looping();
-                        if ui.checkbox(&mut looping, tr!("Loop   L")).changed() {
+                        if ui.checkbox(&mut looping, shortcut_label(&self.bindings, "Loop", Action::Loop)).changed() {
                             self.player.sync().set_looping(looping);
                             self.settings.looping = looping;
                         }
@@ -3522,14 +3827,14 @@ impl App {
                             });
                         }
                         ui.separator();
-                        if ui.button(tr!("Save frame as image   P")).clicked() {
+                        if ui.button(shortcut_label(&self.bindings, "Save frame as image", Action::Screenshot)).clicked() {
                             ui.close_menu();
                             self.save_frame();
                         }
                     });
 
                     ui.rtl_menu(tr!("Audio"), |ui| {
-                        if ui.button(tr!("Mute   M")).clicked() {
+                        if ui.button(shortcut_label(&self.bindings, "Mute", Action::Mute)).clicked() {
                             self.player.toggle_mute();
                             ui.close_menu();
                         }
@@ -3544,7 +3849,8 @@ impl App {
                                             )
                                             .clicked()
                                         {
-                                            self.player.set_audio_track(track.ordinal);
+                                            self.selected_audio_track = Some(track.ordinal);
+                self.player.set_audio_track(track.ordinal);
                                             ui.close_menu();
                                         }
                                     }
@@ -3651,6 +3957,16 @@ impl App {
                     });
 
                     ui.rtl_menu(tr!("Subtitles"), |ui| {
+                        if ui.button(tr!("Subtitle transcript")).clicked() {
+                            self.subtitle_tools.transcript_open = true; ui.close_menu();
+                        }
+                        if ui.button(tr!("Synchronize subtitles...")).clicked() {
+                            self.subtitle_tools.sync_open = true; ui.close_menu();
+                        }
+                        if ui.button(tr!("Generate subtitles locally...")).clicked() {
+                            self.subtitle_tools.transcription_open = true; ui.close_menu();
+                        }
+                        ui.separator();
                         if ui.button(tr!("Load subtitles...")).clicked() {
                             ui.close_menu();
                             self.pick_subtitles();
@@ -3682,7 +3998,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 loaded,
-                                egui::Checkbox::new(&mut enabled, tr!("Show subtitles   V")),
+                                egui::Checkbox::new(&mut enabled, shortcut_label(&self.bindings, "Show subtitles", Action::Subtitles)),
                             )
                             .changed()
                         {
@@ -3840,7 +4156,7 @@ impl App {
                     });
 
                     ui.rtl_menu(tr!("View"), |ui| {
-                        if ui.button(tr!("Fullscreen   F11")).clicked() {
+                        if ui.button(shortcut_label(&self.bindings, "Fullscreen", Action::Fullscreen)).clicked() {
                             self.toggle_fullscreen();
                             ui.close_menu();
                         }
@@ -3848,7 +4164,7 @@ impl App {
                         if ui.checkbox(&mut aot, tr!("Always on top")).changed() {
                             self.set_always_on_top(aot);
                         }
-                        if ui.button(tr!("Mini player  (Ctrl+Shift+M)")).clicked() {
+                        if ui.button(shortcut_label(&self.bindings, "Mini player", Action::Mini)).clicked() {
                             self.toggle_mini();
                             ui.close_menu();
                         }
@@ -3860,6 +4176,9 @@ impl App {
                         if ui.button(tr!("Watch history…")).clicked() {
                             self.show_history = true;
                             ui.close_menu();
+                        }
+                        if ui.button(tr!("Playback preferences")).clicked() {
+                            self.show_preferences = true; ui.close_menu();
                         }
                         if ui.button(tr!("Media library...")).clicked() {
                             self.open_library();
@@ -3892,10 +4211,10 @@ impl App {
                             }
                         });
                         ui.separator();
-                        ui.checkbox(&mut self.show_stats, tr!("Playback statistics   S"));
+                        ui.checkbox(&mut self.show_stats, shortcut_label(&self.bindings, "Playback statistics", Action::Statistics));
                         ui.checkbox(&mut self.show_media_info, tr!("Media information"));
                         if ui
-                            .checkbox(&mut self.show_playlist, tr!("Playlist panel   Ctrl+L"))
+                            .checkbox(&mut self.show_playlist, shortcut_label(&self.bindings, "Playlist panel", Action::Playlist))
                             .changed()
                         {
                             self.status = crate::utils::i18n::fill("Playlist: {} file(s)", &[&self.queue.len().to_string()]);
@@ -3903,7 +4222,7 @@ impl App {
                     });
 
                     ui.rtl_menu(tr!("Help"), |ui| {
-                        ui.checkbox(&mut self.show_shortcuts, tr!("Keyboard shortcuts   F1"));
+                        ui.checkbox(&mut self.show_shortcuts, shortcut_label(&self.bindings, "Keyboard shortcuts", Action::Shortcuts));
                         if ui.button(tr!("Check for updates...")).clicked() {
                             self.check_updates();
                             ui.close_menu();
@@ -4005,6 +4324,8 @@ impl App {
                             self.flip_v,
                         );
                     }
+                } else if let Some(status) = self.network_label() {
+                    controls::empty_state(ui, "Network stream", &status);
                 } else if has_file {
                     controls::empty_state(ui, "Loading...", "Decoding the first frame");
                 } else {
@@ -4015,6 +4336,12 @@ impl App {
                     );
                 }
 
+                // Buffering remains visible when fullscreen chrome is hidden.
+                if self.source_frame.is_some() {
+                    if let Some(status) = self.network_label() {
+                        controls::overlay_badge(ui.painter(), rect, &status);
+                    }
+                }
                 // Overlays
                 let painter = ui.painter();
                 if has_file && !playing && !snapshot.ended {
@@ -4259,10 +4586,11 @@ impl App {
             )
             .show_animated(ctx, chrome_visible, |ui| {
                 ui.horizontal(|ui| {
-                    let status = if crate::utils::text::is_shaped(&self.status) {
-                        self.status.clone()
+                    let raw_status = self.network_label().unwrap_or_else(|| self.status.clone());
+                    let status = if crate::utils::text::is_shaped(&raw_status) {
+                        raw_status
                     } else {
-                        crate::utils::text::for_ui(&self.status)
+                        crate::utils::text::for_ui(&raw_status)
                     };
                     ui.label(egui::RichText::new(status).color(theme::muted()).small());
                     if let Some(at) = self.sleep_at {
@@ -4425,47 +4753,9 @@ impl App {
                 });
         }
 
-        let accent = self.accent();
-        if self.show_shortcuts {
-            egui::Window::new(tr!("Keyboard shortcuts"))
-                .open(&mut self.show_shortcuts)
-                .default_width(340.0)
-                .show(ctx, |ui| {
-                    let rows = [
-                        ("Space", "Play / pause"),
-                        ("\u{2190} / \u{2192}", "Seek 5 s"),
-                        ("\u{2191} / \u{2193}", "Volume"),
-                        ("M", "Mute"),
-                        ("F11 / F", "Fullscreen"),
-                        ("Home / End", "Start / end"),
-                        ("Ctrl+O", "Open file"),
-                        ("[ / ]", "Slower / faster"),
-                        (". / ,", "Next / previous frame"),
-                        ("L", "Loop"),
-                        ("A / B", "Set A-B loop start / end"),
-                        ("P", "Save frame as image"),
-                        ("V", "Subtitles on / off"),
-                        ("Ctrl+↑ / Ctrl+↓", "Move subtitles up / down"),
-                        ("G / H", "Subtitle delay − / +"),
-                        ("Z / X", "Subtitle size − / +"),
-                        ("PageUp / PageDown", "Previous / next file"),
-                        ("Ctrl+L", "Playlist panel"),
-                        ("Ctrl+← / Ctrl+→", "Previous / next chapter"),
-                        ("S", "Statistics"),
-                        ("Double click", "Fullscreen"),
-                    ];
-                    egui::Grid::new("shortcut_grid")
-                        .num_columns(2)
-                        .spacing([18.0, 4.0])
-                        .show(ui, |ui| {
-                            for (k, v) in rows {
-                                ui.label(egui::RichText::new(k).monospace().color(accent));
-                                ui.label(tr!(v));
-                                ui.end_row();
-                            }
-                        });
-                });
-        }
+        self.shortcut_editor
+            .show(ctx, &mut self.show_shortcuts, &mut self.bindings);
+        self.preferences_window(ctx);
 
         if self.show_appearance {
             // A window, not a menu entry: egui closes menus when the color
@@ -4910,60 +5200,24 @@ impl App {
             }
         }
 
-        if self.show_library {
-            let mut open = self.show_library;
-            let mut choose = false;
-            let mut picked: Option<PathBuf> = None;
-            let entries = &self.library_entries;
-            let dir = self.library_dir.clone();
-            egui::Window::new(tr!("Media library"))
-                .open(&mut open)
-                .default_width(480.0)
-                .show(ctx, |ui| {
-                    if ui.button(tr!("Choose folder...")).clicked() {
-                        choose = true;
-                    }
-                    if let Some(dir) = &dir {
-                        ui.label(crate::utils::i18n::fill(
-                            "Folder: {}",
-                            &[&dir.display().to_string()],
-                        ));
-                    }
-                    if entries.is_empty() {
-                        ui.label(tr!("No video files in this folder"));
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .max_height(360.0)
-                            .show(ui, |ui| {
-                                for path in entries {
-                                    let label = file_name(path);
-                                    if ui.selectable_label(false, label).clicked() {
-                                        picked = Some(path.clone());
-                                    }
-                                }
-                            });
-                    }
-                });
-            self.show_library = open;
-            if choose {
-                let mut dialog = rfd::FileDialog::new();
-                if let Some(dir) = &self.library_dir {
-                    dialog = dialog.set_directory(dir);
+        if let Some(path) = self.library.show(ctx, &self.settings.playback_history) {
+            self.open_path(path);
+        }
+        let current_path = self.player.info().map(|info| PathBuf::from(info.path));
+        let tool_actions = self.subtitle_tools.show(
+            ctx,
+            &self.subtitles,
+            self.subtitle_delay_ms,
+            self.player.sync().position(),
+            current_path.as_deref(),
+        );
+        for action in tool_actions {
+            match action {
+                subtitle_tools::SubtitleToolAction::Seek(position) => self.player.seek(position),
+                subtitle_tools::SubtitleToolAction::Load(path) => {
+                    self.subtitle_delay_ms = 0;
+                    self.load_subtitles(&path);
                 }
-                if let Some(dir) = dialog.pick_folder() {
-                    self.library_dir = Some(dir.clone());
-                    self.settings.last_dir = Some(dir);
-                    self.settings.save();
-                    self.refresh_library();
-                }
-            }
-            if let Some(path) = picked {
-                let files = self.library_entries.clone();
-                if let Some(index) = files.iter().position(|queued| *queued == path) {
-                    self.queue = files;
-                    self.queue_index = index;
-                }
-                self.open_path(path);
             }
         }
 
@@ -5705,6 +5959,87 @@ fn volume_after_wheel(volume: f32, delta: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    /// Run alone: the child test process redirects app state to a temporary folder.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "creates a native Windows window and GPU surface; run with --test-threads=1"]
+    fn new_tools_native_window_smoke() -> anyhow::Result<()> {
+        use super::{App, Settings};
+        use std::sync::Arc;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+        let directory = std::env::temp_dir().join(format!(
+            "mh3-native-smoke-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&directory)?;
+        struct IsolatedState {
+            directory: PathBuf,
+            old: Option<std::ffi::OsString>,
+        }
+        impl Drop for IsolatedState {
+            fn drop(&mut self) {
+                if let Some(old) = &self.old {
+                    std::env::set_var("APPDATA", old);
+                } else {
+                    std::env::remove_var("APPDATA");
+                }
+                let _ = std::fs::remove_dir_all(&self.directory);
+            }
+        }
+        let _state = IsolatedState {
+            directory: directory.clone(),
+            old: std::env::var_os("APPDATA"),
+        };
+        std::env::set_var("APPDATA", &directory);
+        let settings = Settings {
+            media_keys: false,
+            volume: 0.0,
+            ..Settings::default()
+        };
+        settings.save();
+        let mut builder = winit::event_loop::EventLoopBuilder::<()>::with_user_event();
+        builder.with_any_thread(true);
+        let event_loop = builder.build()?;
+        let window = Arc::new(
+            winit::window::WindowBuilder::new()
+                .with_visible(false)
+                .with_inner_size(winit::dpi::LogicalSize::new(640.0, 400.0))
+                .build(&event_loop)?,
+        );
+        let mut app = App::new(Vec::new(), window, event_loop.create_proxy())?;
+        app.show_shortcuts = true;
+        app.show_preferences = true;
+        app.library.open = true;
+        app.subtitle_tools.transcript_open = true;
+        app.subtitle_tools.sync_open = true;
+        app.subtitle_tools.transcription_open = true;
+        app.render();
+        app.render();
+        let session = app
+            .media_session
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Windows media session was unavailable"))?;
+        session.set_enabled(true);
+        assert!(session.is_enabled());
+        session.update(
+            "MH3 integration smoke test",
+            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(8),
+            false,
+        );
+        session.set_enabled(false);
+        assert!(!session.is_enabled());
+        assert!(app.player.info().is_none());
+        assert!(app.library.open);
+        assert!(app.show_preferences && app.show_shortcuts);
+        drop(app);
+        drop(event_loop);
+        Ok(())
+    }
+
     use super::{
         adjust_frame_rgba, controls_visible, volume_after_wheel, ControlAction, ControlBar,
         ControlState,

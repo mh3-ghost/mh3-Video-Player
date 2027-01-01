@@ -13,6 +13,10 @@ use winit::event_loop::EventLoopProxy;
 
 use crate::player::audio::{AudioBuffer, AudioOutput};
 use crate::player::decoder::{read_subtitle_window, Media, MediaInfo, SubtitleEvent};
+use crate::player::network::{
+    is_network_source, reconnect_delay, IoControl, NetworkOptions, NetworkStatus,
+    MAX_RECONNECT_ATTEMPTS,
+};
 use crate::player::sync::{SharedSync, Sync};
 use crate::utils::settings::{ChannelMode, Equalizer};
 
@@ -53,6 +57,7 @@ pub enum Command {
     SetNightMode(bool),
     /// Route the decoded channels to the speakers.
     SetChannelMode(ChannelMode),
+    SetNetworkOptions(NetworkOptions),
     /// Wake the event loop whenever a new picture is queued, so the window can
     /// repaint once per frame instead of polling at twice the frame rate.
     SetWaker(EventLoopProxy<()>),
@@ -62,12 +67,27 @@ pub enum Command {
 /// Loaded media metadata for the UI.
 pub type SharedInfo = Arc<Mutex<Option<MediaInfo>>>;
 
+#[derive(Clone)]
 struct PlaybackStart {
     position: Duration,
     playing: bool,
     audio_track: usize,
     subtitle_track: Option<usize>,
     ab_loop: Option<(Duration, Duration)>,
+}
+
+struct PendingOpen {
+    result: Receiver<Result<(Media, MediaInfo)>>,
+    path: PathBuf,
+    start: Mutex<PlaybackStart>,
+    initial: bool,
+}
+
+struct RetryOpen {
+    at: Instant,
+    path: PathBuf,
+    start: Mutex<PlaybackStart>,
+    initial: bool,
 }
 
 pub struct Player {
@@ -123,6 +143,14 @@ pub struct Player {
     /// Actual device activity, unaffected by seeks, speed, or audio delay.
     last_watchdog_samples: u64,
     last_watchdog_tick: Instant,
+    network_options: NetworkOptions,
+    network_status: Arc<Mutex<NetworkStatus>>,
+    network_control: Option<Arc<IoControl>>,
+    opening: Option<PendingOpen>,
+    retry: Option<RetryOpen>,
+    reconnect_attempts: u32,
+    network_stable_since: Option<Instant>,
+    opened_path: Option<PathBuf>,
 }
 
 impl Player {
@@ -180,6 +208,14 @@ impl Player {
             audio_clock_driven: false,
             last_watchdog_samples: 0,
             last_watchdog_tick: Instant::now(),
+            network_options: NetworkOptions::default(),
+            network_status: Arc::new(Mutex::new(NetworkStatus::Idle)),
+            network_control: None,
+            opening: None,
+            retry: None,
+            reconnect_attempts: 0,
+            network_stable_since: None,
+            opened_path: None,
         }
     }
 
@@ -189,6 +225,36 @@ impl Player {
 
     pub fn info(&self) -> Option<MediaInfo> {
         self.info.lock().unwrap().clone()
+    }
+
+    pub fn set_network_options(&mut self, options: NetworkOptions) {
+        self.network_options = options.normalized();
+        if let Some(control) = self.network_control.as_ref() {
+            control.configure(self.network_options);
+        }
+        self.send(Command::SetNetworkOptions(self.network_options));
+        if !self.network_options.auto_reconnect && self.retry.is_some() {
+            let message = match self.network_status() {
+                NetworkStatus::Reconnecting { error, .. } => error,
+                _ => "Reconnection disabled".into(),
+            };
+            self.retry = None;
+            self.sync.set_playing(false);
+            *self.network_status.lock().unwrap() = NetworkStatus::Failed(message);
+        }
+    }
+
+    pub fn network_options(&self) -> NetworkOptions {
+        self.network_options
+    }
+    pub fn network_status(&self) -> NetworkStatus {
+        self.network_status.lock().unwrap().clone()
+    }
+    pub fn is_opening(&self) -> bool {
+        self.opening.is_some() || self.retry.is_some()
+    }
+    pub fn take_opened_path(&mut self) -> Option<PathBuf> {
+        self.opened_path.take()
     }
 
     pub fn has_audio_device(&self) -> bool {
@@ -251,6 +317,8 @@ impl Player {
 
     /// Open a file and start playing it.
     pub fn open(&mut self, path: PathBuf) -> Result<()> {
+        self.reconnect_attempts = 0;
+        self.opened_path = None;
         self.open_from(
             path,
             PlaybackStart {
@@ -264,6 +332,10 @@ impl Player {
     }
 
     fn open_from(&mut self, path: PathBuf, start: PlaybackStart) -> Result<()> {
+        if is_network_source(&path.to_string_lossy()) {
+            self.start_remote_open(path, start, true);
+            return Ok(());
+        }
         // Prepare every fallible part while the previous stream is still alive.
         let audio_output = self.audio.as_ref().map(|a| (a.sample_rate, a.channels));
         let (mut media, mut media_info) = Media::open(
@@ -271,7 +343,19 @@ impl Player {
             audio_output,
             self.hardware_decoding,
         )?;
-        media.set_speed(self.speed_setting)?;
+        Self::prepare_media(&mut media, &mut media_info, &start, self.speed_setting)?;
+        self.stop_thread();
+        *self.network_status.lock().unwrap() = NetworkStatus::Idle;
+        self.install_media(path, start, media, media_info)
+    }
+
+    fn prepare_media(
+        media: &mut Media,
+        media_info: &mut MediaInfo,
+        start: &PlaybackStart,
+        speed: f32,
+    ) -> Result<()> {
+        media.set_speed(speed)?;
         if start.audio_track != 0 {
             media_info.audio_codec = media
                 .set_audio_track(start.audio_track)?
@@ -280,17 +364,200 @@ impl Player {
         }
         media.set_subtitle_track(start.subtitle_track)?;
         media.set_audio_suppressed(!start.playing);
+        Ok(())
+    }
 
+    fn start_remote_open(&mut self, path: PathBuf, start: PlaybackStart, initial: bool) {
         self.stop_thread();
+        self.opened_path = None;
+        self.last_frame = None;
+        self.pending_subs.clear();
+        self.subs = None;
+        self.path = Some(path.clone());
+        *self.info.lock().unwrap() = None;
+        self.ended.store(false, Ordering::Release);
+        self.sync.set_ended(false);
+        self.sync.set_playing(start.playing);
+        self.sync.set_duration(Duration::ZERO);
+        self.sync.hold_at(start.position);
+        self.sync.set_frame_pts(None);
+        if let Some(audio) = self.audio.as_ref() {
+            audio.buffer.set_paused(true);
+            audio.buffer.clear();
+        }
+        let control = IoControl::new(self.network_options.timeout_seconds);
+        self.network_control = Some(control.clone());
+        let options = self.network_options;
+        let audio_output = self
+            .audio
+            .as_ref()
+            .map(|audio| (audio.sample_rate, audio.channels));
+        let hardware = self.hardware_decoding;
+        let speed = self.speed_setting;
+        let worker_path = path.to_string_lossy().into_owned();
+        let worker_start = start.clone();
+        let waker = self.waker.clone();
+        let (tx, result) = mpsc::channel();
+        if self.reconnect_attempts == 0 {
+            *self.network_status.lock().unwrap() = NetworkStatus::Connecting;
+        }
+        std::thread::spawn(move || {
+            let opened = Media::open_network(
+                &worker_path,
+                audio_output,
+                hardware,
+                control.clone(),
+                options,
+            )
+            .and_then(|(mut media, mut info)| {
+                Self::prepare_media(&mut media, &mut info, &worker_start, speed)?;
+                if control.cancelled() {
+                    anyhow::bail!("Open cancelled");
+                }
+                media.start_network_reader();
+                Ok((media, info))
+            });
+            if !control.cancelled() {
+                let _ = tx.send(opened);
+                if let Some(waker) = waker {
+                    let _ = waker.send_event(());
+                }
+            }
+        });
+        self.opening = Some(PendingOpen {
+            result,
+            path,
+            start: Mutex::new(start),
+            initial,
+        });
+        self.network_stable_since = None;
+    }
+
+    fn schedule_reconnect(
+        &mut self,
+        error: String,
+        path: PathBuf,
+        start: PlaybackStart,
+        initial: bool,
+    ) {
+        self.stop_thread();
+        self.sync.set_ended(false);
+        self.ended.store(false, Ordering::Release);
+        self.sync.hold_at(start.position);
+        if let Some(audio) = self.audio.as_ref() {
+            audio.buffer.set_paused(true);
+            audio.buffer.clear();
+        }
+        if !self.network_options.auto_reconnect || self.reconnect_attempts >= MAX_RECONNECT_ATTEMPTS
+        {
+            self.sync.set_playing(false);
+            *self.network_status.lock().unwrap() = NetworkStatus::Failed(error);
+            return;
+        }
+        self.reconnect_attempts += 1;
+        let delay = reconnect_delay(self.reconnect_attempts);
+        *self.network_status.lock().unwrap() = NetworkStatus::Reconnecting {
+            attempt: self.reconnect_attempts,
+            max_attempts: MAX_RECONNECT_ATTEMPTS,
+            delay_seconds: delay.as_secs() as u32,
+            error,
+        };
+        self.retry = Some(RetryOpen {
+            at: Instant::now() + delay,
+            path,
+            start: Mutex::new(start),
+            initial,
+        });
+    }
+
+    fn poll_network(&mut self, now: Instant) {
+        if let Some(opening) = self.opening.take() {
+            let start = opening.start.lock().unwrap().clone();
+            match opening.result.try_recv() {
+                Ok(Ok((media, info))) => {
+                    media.configure_network(self.network_options);
+                    *self.network_status.lock().unwrap() = NetworkStatus::Buffering {
+                        buffered_seconds: 0.0,
+                        target_seconds: self.network_options.buffer_seconds,
+                    };
+                    let path = opening.path.clone();
+                    match self.install_media(opening.path, start.clone(), media, info) {
+                        Ok(()) => {
+                            self.send(Command::SetSpeed(self.speed_setting));
+                            self.network_stable_since = Some(now);
+                            if opening.initial {
+                                self.opened_path = Some(path);
+                            }
+                        }
+                        Err(error) => {
+                            self.schedule_reconnect(error.to_string(), path, start, opening.initial)
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    self.schedule_reconnect(error.to_string(), opening.path, start, opening.initial)
+                }
+                Err(TryRecvError::Empty) => self.opening = Some(opening),
+                Err(TryRecvError::Disconnected) => self.schedule_reconnect(
+                    "Network open worker stopped".into(),
+                    opening.path,
+                    start,
+                    opening.initial,
+                ),
+            }
+        }
+        if self.retry.as_ref().is_some_and(|retry| now >= retry.at) {
+            let retry = self.retry.take().unwrap();
+            self.start_remote_open(retry.path, retry.start.into_inner().unwrap(), retry.initial);
+        }
+        if !self.is_opening() && self.network_control.is_some() {
+            match self.network_status() {
+                NetworkStatus::Failed(error) => {
+                    if let Some(info) = self.info() {
+                        let start = PlaybackStart {
+                            position: if info.duration.is_zero() {
+                                Duration::ZERO
+                            } else {
+                                self.sync.position()
+                            },
+                            playing: self.sync.is_playing(),
+                            audio_track: info.audio_track,
+                            subtitle_track: self.subtitle_track,
+                            ab_loop: self.ab_loop,
+                        };
+                        self.schedule_reconnect(error, PathBuf::from(info.path), start, false);
+                    }
+                }
+                NetworkStatus::Playing { .. }
+                    if self.network_stable_since.is_some_and(|since| {
+                        now.duration_since(since) >= Duration::from_secs(10)
+                    }) =>
+                {
+                    self.reconnect_attempts = 0;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn install_media(
+        &mut self,
+        path: PathBuf,
+        start: PlaybackStart,
+        mut media: Media,
+        media_info: MediaInfo,
+    ) -> Result<()> {
         if let Some(audio) = self.audio.as_ref() {
             audio.buffer.set_paused(true);
             audio.buffer.with_clock_update(|| audio.buffer.clear());
         }
+        media.set_audio_suppressed(!start.playing);
         self.sync.set_audio_clock_driven(false);
         self.last_frame = None;
         self.ended.store(false, Ordering::Relaxed);
         self.sync.set_ended(false);
         self.sync.reset_clock(start.position);
+        self.sync.release_hold();
         self.subtitle_source_generation = self.subtitle_source_generation.wrapping_add(1);
         self.subtitle_timeline.fetch_add(1, Ordering::AcqRel);
         self.sync.set_frame_pts(None);
@@ -299,6 +566,7 @@ impl Player {
         self.sync.set_duration(media_info.duration);
         // The decode thread reads the same info the UI does: the frame rate for
         // stepping and the audio-track list for the track menu.
+        let initial_audio_track = media_info.audio_track;
         let info_copy = media_info.clone();
         *self.info.lock().unwrap() = Some(info_copy);
 
@@ -339,6 +607,8 @@ impl Player {
         let ended = self.ended.clone();
         let subtitle_source_generation = self.subtitle_source_generation;
         let subtitle_timeline = self.subtitle_timeline.clone();
+        let network_status = self.network_status.clone();
+        let network_options = self.network_options;
 
         // Queue restoration before the worker starts, so a device change never
         // plays the beginning of the file or briefly resumes a paused session.
@@ -347,12 +617,13 @@ impl Player {
         if !start.position.is_zero() || !start.playing {
             self.send(Command::Seek(start.position));
         }
-        if start.subtitle_track.is_some() {
-            self.send(Command::SetSubtitleTrack(
-                start.subtitle_track,
-                subtitle_source_generation,
-            ));
+        if initial_audio_track != start.audio_track {
+            self.send(Command::SetAudioTrack(start.audio_track));
         }
+        self.send(Command::SetSubtitleTrack(
+            start.subtitle_track,
+            subtitle_source_generation,
+        ));
         self.start_bitmap_reader();
         if start.ab_loop.is_some() {
             self.send(Command::SetAbLoop(start.ab_loop));
@@ -379,6 +650,8 @@ impl Player {
                 ended,
                 subtitle_source_generation,
                 subtitle_timeline,
+                network_status,
+                network_options,
             );
         }));
 
@@ -393,10 +666,87 @@ impl Player {
     }
 
     pub fn send(&self, cmd: Command) {
+        // With no decoder receiver yet, retain edits in the restore state.
+        // Seeking here must not interrupt the open that will apply the seek.
+        let pending = self
+            .opening
+            .as_ref()
+            .map(|opening| &opening.start)
+            .or_else(|| self.retry.as_ref().map(|retry| &retry.start));
+        if let Some(pending) = pending {
+            let mut start = pending.lock().unwrap();
+            match &cmd {
+                Command::Seek(target) => {
+                    start.position = clamp(*target, self.sync.duration());
+                    self.sync.hold_at(start.position);
+                    self.subtitle_timeline.fetch_add(1, Ordering::AcqRel);
+                    return;
+                }
+                Command::SeekRelative(delta) if delta.is_finite() => {
+                    let offset = Duration::try_from_secs_f64(delta.abs()).unwrap_or(Duration::MAX);
+                    start.position = if *delta >= 0.0 {
+                        start.position.saturating_add(offset)
+                    } else {
+                        start.position.saturating_sub(offset)
+                    };
+                    start.position = clamp(start.position, self.sync.duration());
+                    self.sync.hold_at(start.position);
+                    self.subtitle_timeline.fetch_add(1, Ordering::AcqRel);
+                    return;
+                }
+                Command::SetAudioTrack(ordinal) => {
+                    start.audio_track = *ordinal;
+                    return;
+                }
+                Command::SetSubtitleTrack(ordinal, _) => {
+                    start.subtitle_track = *ordinal;
+                    return;
+                }
+                Command::SetAbLoop(range) => {
+                    start.ab_loop = *range;
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if matches!(
+            cmd,
+            Command::Shutdown
+                | Command::Stop
+                | Command::Seek(_)
+                | Command::SeekRelative(_)
+                | Command::SetAudioTrack(_)
+                | Command::SetSubtitleTrack(_, _)
+        ) {
+            if let Some(control) = self.network_control.as_ref() {
+                control.interrupt();
+            }
+        }
         let _ = self.commands.send(cmd);
     }
 
     pub fn toggle_play(&mut self) {
+        if self.is_opening() {
+            let playing = !self.sync.is_playing();
+            self.sync.set_playing(playing);
+            if let Some(opening) = self.opening.as_mut() {
+                opening.start.get_mut().unwrap().playing = playing;
+            }
+            if let Some(retry) = self.retry.as_mut() {
+                retry.start.get_mut().unwrap().playing = playing;
+            }
+            return;
+        }
+        if self.thread.is_none()
+            && self
+                .path
+                .as_ref()
+                .is_some_and(|path| is_network_source(&path.to_string_lossy()))
+        {
+            let path = self.path.clone().unwrap();
+            let _ = self.open(path);
+            return;
+        }
         if self.sync.is_playing() {
             self.send(Command::Pause);
         } else {
@@ -409,11 +759,36 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
+        if self.network_control.is_some() || self.is_opening() {
+            self.stop_thread();
+            self.sync.set_playing(false);
+            self.sync.set_ended(false);
+            self.ended.store(false, Ordering::Release);
+            self.sync.reset_clock(Duration::ZERO);
+            self.sync.release_hold();
+            self.opened_path = None;
+            if let Some(audio) = self.audio.as_ref() {
+                audio.buffer.set_paused(true);
+                audio.buffer.clear();
+            }
+            *self.network_status.lock().unwrap() = NetworkStatus::Idle;
+            return;
+        }
         self.send(Command::Stop);
     }
 
     /// Pause when playing; does nothing when already stopped.
     pub fn pause(&mut self) {
+        if self.is_opening() {
+            self.sync.set_playing(false);
+            if let Some(opening) = self.opening.as_mut() {
+                opening.start.get_mut().unwrap().playing = false;
+            }
+            if let Some(retry) = self.retry.as_mut() {
+                retry.start.get_mut().unwrap().playing = false;
+            }
+            return;
+        }
         if self.sync.is_playing() {
             self.send(Command::Pause);
         }
@@ -606,6 +981,7 @@ impl Player {
     /// advances the clock when there is no audio track.
     pub fn poll(&mut self) {
         let now = Instant::now();
+        self.poll_network(now);
         let dt = now.duration_since(self.last_tick);
         self.last_tick = now;
 
@@ -673,6 +1049,12 @@ impl Player {
     }
 
     fn stop_thread(&mut self) {
+        if let Some(control) = self.network_control.take() {
+            control.cancel();
+        }
+        self.opening = None;
+        self.retry = None;
+        self.network_stable_since = None;
         self.stop_bitmap_reader();
         let _ = self.commands.send(Command::Shutdown);
         if let Some(handle) = self.thread.take() {
@@ -771,6 +1153,8 @@ fn decode_loop(
     ended: Arc<AtomicBool>,
     mut subtitle_source_generation: u64,
     subtitle_timeline: Arc<AtomicU64>,
+    network_status: Arc<Mutex<NetworkStatus>>,
+    mut network_options: NetworkOptions,
 ) {
     let mut pending_video: Option<crate::player::decoder::DecodedVideo> = None;
     // Set by the UI so every queued picture wakes the event loop for a repaint.
@@ -807,6 +1191,7 @@ fn decode_loop(
     // Presentation cap and the wall-clock time of the last emitted picture.
     let mut fps_cap: Option<Duration> = None;
     let mut last_shown_at: Option<Instant> = None;
+    let mut buffering = media.network_buffer().is_some();
 
     let spawn_backfill = |subs: &Sender<SubtitleEvent>,
                           info: &SharedInfo,
@@ -1142,10 +1527,51 @@ fn decode_loop(
                     }
                 }
                 Ok(Command::SetChannelMode(mode)) => media.set_channel_mode(mode),
+                Ok(Command::SetNetworkOptions(options)) => {
+                    network_options = options;
+                    media.configure_network(options);
+                }
                 Ok(Command::SetWaker(proxy)) => waker = Some(proxy),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             }
+        }
+
+        // A protocol error is a recoverable network failure, never a playlist
+        // end. The UI owns the bounded retry timer and restores this clock.
+        if let Some(error) = media.network_error() {
+            sync.hold_at(sync.position());
+            sync.set_ended(false);
+            ended.store(false, Ordering::Release);
+            if let Some(audio) = audio.as_ref() {
+                audio.set_paused(true);
+            }
+            *network_status.lock().unwrap() = NetworkStatus::Failed(error);
+            return;
+        }
+        if let Some((buffered_seconds, primed)) = media.network_buffer() {
+            if buffering && !primed {
+                sync.hold_at(sync.position());
+                if let Some(audio) = audio.as_ref() {
+                    audio.set_paused(true);
+                }
+                *network_status.lock().unwrap() = NetworkStatus::Buffering {
+                    buffered_seconds,
+                    target_seconds: network_options.buffer_seconds,
+                };
+                std::thread::sleep(Duration::from_millis(4));
+                continue;
+            }
+            if buffering {
+                buffering = false;
+                if resync.is_none() {
+                    sync.release_hold();
+                }
+                if let Some(audio) = audio.as_ref() {
+                    audio.set_paused(!playing || resync.is_some());
+                }
+            }
+            *network_status.lock().unwrap() = NetworkStatus::Playing { buffered_seconds };
         }
 
         // Subtitle packets become cues as they arrive; the UI keeps them and
@@ -1408,6 +1834,13 @@ fn decode_loop(
         }
 
         // End of file is detected at the top of the loop, on the next pass.
+        if media.network_starved()
+            && pending_video.is_none()
+            && audio.as_ref().is_none_or(|audio| audio.buffered() == 0)
+        {
+            buffering = true;
+            sync.hold_at(sync.position());
+        }
         // A seek whose target never arrives (into the last GOP, a broken
         // timestamp) must not leave the sound card paused forever.
         if let Some((_, started_at)) = resync {
@@ -1681,7 +2114,136 @@ mod tests {
             audio_clock_driven,
             last_watchdog_samples: 0,
             last_watchdog_tick: now,
+            network_options: NetworkOptions::default(),
+            network_status: Arc::new(Mutex::new(NetworkStatus::Idle)),
+            network_control: None,
+            opening: None,
+            retry: None,
+            reconnect_attempts: 0,
+            network_stable_since: None,
+            opened_path: None,
         }
+    }
+
+    #[test]
+    fn remote_open_is_async_and_stop_rejects_late_results() -> Result<()> {
+        use crate::player::network::tests::{wait_until, TestServer};
+        let server = TestServer::new(None);
+        let mut player = test_player(false, Instant::now());
+        let started = Instant::now();
+        player.open(PathBuf::from(&server.url))?;
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(player.is_opening());
+        wait_until(|| server.connected.load(Ordering::Acquire));
+        let control = player.network_control.as_ref().unwrap().clone();
+        player.seek(Duration::from_secs(3));
+        player.seek_relative(-1.0);
+        player.pause();
+        assert_eq!(player.sync.position(), Duration::from_secs(2));
+        assert!(
+            !control.interrupted(),
+            "a seek must not cancel a pending open"
+        );
+        assert!(
+            !player
+                .opening
+                .as_ref()
+                .unwrap()
+                .start
+                .lock()
+                .unwrap()
+                .playing
+        );
+        player.stop();
+        assert!(control.cancelled());
+        for _ in 0..20 {
+            player.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!player.is_opening());
+        assert!(player.info().is_none());
+        assert!(player.take_opened_path().is_none());
+        assert!(!player.sync.ended());
+        assert_eq!(player.network_status(), NetworkStatus::Idle);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_retry_is_bounded_and_preserves_session_edits() {
+        let mut player = test_player(false, Instant::now());
+        let path = PathBuf::from("http://127.0.0.1:1/video.y4m");
+        let mut start = PlaybackStart {
+            position: Duration::from_secs(2),
+            playing: false,
+            audio_track: 1,
+            subtitle_track: Some(2),
+            ab_loop: None,
+        };
+        player.path = Some(path.clone());
+        for attempt in 1..=MAX_RECONNECT_ATTEMPTS {
+            player.schedule_reconnect("disconnected".into(), path.clone(), start, false);
+            assert_eq!(player.reconnect_attempts, attempt);
+            assert!(!player.sync.ended());
+            assert!(!player.ended.load(Ordering::Acquire));
+            player.seek_relative(1.0);
+            player.set_audio_track(3);
+            player.set_subtitle_track(None);
+            player.set_ab_loop(Some((Duration::from_secs(1), Duration::from_secs(4))));
+            start = player.retry.as_ref().unwrap().start.lock().unwrap().clone();
+            assert!(!start.playing);
+            assert_eq!(start.audio_track, 3);
+            assert_eq!(start.subtitle_track, None);
+            assert!(start.ab_loop.is_some());
+        }
+        assert_eq!(start.position, Duration::from_secs(8));
+        player.schedule_reconnect("still disconnected".into(), path, start, false);
+        assert!(player.retry.is_none());
+        assert!(!player.is_opening());
+        assert!(matches!(player.network_status(), NetworkStatus::Failed(_)));
+        assert!(!player.sync.ended());
+        assert!(!player.sync.is_playing());
+    }
+
+    #[test]
+    fn localhost_remote_restore_preserves_pause_seek_and_initial_open_event() -> Result<()> {
+        use crate::player::network::tests::{test_video, wait_until, TestServer};
+        let server = TestServer::new(Some(test_video(200, 25)));
+        let mut player = test_player(false, Instant::now());
+        player.set_hardware_decoding(false);
+        let path = PathBuf::from(&server.url);
+        player.open(path.clone())?;
+        player.seek(Duration::from_secs(2));
+        player.pause();
+        wait_until(|| {
+            player.poll();
+            !player.is_opening()
+        });
+        assert!(player.info().is_some(), "{:?}", player.network_status());
+        assert!(!player.sync.is_playing());
+        assert_eq!(player.sync.position(), Duration::from_secs(2));
+        assert_eq!(player.take_opened_path(), Some(path.clone()));
+        assert!(player.take_opened_path().is_none());
+        let start = PlaybackStart {
+            position: Duration::from_secs(3),
+            playing: false,
+            audio_track: 0,
+            subtitle_track: None,
+            ab_loop: None,
+        };
+        player.start_remote_open(path, start, false);
+        wait_until(|| {
+            player.poll();
+            !player.is_opening()
+        });
+        assert!(player.info().is_some(), "{:?}", player.network_status());
+        assert_eq!(player.sync.position(), Duration::from_secs(3));
+        assert!(!player.sync.is_playing());
+        assert!(
+            player.take_opened_path().is_none(),
+            "reconnection is not a new user open"
+        );
+        assert!(!player.sync.ended());
+        Ok(())
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod decoder;
 pub mod engine;
 pub mod hdr;
 pub mod hw;
+pub mod network;
 pub mod preview;
 pub mod ring;
 pub mod sync;
