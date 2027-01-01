@@ -5,6 +5,7 @@ use egui::{Align, Color32, Layout, Response, RichText, Sense, Ui, Vec2};
 use crate::player::audio::WAVE_BINS;
 use crate::player::preview::FramePreview;
 use crate::utils::format::format_time;
+use crate::utils::shortcuts::{Action, Bindings};
 use crate::utils::theme;
 use std::path::PathBuf;
 
@@ -67,6 +68,7 @@ pub fn play_button(
     size: f32,
     accent: Color32,
     theme: crate::utils::theme::Theme,
+    bindings: &Bindings,
 ) -> Response {
     let button_size = Vec2::splat(size * 2.6);
     let (rect, response) = ui.allocate_exact_size(button_size, Sense::click());
@@ -101,11 +103,7 @@ pub fn play_button(
         theme::on_accent(),
     );
 
-    response.on_hover_text(if playing {
-        crate::tr!("Pause (Space)")
-    } else {
-        crate::tr!("Play (Space)")
-    })
+    response.on_hover_text(bindings.hint(Action::PlayPause, if playing { "Pause" } else { "Play" }))
 }
 
 /// What the control bar asks the player to do.
@@ -122,6 +120,7 @@ pub enum ControlAction {
 
 /// Playback values the bar renders.
 pub struct ControlState<'a> {
+    pub bindings: &'a Bindings,
     pub position: std::time::Duration,
     pub duration: std::time::Duration,
     pub playing: bool,
@@ -465,21 +464,21 @@ impl ControlBar {
 
         // ---- transport ----
         ui.horizontal(|ui| {
-            if icon_button(ui, icons::BACK10, 14.0, &crate::tr!("Back 10s (←)")).clicked() {
+            if icon_button(ui, icons::BACK10, 14.0, &crate::tr!("Back 10s")).clicked() {
                 actions.push(ControlAction::SeekRelative(-10.0));
             }
             if icon_button(ui, icons::BACK5, 15.0, &crate::tr!("Back 5s")).clicked() {
                 actions.push(ControlAction::SeekRelative(-5.0));
             }
 
-            if play_button(ui, state.playing, 13.0, accent, state.theme).clicked() {
+            if play_button(ui, state.playing, 13.0, accent, state.theme, state.bindings).clicked() {
                 actions.push(ControlAction::Toggle);
             }
 
             if icon_button(ui, icons::FWD5, 15.0, &crate::tr!("Forward 5s")).clicked() {
                 actions.push(ControlAction::SeekRelative(5.0));
             }
-            if icon_button(ui, icons::FWD10, 14.0, &crate::tr!("Forward 10s (→)")).clicked() {
+            if icon_button(ui, icons::FWD10, 14.0, &crate::tr!("Forward 10s")).clicked() {
                 actions.push(ControlAction::SeekRelative(10.0));
             }
 
@@ -490,7 +489,14 @@ impl ControlBar {
             } else {
                 icons::VOLUME
             };
-            if icon_button(ui, vol_glyph, 13.0, &crate::tr!("Mute (M)")).clicked() {
+            if icon_button(
+                ui,
+                vol_glyph,
+                13.0,
+                &state.bindings.hint(Action::Mute, "Mute"),
+            )
+            .clicked()
+            {
                 actions.push(ControlAction::ToggleMute);
             }
             let mut volume = state.volume;
@@ -515,8 +521,13 @@ impl ControlBar {
             );
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, icons::FULLSCREEN, 13.0, &crate::tr!("Fullscreen (F11)"))
-                    .clicked()
+                if icon_button(
+                    ui,
+                    icons::FULLSCREEN,
+                    13.0,
+                    &state.bindings.hint(Action::Fullscreen, "Fullscreen"),
+                )
+                .clicked()
                 {
                     actions.push(ControlAction::Fullscreen);
                 }
@@ -535,11 +546,11 @@ impl ControlBar {
                             .frame(false)
                             .min_size(Vec2::splat(20.0)),
                     )
-                    .on_hover_text(if state.looping {
-                        crate::tr!("Looping (L)")
-                    } else {
-                        crate::tr!("Loop (L)")
-                    })
+                    .on_hover_text(
+                        state
+                            .bindings
+                            .hint(Action::Loop, if state.looping { "Looping" } else { "Loop" }),
+                    )
                     .clicked()
                 {
                     actions.push(ControlAction::ToggleLoop);

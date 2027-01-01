@@ -352,7 +352,7 @@ fn extract_audio(
     tx: &mpsc::SyncSender<Event>,
 ) -> Result<()> {
     check_cancel(cancel)?;
-    ffmpeg::init()?;
+    crate::player::init_ffmpeg()?;
     let io_cancel = cancel.clone();
     let opened =
         ffmpeg::format::input_with_interrupt(input_path, move || io_cancel.load(Ordering::Relaxed));
@@ -875,7 +875,7 @@ mod tests {
     }
     /// Stream-copy one second, so the large local movie is never fully decoded.
     fn remux_audio_excerpt(source: &Path, destination: &Path, offset_seconds: f64) -> Result<()> {
-        ffmpeg::init()?;
+        crate::player::init_ffmpeg()?;
         let mut input = ffmpeg::format::input(source)?;
         let stream = input
             .streams()

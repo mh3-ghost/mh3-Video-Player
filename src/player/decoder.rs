@@ -271,7 +271,7 @@ impl Media {
         audio_output: Option<(u32, u16)>,
         hardware: bool,
     ) -> Result<(Self, MediaInfo)> {
-        ffmpeg_next::init().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
+        super::init_ffmpeg().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
 
         let input = ffmpeg_next::format::input(&Path::new(path))
             .map_err(|e| anyhow!("failed to open {path}: {e}"))?;
@@ -285,7 +285,7 @@ impl Media {
         control: Arc<IoControl>,
         options: NetworkOptions,
     ) -> Result<(Self, MediaInfo)> {
-        ffmpeg_next::init().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
+        super::init_ffmpeg().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
         let input = network::open_input(path, &control)?;
         let (mut media, info) = Self::from_input(path, input, audio_output, hardware)?;
         media.reader_setup = Some((control, options));
@@ -2265,7 +2265,7 @@ mod tests {
         const RATE: i64 = 48_000;
         const AUDIO_FRAMES: i64 = RATE / FPS;
 
-        ffmpeg_next::init()?;
+        crate::player::init_ffmpeg()?;
         let file = TestFile::new("nut");
         let mut output = format::output(&file.0)?;
         let video_codec = encoder::find(codec::Id::RAWVIDEO).expect("raw video encoder");

@@ -239,6 +239,7 @@ Measured results and the test setup are in [the 4K benchmark report](docs/4k-ben
 |---|---|
 | `Space` | Play / pause |
 | `←` / `→` | Seek 5 s |
+| `Shift+←` / `Shift+→` | Seek four times the configured step |
 | `↑` / `↓` | Volume |
 | `M` | Mute |
 | `F` / `F11` | Fullscreen |
@@ -311,8 +312,8 @@ src/
 - Text subtitle tracks stored inside the file (`srt`, `ass`, `ssa`, `webvtt` in
   MKV) are read straight from the demuxer and listed in the Subtitles menu under
   *Internal tracks*; the first supported track is picked when the file has no
-  matching `.srt` next to it. Bitmap tracks (PGS, DVD) are listed as unsupported,
-  since drawing them would need image decoding.
+  matching `.srt` next to it. PGS, VobSub/DVD and DVB bitmap tracks are decoded
+  into pictures by a separate worker and displayed over the video.
 - Subtitle position can be moved up or down (Ctrl+↑/↓ or the Subtitles menu),
   timing can be shifted (G/H), and text size can be changed (Z/X); these are
   remembered between runs.

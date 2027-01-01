@@ -9,7 +9,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
-use ffmpeg_next as ffmpeg;
 use ffmpeg_next::codec::{self, encoder};
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::util::format::Sample;
@@ -28,7 +27,7 @@ pub fn export_mp4(input: &str, output: &Path, start: Duration, end: Duration) ->
     if end <= start {
         return Err(anyhow!("the A-B range is empty"));
     }
-    ffmpeg::init().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
+    super::init_ffmpeg().map_err(|e| anyhow!("ffmpeg init failed: {e}"))?;
     let (mut media, info) = Media::open(input, Some((AUDIO_RATE, AUDIO_CHANNELS)), false)?;
 
     // 4:2:0 H.264 needs even dimensions on both axes.
@@ -369,7 +368,7 @@ mod tests {
         if !Path::new(input).exists() {
             return;
         }
-        ffmpeg::init().unwrap();
+        crate::player::init_ffmpeg().unwrap();
         let source_has_audio = format::input(input)
             .unwrap()
             .streams()
@@ -389,7 +388,7 @@ mod tests {
             .best(MediaType::Video)
             .expect("no video stream");
         let params = video.parameters();
-        assert_eq!(params.medium(), ffmpeg::media::Type::Video);
+        assert_eq!(params.medium(), MediaType::Video);
         assert!(
             matches!(params.id(), codec::Id::H264 | codec::Id::MPEG4),
             "unexpected video codec {:?}",
@@ -415,7 +414,7 @@ mod tests {
         export_mp4(input, &out, Duration::from_secs(0), Duration::from_secs(2))
             .expect("export failed");
 
-        ffmpeg::init().unwrap();
+        crate::player::init_ffmpeg().unwrap();
         let ctx = format::input(&out).expect("the MP4 must be readable");
         let audio = ctx
             .streams()

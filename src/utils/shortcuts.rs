@@ -279,6 +279,26 @@ impl Bindings {
             .iter()
             .find_map(|(action, keys)| keys.contains(chord).then_some(*action))
     }
+    /// Explicit bindings win; adding Shift to an ordinary seek key accelerates it.
+    pub fn event_action(&self, chord: &Chord) -> Option<Action> {
+        self.action(chord).or_else(|| {
+            if !chord.shift {
+                return None;
+            }
+            let mut plain = chord.clone();
+            plain.shift = false;
+            self.action(&plain)
+                .filter(|action| matches!(action, Action::SeekForward | Action::SeekBackward))
+        })
+    }
+    pub fn hint(&self, action: Action, label: &str) -> String {
+        let keys = self.label(action);
+        if keys.is_empty() {
+            crate::tr!(label)
+        } else {
+            format!("{}   {}", crate::tr!(label), keys)
+        }
+    }
     pub fn label(&self, action: Action) -> String {
         self.entries
             .get(&action)
@@ -484,6 +504,59 @@ mod tests {
         let loaded = Bindings::parse(&bindings.serialize());
         assert_eq!(loaded.label(Action::PlayPause), "M");
         assert_eq!(loaded.label(Action::Mute), "Space");
+    }
+    #[test]
+    fn shifted_seek_uses_current_bindings_and_respects_explicit_overrides() {
+        let mut bindings = Bindings::default();
+        let shifted_right = Chord::decode("ArrowRight:2").unwrap();
+        assert_eq!(
+            bindings.event_action(&shifted_right),
+            Some(Action::SeekForward)
+        );
+        assert_eq!(
+            bindings.event_action(&Chord::decode("ArrowLeft:2").unwrap()),
+            Some(Action::SeekBackward)
+        );
+        assert_eq!(
+            bindings.event_action(&Chord::decode("KeyM:2").unwrap()),
+            None
+        );
+        bindings
+            .assign(Action::Mini, shifted_right.clone())
+            .unwrap();
+        assert_eq!(bindings.event_action(&shifted_right), Some(Action::Mini));
+        bindings
+            .assign(Action::SeekForward, Chord::decode("KeyJ:0").unwrap())
+            .unwrap();
+        bindings.clear(Action::Mini);
+        assert_eq!(bindings.event_action(&shifted_right), None);
+        assert_eq!(
+            bindings.event_action(&Chord::decode("KeyJ:2").unwrap()),
+            Some(Action::SeekForward)
+        );
+        let restored = Bindings::parse(&bindings.serialize());
+        assert_eq!(
+            restored.event_action(&Chord::decode("KeyJ:2").unwrap()),
+            Some(Action::SeekForward)
+        );
+    }
+    #[test]
+    fn hints_follow_reassigned_and_disabled_keys() {
+        let mut bindings = Bindings::default();
+        assert!(bindings
+            .hint(Action::PlayPause, "Play / pause")
+            .ends_with("Space"));
+        bindings
+            .assign(Action::PlayPause, Chord::decode("KeyP:3").unwrap())
+            .unwrap();
+        assert!(bindings
+            .hint(Action::PlayPause, "Play / pause")
+            .ends_with("Ctrl+Shift+P"));
+        bindings.clear(Action::PlayPause);
+        assert_eq!(
+            bindings.hint(Action::PlayPause, "Play / pause"),
+            crate::tr!("Play / pause")
+        );
     }
     #[test]
     fn changed_and_disabled_bindings_survive_restart() {

@@ -400,6 +400,7 @@ mod tests {
             gif.finish().unwrap();
         }
 
+        crate::player::init_ffmpeg().unwrap();
         let mut ictx = ffmpeg_next::format::input(&path).unwrap();
         let stream = ictx
             .streams()

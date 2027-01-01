@@ -265,12 +265,26 @@ enum PrimarySubtitleSource {
 }
 
 fn shortcut_label(bindings: &Bindings, label: &str, action: Action) -> String {
-    let keys = bindings.label(action);
-    if keys.is_empty() {
-        tr!(label)
-    } else {
-        format!("{}   {}", tr!(label), keys)
+    bindings.hint(action, label)
+}
+
+fn text_input_focused(ctx: &egui::Context) -> bool {
+    // egui also gives buttons keyboard focus. Only text editors should reserve
+    // every key: keeping button focus must not disable player shortcuts.
+    ctx.memory(|memory| memory.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+}
+
+fn player_shortcut(
+    ctx: &egui::Context,
+    bindings: &Bindings,
+    code: KeyCode,
+    modifiers: egui::Modifiers,
+) -> Option<Action> {
+    if text_input_focused(ctx) {
+        return None;
     }
+    Chord::from_key(code, modifiers).and_then(|chord| bindings.event_action(&chord))
 }
 
 /// The top-level application.
@@ -727,9 +741,29 @@ impl App {
     ) {
         match event {
             Event::WindowEvent { event, .. } => {
-                let mut repaint_now = false;
-                if let (Some(window), Some(state)) = (&self.window, &mut self.egui_state) {
-                    repaint_now = state.on_window_event(window.as_ref(), &event).repaint;
+                // A player shortcut must not also activate the focused button
+                // through egui (Space could otherwise perform two actions).
+                let player_key = match &event {
+                    WindowEvent::KeyboardInput { event, .. } => {
+                        self.shortcut_editor.capture.is_some()
+                            || match event.physical_key {
+                                PhysicalKey::Code(code) => player_shortcut(
+                                    &self.egui_ctx,
+                                    &self.bindings,
+                                    code,
+                                    self.keyboard_modifiers,
+                                )
+                                .is_some(),
+                                _ => false,
+                            }
+                    }
+                    _ => false,
+                };
+                let mut repaint_now = player_key;
+                if !player_key {
+                    if let (Some(window), Some(state)) = (&self.window, &mut self.egui_state) {
+                        repaint_now = state.on_window_event(window.as_ref(), &event).repaint;
+                    }
                 }
                 // egui asks for a frame on every pointer and key event. Honour
                 // that immediately: the idle player's heartbeat is deliberately
@@ -794,8 +828,8 @@ impl App {
                     }
                     WindowEvent::KeyboardInput { event, .. } => {
                         if event.state == ElementState::Pressed {
-                            // While a text field (Open URL dialog) or the egui
-                            // UI owns the keyboard, shortcuts must not fire:
+                            // While a text field owns the keyboard, shortcuts
+                            // must not fire:
                             // typing a path containing "p" would save a frame.
                             if let PhysicalKey::Code(code) = event.physical_key {
                                 self.on_key(code);
@@ -914,12 +948,7 @@ impl App {
                 .capture_key(code, modifiers, &mut self.bindings);
             return;
         }
-        if self.egui_ctx.wants_keyboard_input() {
-            return;
-        }
-        let Some(action) =
-            Chord::from_key(code, modifiers).and_then(|chord| self.bindings.action(&chord))
-        else {
+        let Some(action) = player_shortcut(&self.egui_ctx, &self.bindings, code, modifiers) else {
             return;
         };
         match action {
@@ -1196,7 +1225,7 @@ impl App {
 
     /// Seconds the arrow keys jump: the configured step, times four with Shift.
     fn seek_step(&self) -> f64 {
-        let shift = self.egui_ctx.input(|i| i.modifiers.shift);
+        let shift = self.keyboard_modifiers.shift;
         if shift {
             (self.settings.seek_step * 4.0).min(120.0) as f64
         } else {
@@ -1922,7 +1951,14 @@ impl App {
             ui.set_min_width(280.0);
             ui.spacing_mut().item_spacing.y = 4.0;
 
-            if ui.button(tr!("Open...   Ctrl+O")).clicked() {
+            if ui
+                .button(shortcut_label(
+                    &self.bindings,
+                    "Open file",
+                    Action::OpenFile,
+                ))
+                .clicked()
+            {
                 ui.close_menu();
                 self.pick_file();
             }
@@ -1952,7 +1988,14 @@ impl App {
                     ui.close_menu();
                     self.save_frame();
                 }
-                if ui.button(tr!("Copy frame to clipboard   Ctrl+C")).clicked() {
+                if ui
+                    .button(shortcut_label(
+                        &self.bindings,
+                        "Copy frame",
+                        Action::CopyFrame,
+                    ))
+                    .clicked()
+                {
                     ui.close_menu();
                     self.copy_frame();
                 }
@@ -2123,7 +2166,10 @@ impl App {
                 self.set_night_mode(night);
             }
         });
-        if ui.button(tr!("Go to time…  (Ctrl+G)")).clicked() {
+        if ui
+            .button(shortcut_label(&self.bindings, "Go to time…", Action::Jump))
+            .clicked()
+        {
             self.open_jump();
             ui.close_menu();
         }
@@ -3537,7 +3583,7 @@ impl App {
             .show_animated(ctx, chrome_visible, |ui| {
                 egui::menu::bar(ui, |ui| {
                     ui.rtl_menu(tr!("File"), |ui| {
-                        if ui.button(tr!("Open...   Ctrl+O")).clicked() {
+                        if ui.button(shortcut_label(&self.bindings, "Open file", Action::OpenFile)).clicked() {
                             ui.close_menu();
                             self.pick_file();
                         }
@@ -3674,8 +3720,8 @@ impl App {
                         });
                         ui.separator();
                         for (label, delta) in [
-                            ("Back 10s   \u{2190}", -10.0),
-                            ("Forward 10s   \u{2192}", 10.0),
+                            ("Back 10s", -10.0),
+                            ("Forward 10s", 10.0),
                         ] {
                             if ui.button(tr!(label)).clicked() {
                                 self.player.seek_relative(delta);
@@ -4017,11 +4063,17 @@ impl App {
                                 self.set_subtitle_offset(0.0);
                             }
                         });
+                        let offset_keys = [Action::SubtitleUp, Action::SubtitleDown]
+                            .into_iter()
+                            .map(|action| self.bindings.label(action))
+                            .filter(|keys| !keys.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" / ");
                         ui.label(
-                            egui::RichText::new(crate::utils::i18n::fill(
-                                "Offset: {}%  (Ctrl+↑ / Ctrl+↓)",
+                            egui::RichText::new(format!("{}   {}", crate::utils::i18n::fill(
+                                "Offset: {}%",
                                 &[&format!("{:.0}", self.subtitle_offset * 100.0)],
-                            ))
+                            ), offset_keys))
                             .color(theme::muted())
                             .small(),
                         );
@@ -4332,7 +4384,7 @@ impl App {
                     controls::empty_state(
                         ui,
                         "Drop a video here",
-                        "or press Ctrl+O to open a file",
+                        &shortcut_label(&self.bindings, "Open file", Action::OpenFile),
                     );
                 }
 
@@ -4481,8 +4533,13 @@ impl App {
                         } else {
                             controls::icons::PLAY
                         };
-                        if controls::icon_button(ui, glyph, 14.0, &tr!("Play / pause (Space)"))
-                            .clicked()
+                        if controls::icon_button(
+                            ui,
+                            glyph,
+                            14.0,
+                            &shortcut_label(&self.bindings, "Play / pause", Action::PlayPause),
+                        )
+                        .clicked()
                         {
                             self.player.toggle_play();
                         }
@@ -4498,7 +4555,11 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .button(tr!("Restore"))
-                                .on_hover_text(tr!("Back to the full player (Ctrl+Shift+M)"))
+                                .on_hover_text(shortcut_label(
+                                    &self.bindings,
+                                    "Back to the full player",
+                                    Action::Mini,
+                                ))
                                 .clicked()
                             {
                                 self.toggle_mini();
@@ -4527,6 +4588,7 @@ impl App {
                     // the shaping and bidi pass to read correctly.
                     let name = crate::utils::text::for_ui(&name);
                     let state = ControlState {
+                        bindings: &self.bindings,
                         position: snapshot.position,
                         duration: snapshot.duration,
                         playing,
@@ -5959,6 +6021,36 @@ fn volume_after_wheel(volume: f32, delta: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shortcuts_work_after_button_focus_and_leave_text_editing_alone() {
+        use super::{player_shortcut, Action, Bindings, KeyCode};
+        let ctx = egui::Context::default();
+        let bindings = Bindings::default();
+        let mut text = String::new();
+        for focus_text in [false, true, false] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let button = ui.button("Mute");
+                    let editor = ui.text_edit_singleline(&mut text);
+                    if focus_text {
+                        editor.request_focus();
+                    } else {
+                        button.request_focus();
+                    }
+                });
+            });
+            assert!(ctx.wants_keyboard_input());
+            assert_eq!(
+                player_shortcut(&ctx, &bindings, KeyCode::KeyM, egui::Modifiers::default()),
+                (!focus_text).then_some(Action::Mute)
+            );
+            assert_eq!(
+                player_shortcut(&ctx, &bindings, KeyCode::Space, egui::Modifiers::default()),
+                (!focus_text).then_some(Action::PlayPause)
+            );
+        }
+    }
+
     /// Run alone: the child test process redirects app state to a temporary folder.
     #[cfg(windows)]
     #[test]
@@ -6380,6 +6472,7 @@ mod tests {
         let mut bar = ControlBar::new();
         let mut controls_until = 1.0;
         let state = ControlState {
+            bindings: &crate::utils::shortcuts::Bindings::default(),
             position: std::time::Duration::ZERO,
             duration: std::time::Duration::from_secs(100),
             playing: true,

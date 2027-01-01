@@ -180,6 +180,13 @@ macro_rules! tr {
 
 /// English key followed by Persian, German and Spanish labels.
 const TABLE: &[(&str, [&str; 4])] = &[
+    ("Play", ["Play", "پخش", "Wiedergabe", "Reproducir"]),
+    ("Pause", ["Pause", "توقف موقت", "Pause", "Pausar"]),
+    ("Looping", ["Looping", "در حال تکرار", "Wiederholung aktiv", "Repetición activa"]),
+    ("Back 10s", ["Back 10s", "۱۰ ثانیه عقب", "10 s zurück", "Retroceder 10 s"]),
+    ("Forward 10s", ["Forward 10s", "۱۰ ثانیه جلو", "10 s vorwärts", "Avanzar 10 s"]),
+    ("Back to the full player", ["Back to the full player", "بازگشت به پخش‌کنندهٔ کامل", "Zurück zum vollständigen Player", "Volver al reproductor completo"]),
+    ("Offset: {}%", ["Offset: {}%", "جابه‌جایی: {}٪", "Versatz: {}%", "Desplazamiento: {}%"]),
     ("File", ["File", "فایل", "Datei", "Archivo"]),
     (
         "Open...   Ctrl+O",

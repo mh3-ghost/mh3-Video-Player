@@ -131,6 +131,7 @@ impl IoControl {
 }
 
 pub fn open_input(path: &str, control: &Arc<IoControl>) -> anyhow::Result<Input> {
+    super::init_ffmpeg()?;
     control.begin();
     let mut options = ffmpeg_next::Dictionary::new();
     let timeout_us = (control.timeout_seconds.load(Ordering::Relaxed) * 1_000_000).to_string();
@@ -676,7 +677,7 @@ pub(crate) mod tests {
 
     #[test]
     fn http_packet_prefetch_stops_at_the_packet_limit() {
-        ffmpeg_next::init().unwrap();
+        crate::player::init_ffmpeg().unwrap();
         let server = TestServer::new(Some(test_video(800, 1000)));
         let control = IoControl::new(2);
         let input = Arc::new(Mutex::new(open_input(&server.url, &control).unwrap()));

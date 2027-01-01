@@ -61,6 +61,7 @@ fn run(
     tx: &Sender<SubtitleEvent>,
     stop: &AtomicBool,
 ) -> Result<()> {
+    super::init_ffmpeg()?;
     let mut input = ffmpeg::format::input(Path::new(path))
         .map_err(|e| anyhow!("failed to open {path} for bitmap subtitles: {e}"))?;
     let canvas = input
